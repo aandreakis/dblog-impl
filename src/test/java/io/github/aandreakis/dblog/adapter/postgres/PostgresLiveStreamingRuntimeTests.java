@@ -6,7 +6,9 @@ import static org.mockito.Mockito.mock;
 import io.github.aandreakis.dblog.adapter.api.HeartbeatMetadataWriter;
 import io.github.aandreakis.dblog.adapter.api.WatermarkMetadataWriter;
 import io.github.aandreakis.dblog.adapter.postgres.internal.PostgresPgoutputStream;
+import io.github.aandreakis.dblog.adapter.postgres.internal.FakePostgresVisibilityProbe;
 import io.github.aandreakis.dblog.adapter.postgres.internal.PostgresTransactionStreamingSession;
+import io.github.aandreakis.dblog.adapter.postgres.internal.PostgresVisibilityGuard;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
 import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
@@ -40,6 +42,7 @@ class PostgresLiveStreamingRuntimeTests {
     PostgresPgoutputTransaction transaction =
         new PostgresPgoutputTransaction(
             "tx-1",
+            1L,
             PostgresLsn.parse("0/29"),
             PostgresLsn.parse("0/2A"),
             PostgresLsn.parse("0/2B"),
@@ -89,7 +92,9 @@ class PostgresLiveStreamingRuntimeTests {
                     "sourceA",
                     List.of(schema),
                     stream,
-                    new PostgresSourceCheckpointStore(stateStore)), NoopTap.INSTANCE)) {
+                    new PostgresSourceCheckpointStore(stateStore)),
+                new PostgresVisibilityGuard(new FakePostgresVisibilityProbe(), Duration.ofSeconds(10)),
+                NoopTap.INSTANCE)) {
 
       runtime.acknowledge(transaction);
 
@@ -135,7 +140,9 @@ class PostgresLiveStreamingRuntimeTests {
                   "sourceA",
                   List.of(schema),
                   new RecordingStream(),
-                  checkpointStore), NoopTap.INSTANCE)) {
+                  checkpointStore),
+              new PostgresVisibilityGuard(new FakePostgresVisibilityProbe(), Duration.ofSeconds(10)),
+              NoopTap.INSTANCE)) {
       runtime.executeWithinWatermarkWindow((connection, window) -> "ok");
       assertThat(runtime.emitHeartbeatIfDue(Instant.parse("2026-04-11T00:00:05Z"), Duration.ofSeconds(5)))
           .isTrue();

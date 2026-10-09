@@ -10,6 +10,7 @@ import io.github.aandreakis.dblog.adapter.api.SourceRuntime;
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.reconcile.Chunk;
 import io.github.aandreakis.dblog.core.request.DumpRequestCoordinator;
 import io.github.aandreakis.dblog.core.request.DumpScope;
@@ -20,6 +21,7 @@ import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.binder.MeterBinder;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -40,6 +42,10 @@ public final class RuntimeMeasurementWrappers {
     Objects.requireNonNull(opened, "opened");
     if (meterRegistry == null) {
       return opened;
+    }
+    if (opened.runtime() instanceof MeterBinder runtimeMeters) {
+      // Adapter-owned meters (for example PostgreSQL's commit-visibility check).
+      runtimeMeters.bindTo(meterRegistry);
     }
     @SuppressWarnings({"rawtypes", "unchecked"})
     OpenedSourceRuntime<? extends SourceTransaction<?>> instrumented =
@@ -289,12 +295,12 @@ public final class RuntimeMeasurementWrappers {
     }
 
     @Override
-    public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work)
+    public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work)
         throws SQLException {
       chunkReadCalls.increment();
       long startedAt = System.nanoTime();
       try {
-        T value = delegate.executeChunkRead(reader, work);
+        T value = delegate.executeChunkRead(table, reader, work);
         chunkReadDuration.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS);
         return value;
       } catch (SQLException | RuntimeException failure) {
@@ -306,11 +312,12 @@ public final class RuntimeMeasurementWrappers {
 
     @Override
     public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-        SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
+        TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
       chunkReadWindowCalls.increment();
       long startedAt = System.nanoTime();
       try {
-        WatermarkWindowResult<T> value = delegate.executeChunkReadInWatermarkWindow(reader, work);
+        WatermarkWindowResult<T> value =
+            delegate.executeChunkReadInWatermarkWindow(table, reader, work);
         chunkReadWindowDuration.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS);
         return value;
       } catch (SQLException | RuntimeException failure) {

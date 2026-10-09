@@ -157,6 +157,54 @@ class RuntimeMeasurementWrappersTests {
     }
   }
 
+  @Test
+  void bindsAdapterOwnedMetersOfTheOpenedRuntimeOnlyWhenARegistryIsPresent() {
+    TableSchema schema = schema();
+    BindingRuntime runtime = new BindingRuntime();
+    OpenedSourceRuntime<TestTransaction> opened =
+        new OpenedSourceRuntime<>(runtime, new TestChunkReader(schema), "cp-1");
+
+    RuntimeMeasurementWrappers.instrumentOpenedRuntime("postgres", null, opened);
+    assertThat(runtime.boundRegistries).isEmpty();
+
+    SimpleMeterRegistry meterRegistry = new SimpleMeterRegistry();
+    RuntimeMeasurementWrappers.instrumentOpenedRuntime("postgres", meterRegistry, opened);
+    assertThat(runtime.boundRegistries).containsExactly(meterRegistry);
+  }
+
+  private static final class BindingRuntime
+      implements WatermarkWindowRuntime<TestTransaction>,
+          io.micrometer.core.instrument.binder.MeterBinder {
+    private final List<io.micrometer.core.instrument.MeterRegistry> boundRegistries =
+        new java.util.ArrayList<>();
+
+    @Override
+    public void bindTo(io.micrometer.core.instrument.MeterRegistry registry) {
+      boundRegistries.add(registry);
+    }
+
+    @Override
+    public <T> T executeChunkRead(
+        TableId table, SourceChunkReader reader, io.github.aandreakis.dblog.adapter.api.ChunkReadWork<T> work) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+        TableId table, SourceChunkReader reader,
+        io.github.aandreakis.dblog.adapter.api.ChunkReadWithWindowWork<T> work) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Optional<TestTransaction> readPendingTransaction() {
+      return Optional.empty();
+    }
+
+    @Override
+    public void acknowledge(TestTransaction transaction) {}
+  }
+
   private static final class TestRuntime
       implements WatermarkWindowRuntime<TestTransaction>, CommittedTransactionIngress<TestTransaction> {
     private final Optional<TestTransaction> transaction;
@@ -180,13 +228,13 @@ class RuntimeMeasurementWrappersTests {
 
     @Override
     public <T> T executeChunkRead(
-        SourceChunkReader reader, io.github.aandreakis.dblog.adapter.api.ChunkReadWork<T> work) {
+        TableId table, SourceChunkReader reader, io.github.aandreakis.dblog.adapter.api.ChunkReadWork<T> work) {
       return null;
     }
 
     @Override
     public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-        SourceChunkReader reader,
+        TableId table, SourceChunkReader reader,
         io.github.aandreakis.dblog.adapter.api.ChunkReadWithWindowWork<T> work) {
       return new WatermarkWindowResult<>(
           null, new WatermarkWindow(new WatermarkToken("lw"), new WatermarkToken("hw")));

@@ -56,14 +56,16 @@ public final class PostgresSourcePreflight implements SourcePreflight {
     try (Connection connection = connectionFactory.apply(config)) {
       for (TableSchema schema : contractSchemas) {
         var tableId = schema.tableId();
-        replicaIdentityPolicy.requireReplicaIdentityFull(
+        PostgresReplicaIdentityState state =
             replicaIdentityInspector
                 .readReplicaIdentity(connection, tableId)
                 .orElseThrow(
                     () ->
                         new IllegalStateException(
                             "captured PostgreSQL table is missing or inaccessible at preflight: "
-                                + tableId.displayName())));
+                                + tableId.displayName()));
+        replicaIdentityPolicy.requireLeafTable(state);
+        replicaIdentityPolicy.requireReplicaIdentityFull(state);
       }
       watermarkTableHelper.ensureMetadataTable(connection);
       heartbeatTableHelper.ensureHeartbeatTable(connection);

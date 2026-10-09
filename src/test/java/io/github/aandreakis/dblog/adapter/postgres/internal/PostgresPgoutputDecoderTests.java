@@ -41,6 +41,26 @@ class PostgresPgoutputDecoderTests {
   }
 
   @Test
+  void readsTheBeginTransactionIdAsAnUnsigned32BitValue() throws Exception {
+    PostgresPgoutputDecoder.BeginMessage small =
+        (PostgresPgoutputDecoder.BeginMessage)
+            decoder.decode(
+                ByteBuffer.wrap(PostgresPgoutputDecoderTestsHelper.begin("0/16DA010", TX_TIME, 42)));
+    PostgresPgoutputDecoder.BeginMessage aboveTwoToThe31 =
+        (PostgresPgoutputDecoder.BeginMessage)
+            decoder.decode(
+                ByteBuffer.wrap(PostgresPgoutputDecoderTestsHelper.begin("0/16DA010", TX_TIME, -16)));
+    PostgresPgoutputDecoder.BeginMessage maximum =
+        (PostgresPgoutputDecoder.BeginMessage)
+            decoder.decode(
+                ByteBuffer.wrap(PostgresPgoutputDecoderTestsHelper.begin("0/16DA010", TX_TIME, -1)));
+
+    assertThat(small.transactionId()).isEqualTo(42L);
+    assertThat(aboveTwoToThe31.transactionId()).isEqualTo((1L << 32) - 16);
+    assertThat(maximum.transactionId()).isEqualTo((1L << 32) - 1);
+  }
+
+  @Test
   void decodesOriginLogicalTruncateAndStreamingMessages() throws Exception {
     PostgresPgoutputDecoder.OriginMessage origin =
         (PostgresPgoutputDecoder.OriginMessage)

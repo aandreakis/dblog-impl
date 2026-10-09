@@ -98,8 +98,20 @@ public final class RetryingRuntimeReadSupport<H extends AutoCloseable> implement
     this.reconnecting = reconnectingGauge(registry, this.adapterLabel);
   }
 
-  public synchronized <T> T readWithRetry(SqlHandleWork<H, T> readWork) throws SQLException {
-    return executeWithRetry(readWork);
+  /**
+   * Runs a log read on the current handle. After a failure it reopens the handle and returns
+   * {@code afterReopen} instead of repeating the read on the reopened handle, so the reopened
+   * handle's first data reaches a caller that can see the run change first.
+   */
+  public synchronized <T> T readOrReopen(SqlHandleWork<H, T> readWork, T afterReopen)
+      throws SQLException {
+    Objects.requireNonNull(readWork, "readWork");
+    try {
+      return readWork.execute(currentHandle);
+    } catch (SQLException failure) {
+      recoverAfterFailure(failure);
+      return afterReopen;
+    }
   }
 
   public synchronized <T> T executeWithRetry(SqlHandleWork<H, T> work) throws SQLException {

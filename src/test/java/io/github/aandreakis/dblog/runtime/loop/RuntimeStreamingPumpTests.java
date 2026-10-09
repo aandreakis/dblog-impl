@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 class RuntimeStreamingPumpTests {
   @Test
@@ -65,6 +66,31 @@ class RuntimeStreamingPumpTests {
     assertThat(observer.advancedReasons).containsExactly("stage-end");
     assertThat(observer.appendStartedStages).containsExactly("startup-drain");
     assertThat(observer.appendSucceededStages).containsExactly("startup-drain");
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void boundedDrainReturnsAfterItsMaximumDurationUnderContinuousTraffic() throws Exception {
+    EndlessRuntime runtime = new EndlessRuntime();
+    RuntimeStreamingPump<TestTransaction> pump =
+        new RuntimeStreamingPump<>(
+            runtime,
+            events -> {} /* retains nothing under endless traffic */,
+            new BufferedCheckpointDispatcher<>(
+                runtime, new CheckpointFlushPolicy(100, Duration.ofMinutes(5)), NoopTap.INSTANCE),
+            RuntimeLoopObserver.noop(),
+            Duration.ofMillis(1),
+            Duration.ofSeconds(5),
+            new AtomicBoolean(false),
+            NoopTap.INSTANCE);
+
+    long startedAt = System.nanoTime();
+    int drained = pump.drainStreaming("bounded-drain", Duration.ofMillis(50), Duration.ofMillis(200));
+    long elapsedMillis = Duration.ofNanos(System.nanoTime() - startedAt).toMillis();
+
+    // Every read returns a transaction, so the idle deadline alone would never expire.
+    assertThat(drained).isGreaterThan(0).isEqualTo(runtime.reads);
+    assertThat(elapsedMillis).isGreaterThanOrEqualTo(200).isLessThan(5_000);
   }
 
   @Test
@@ -259,6 +285,21 @@ class RuntimeStreamingPumpTests {
       heartbeatEmissions.add(heartbeatTime);
       return true;
     }
+  }
+
+  /** A source with continuous traffic: every read returns a new transaction. */
+  private static final class EndlessRuntime implements SourceRuntime<TestTransaction> {
+    private int reads;
+
+    @Override
+    public Optional<TestTransaction> readPendingTransaction() {
+      reads++;
+      return Optional.of(
+          new TestTransaction("tx-" + reads, new ComparablePosition(reads), List.of(userEvent(reads))));
+    }
+
+    @Override
+    public void acknowledge(TestTransaction transaction) {}
   }
 
   private static final class RecordingSink implements ChangeEventSink {

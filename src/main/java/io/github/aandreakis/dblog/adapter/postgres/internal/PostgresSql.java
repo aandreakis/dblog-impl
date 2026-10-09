@@ -45,7 +45,9 @@ public final class PostgresSql {
   private PostgresSql() {}
 
   public static String replicaIdentityStateSql() {
-    return "SELECT c.relreplident"
+    return "SELECT c.relreplident, c.relkind = 'p' AS partitioned,"
+        + " EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)"
+        + " AS has_children"
         + " FROM pg_catalog.pg_class c"
         + " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
         + " WHERE n.nspname = ? AND c.relname = ? AND c.relkind IN ('r', 'p')";

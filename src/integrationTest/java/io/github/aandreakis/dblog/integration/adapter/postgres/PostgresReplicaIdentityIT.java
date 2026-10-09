@@ -94,6 +94,60 @@ class PostgresReplicaIdentityIT {
     }
   }
 
+  @Test
+  void refusesParentTablesAndAcceptsTheirLeafTables() throws Exception {
+    assumeDockerIsAvailable();
+
+    try (PostgreSQLContainer postgres = LivePostgresTestContainers.newBaseContainer()) {
+      postgres.start();
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement()) {
+        configureSqlConnection(connection);
+        statement.execute(
+            "CREATE TABLE public.readings (id BIGINT, day DATE, PRIMARY KEY (id, day))"
+                + " PARTITION BY RANGE (day)");
+        statement.execute(
+            "CREATE TABLE public.readings_2026 PARTITION OF public.readings"
+                + " FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')");
+        statement.execute(
+            "CREATE TABLE public.unpartitioned (id BIGINT PRIMARY KEY) PARTITION BY HASH (id)");
+        statement.execute("CREATE TABLE public.animals (id BIGINT PRIMARY KEY, name TEXT)");
+        statement.execute("CREATE TABLE public.cats (lives INT) INHERITS (public.animals)");
+
+        String database = postgres.getDatabaseName();
+        JdbcPostgresReplicaIdentityInspector inspector = new JdbcPostgresReplicaIdentityInspector();
+        PostgresReplicaIdentityPolicy policy = new PostgresReplicaIdentityPolicy();
+
+        for (String parent : new String[] {"readings", "unpartitioned"}) {
+          TableId tableId = new TableId(database, "public", parent);
+          assertThatThrownBy(
+                  () ->
+                      policy.requireLeafTable(
+                          inspector.readReplicaIdentity(connection, tableId).orElseThrow()))
+              .isInstanceOf(IllegalStateException.class)
+              .hasMessageContaining(tableId.displayName() + " is a partitioned table");
+        }
+        TableId animals = new TableId(database, "public", "animals");
+        assertThatThrownBy(
+                () ->
+                    policy.requireLeafTable(
+                        inspector.readReplicaIdentity(connection, animals).orElseThrow()))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining(animals.displayName() + " has inheritance children");
+        for (String leaf : new String[] {"readings_2026", "cats"}) {
+          TableId tableId = new TableId(database, "public", leaf);
+          assertThatCode(
+                  () ->
+                      policy.requireLeafTable(
+                          inspector.readReplicaIdentity(connection, tableId).orElseThrow()))
+              .doesNotThrowAnyException();
+        }
+      }
+    }
+  }
+
   private static void configureSqlConnection(Connection connection) throws Exception {
     connection.setAutoCommit(true);
     connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);

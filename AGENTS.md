@@ -48,13 +48,19 @@ Out of scope by design:
 DBLog lets a live CDC stream continue while a table is copied in bounded chunks.
 For each chunk:
 
-1. write a low watermark into source metadata.
-2. read a bounded primary-key chunk.
-3. write a high watermark.
-4. pass through committed log events while the window is open.
-5. drop any selected chunk row whose same-table primary key appears in the
-   in-window log, because the log event is fresher.
-6. when the high watermark appears, emit the remaining chunk rows, persist the
+1. pause log reading (the single loop thread runs the window call instead) and
+   write a low watermark into source metadata. The log position where reading
+   paused is the window's pause position.
+2. on PostgreSQL, wait until every transaction already read from the log is
+   visible to new snapshots; if that takes too long, skip the read, leave the
+   request unchanged, and retry later while streaming continues.
+3. read a bounded primary-key chunk.
+4. write a high watermark and resume log reading.
+5. pass through committed log events in source order.
+6. until the high watermark arrives, drop any selected chunk row whose
+   same-table primary key appears in a log event read after the pause
+   position, because that log event is at least as new as the row.
+7. when the high watermark appears, emit the remaining chunk rows, persist the
    completed chunk boundary, and only then allow the source checkpoint to move.
 
 A targeted repair is the same idea applied to explicit primary keys.
@@ -63,11 +69,13 @@ A targeted repair is the same idea applied to explicit primary keys.
 
 | Term | Meaning in this repo |
 | --- | --- |
-| Watermark window | The low-watermark to high-watermark interval around one chunk read. Log events inside this interval are reconciled against the chunk rows. |
+| Watermark window | The log interval around one chunk read, from the pause position to the high watermark. Log events inside this interval are reconciled against the chunk rows; the low watermark inside it only checks the watermark sequence. |
+| Pause position | The log position after the last transaction read before a window call started. Collisions count from here, not from the low watermark, because on a PostgreSQL primary a transaction can reach the log before new snapshots see it. |
 | Chunk | A bounded primary-key range or explicit primary-key set selected during dump or repair work. |
 | Snapshot row / chunk row | A row returned by the chunk read. It is provisional until the high watermark is observed. |
-| Log event | A committed source change event from MySQL binlog or PostgreSQL `pgoutput`. Log events are fresher than snapshot rows inside the same watermark window. |
-| Collision | Same table + primary key appearing both in the chunk and in an in-window log event. The log event wins and the snapshot row is dropped. |
+| Log event | A committed source change event from MySQL binlog or PostgreSQL `pgoutput`. Log events inside a watermark window are at least as new as the snapshot rows of that window. |
+| Collision | Same table + primary key appearing both in the chunk and in a log event read after the pause position and before the high watermark. The log event wins and the snapshot row is dropped. |
+| Commit visibility | PostgreSQL only: a dump or repair read of a table runs only after a snapshot shows finished every transaction that changed it: those the runtime read from the log with a row change, and those holding a write lock on it at the runtime instance's first such read (`pg_locks`). Captured tables are leaf tables: a partitioned table or inheritance parent is refused at start. See [docs/adapters/postgres.md](docs/adapters/postgres.md#commit-visibility). |
 | Checkpoint | The durable source position acknowledged only after local recovery state is safe. |
 | Fail-closed | Stop or reject work rather than silently continuing after unsafe schema, metadata, or ordering uncertainty. |
 | Targeted repair | A repair request for explicit primary keys, implemented with the same watermark-window machinery as ordinary chunk dumps. |
@@ -82,6 +90,7 @@ A targeted repair is the same idea applied to explicit primary keys.
 | Inspect dump/repair orchestration | `src/main/java/io/github/aandreakis/dblog/core/request/DefaultDumpWindowCoordinator.java` and `DefaultTargetedRepairCoordinator.java` |
 | Inspect runtime interleaving | `src/main/java/io/github/aandreakis/dblog/runtime/loop/RuntimeRequestPump.java` |
 | Inspect schema policy | `src/main/java/io/github/aandreakis/dblog/core/schema/TableSchema.java` and `SchemaPolicyEngine.java` |
+| Inspect PostgreSQL commit visibility | `src/main/java/io/github/aandreakis/dblog/adapter/postgres/internal/PostgresVisibilityGuard.java` and `core/request/RuntimeStateDumpRequestCoordinator.java` (retry after a refused read) |
 | Inspect checkpoint safety | `src/main/java/io/github/aandreakis/dblog/core/checkpoint/CheckpointFlushPolicy.java` |
 | Inspect control-plane boundaries | `src/main/java/io/github/aandreakis/dblog/controlplane/service/ControlPlaneCommandService.java` and [docs/CONTROL_PLANE.md](docs/CONTROL_PLANE.md) |
 | Run the simplest proof | `python3 scripts/demo/mysql_to_postgres.py` |
@@ -195,8 +204,21 @@ These are correctness boundaries, not incidental implementation details:
   bypass, or replace them with client-side markers.
 - `dblog_meta.heartbeats` exists to keep log progress observable during idle
   periods. Do not treat it as decorative metadata.
-- During an open watermark window, log events pass through in source order and
-  win over selected chunk rows with the same table + primary key.
+- A watermark window starts at the pause position, not at the low watermark.
+  Every log event read after that position and before the high watermark
+  passes through in source order and wins over selected chunk rows with the
+  same table + primary key. Coordinators open the reconciliation session right
+  after the window call, with no log read in between.
+- A window whose runtime was reopened while it was open fails as retryable; it
+  never waits for a high watermark that the reopened runtime will not stream.
+  It checks the run id before each log read, and a read that reopens the
+  runtime returns an empty poll, so the window never consumes a transaction of
+  the reopened runtime: nothing read across a reopen is dropped.
+  `runUntilStopped` retries such a window; `processPendingRequests` propagates
+  the failure.
+- On PostgreSQL, no dump or repair read runs before the commit-visibility check
+  passes, and the high watermark is written only after an accepted read. A
+  failed check defers the read; it never skips the check.
 - Completed chunk progress is durable only at completed chunk boundaries.
   Incomplete chunks retry after restart.
 - Source checkpoints advance only after local recovery state is durable.

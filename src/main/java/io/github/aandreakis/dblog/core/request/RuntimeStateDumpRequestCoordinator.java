@@ -1,6 +1,7 @@
 package io.github.aandreakis.dblog.core.request;
 
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
+import io.github.aandreakis.dblog.adapter.api.SourceVisibilityPendingException;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.FullDumpRequiredSignal;
 import io.github.aandreakis.dblog.core.schema.SchemaDriftException;
@@ -8,19 +9,39 @@ import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.state.api.DumpRequestRepository;
 import io.github.aandreakis.dblog.state.api.SchemaStateRepository;
 import io.github.aandreakis.dblog.tap.Tap;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+/**
+ * Schedules pending dump and repair requests one window at a time.
+ *
+ * <h2>Retry after "not visible yet"</h2>
+ *
+ * <p>A source can refuse a dump or repair read with {@link SourceVisibilityPendingException} when
+ * transactions the runtime already processed from the log are not yet visible to new reads (a
+ * PostgreSQL primary makes a commit visible only after it is in the log). The refusal changes
+ * nothing: no rows were read, no window completed, and the request keeps its state. The
+ * coordinator then defers every window-opening call (TABLE chunks, PRIMARY_KEYS repairs,
+ * ALL_TABLES chunks) until a retry time: 1 s after the first refusal, doubling up to 30 s while
+ * refusals continue, and back to 1 s after the next window completes. Request transitions that
+ * open no window (failing a request whose table is gone, primary-key shape checks, completion)
+ * still run while window calls are deferred.
+ */
 public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransaction<?>>
     implements DumpRequestCoordinator<TX> {
   private static final Logger log = LoggerFactory.getLogger(RuntimeStateDumpRequestCoordinator.class);
+  private static final long INITIAL_VISIBILITY_RETRY_DELAY_NANOS = Duration.ofSeconds(1).toNanos();
+  private static final long MAX_VISIBILITY_RETRY_DELAY_NANOS = Duration.ofSeconds(30).toNanos();
+  private static final long VISIBILITY_LOG_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
 
   private final String adapterLabel;
   private final String sourceId;
@@ -31,6 +52,13 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
   private final Supplier<List<TableSchema>> capturedSchemasSupplier;
   private final int chunkSize;
   private final Tap tap;
+  private final LongSupplier nanoClock;
+
+  private long visibilityRetryDelayNanos = INITIAL_VISIBILITY_RETRY_DELAY_NANOS;
+  private boolean visibilityRetryScheduled;
+  private long visibilityRetryAtNanos;
+  private boolean visibilityPendingLogged;
+  private long visibilityPendingLoggedAtNanos;
 
   public RuntimeStateDumpRequestCoordinator(
       String adapterLabel,
@@ -42,6 +70,33 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
       Supplier<List<TableSchema>> capturedSchemasSupplier,
       int chunkSize,
       Tap tap) {
+    this(
+        adapterLabel,
+        sourceId,
+        dumpRequests,
+        schemas,
+        dumpWindowCoordinator,
+        targetedRepairCoordinator,
+        capturedSchemasSupplier,
+        chunkSize,
+        tap,
+        System::nanoTime);
+  }
+
+  /**
+   * @param nanoClock monotonic nanosecond clock for the visibility retry time (tests inject one)
+   */
+  public RuntimeStateDumpRequestCoordinator(
+      String adapterLabel,
+      String sourceId,
+      DumpRequestRepository dumpRequests,
+      SchemaStateRepository schemas,
+      DumpWindowCoordinator<TX> dumpWindowCoordinator,
+      TargetedRepairCoordinator<TX> targetedRepairCoordinator,
+      Supplier<List<TableSchema>> capturedSchemasSupplier,
+      int chunkSize,
+      Tap tap,
+      LongSupplier nanoClock) {
     this.adapterLabel = requireNonBlank(adapterLabel, "adapterLabel");
     this.sourceId = requireNonBlank(sourceId, "sourceId");
     this.dumpRequests = Objects.requireNonNull(dumpRequests, "dumpRequests");
@@ -57,6 +112,7 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
     }
     this.chunkSize = chunkSize;
     this.tap = Objects.requireNonNull(tap, "tap");
+    this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
   }
 
   @Override
@@ -102,6 +158,9 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
               continue;
             }
           }
+          if (windowCallsDeferred()) {
+            continue;
+          }
           Optional<DumpWindowOutcome<TX>> outcome;
           try {
             outcome = dumpWindowCoordinator.coordinateNextTableChunk(request.requestId(), schema, chunkSize);
@@ -112,6 +171,8 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
                     + " detected schema drift while running TABLE dump request: "
                     + schemaDrift.getMessage());
             continue;
+          } catch (SourceVisibilityPendingException visibilityPending) {
+            return deferWindowCalls(request, visibilityPending);
           }
           if (outcome.isEmpty()) {
             saveRuntimeOwnedStatus(
@@ -122,6 +183,7 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
                 false);
             continue;
           }
+          windowCompleted();
           return Optional.of(ScheduledRequestBatch.table(request, outcome.orElseThrow()));
         }
         case PRIMARY_KEYS -> {
@@ -161,8 +223,11 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
                     + ": "
                     + invalidRequest.getMessage());
             continue;
+          } catch (SourceVisibilityPendingException visibilityPending) {
+            return deferWindowCalls(request, visibilityPending);
           }
           if (batch.isPresent()) {
+            windowCompleted();
             return batch;
           }
         }
@@ -177,8 +242,11 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
                     + " detected schema drift while running ALL_TABLES request: "
                     + schemaDrift.getMessage());
             continue;
+          } catch (SourceVisibilityPendingException visibilityPending) {
+            return deferWindowCalls(request, visibilityPending);
           }
           if (batch.isPresent()) {
+            windowCompleted();
             return batch;
           }
         }
@@ -236,6 +304,9 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
         return Optional.empty();
       }
     }
+    if (windowCallsDeferred()) {
+      return Optional.empty();
+    }
     return coordinateFreshPrimaryKeyRequest(request, schema);
   }
 
@@ -291,6 +362,10 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
                 + schema.tableId().displayName());
         return Optional.empty();
       }
+      if (windowCallsDeferred()) {
+        // Deferred, not done: leave the request ACTIVE and resume at this table later.
+        return Optional.empty();
+      }
 
       Optional<DumpWindowOutcome<TX>> outcome =
           dumpWindowCoordinator.coordinateNextTableChunk(request.requestId(), schema, chunkSize);
@@ -314,6 +389,50 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
         null,
         false);
     return Optional.empty();
+  }
+
+  /** True while window-opening calls wait for the retry time after a visibility refusal. */
+  private boolean windowCallsDeferred() {
+    return visibilityRetryScheduled && nanoClock.getAsLong() - visibilityRetryAtNanos < 0;
+  }
+
+  /**
+   * Records the retry time after a visibility refusal and doubles the next delay (up to 30 s).
+   * The request keeps its state; nothing was read and no window completed.
+   */
+  private Optional<ScheduledRequestBatch<TX>> deferWindowCalls(
+      DumpRequest request, SourceVisibilityPendingException visibilityPending) {
+    long now = nanoClock.getAsLong();
+    long delayNanos = visibilityRetryDelayNanos;
+    visibilityRetryScheduled = true;
+    visibilityRetryAtNanos = now + delayNanos;
+    visibilityRetryDelayNanos = Math.min(MAX_VISIBILITY_RETRY_DELAY_NANOS, delayNanos * 2);
+    if (!visibilityPendingLogged
+        || now - visibilityPendingLoggedAtNanos >= VISIBILITY_LOG_INTERVAL_NANOS) {
+      visibilityPendingLogged = true;
+      visibilityPendingLoggedAtNanos = now;
+      log.warn(
+          "dump and repair reads are waiting for processed source transactions to become visible;"
+              + " retrying in {} ms requestId={} scope={} detail={}",
+          Duration.ofNanos(delayNanos).toMillis(),
+          request.requestId(),
+          request.scope(),
+          sanitizeForLog(visibilityPending.getMessage()));
+    } else if (log.isDebugEnabled()) {
+      log.debug(
+          "dump and repair reads still waiting for source visibility; retrying in {} ms"
+              + " requestId={} detail={}",
+          Duration.ofNanos(delayNanos).toMillis(),
+          request.requestId(),
+          sanitizeForLog(visibilityPending.getMessage()));
+    }
+    return Optional.empty();
+  }
+
+  /** A window completed: window calls are no longer deferred and the delay resets to 1 s. */
+  private void windowCompleted() {
+    visibilityRetryScheduled = false;
+    visibilityRetryDelayNanos = INITIAL_VISIBILITY_RETRY_DELAY_NANOS;
   }
 
   private void failRequestWarn(DumpRequest request, String reason) {

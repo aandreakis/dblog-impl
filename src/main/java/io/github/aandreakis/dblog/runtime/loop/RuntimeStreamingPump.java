@@ -117,14 +117,39 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
     return tap;
   }
 
+  /**
+   * Streams committed transactions until no transaction arrives for {@code idleTimeout}. Each
+   * transaction resets the idle deadline, so under continuous traffic this runs until stopped.
+   */
   public int drainStreaming(String stageLabel, Duration idleTimeout) throws SQLException {
     requireNonBlank(stageLabel, "stageLabel");
     requirePositive(idleTimeout, "idleTimeout");
+    return drain(stageLabel, idleTimeout, false, 0L);
+  }
 
-    long idleDeadline = System.nanoTime() + idleTimeout.toNanos();
+  /**
+   * Streams committed transactions until no transaction arrives for {@code idleTimeout} or until
+   * {@code maxDuration} has passed since the call started, whichever comes first. Unlike the idle
+   * deadline, the maximum duration is not reset by arriving transactions, so the caller regains
+   * control under continuous traffic.
+   */
+  public int drainStreaming(String stageLabel, Duration idleTimeout, Duration maxDuration)
+      throws SQLException {
+    requireNonBlank(stageLabel, "stageLabel");
+    requirePositive(idleTimeout, "idleTimeout");
+    requirePositive(maxDuration, "maxDuration");
+    return drain(stageLabel, idleTimeout, true, maxDuration.toNanos());
+  }
+
+  private int drain(String stageLabel, Duration idleTimeout, boolean bounded, long maxNanos)
+      throws SQLException {
+    long startedAt = System.nanoTime();
+    long idleDeadline = startedAt + idleTimeout.toNanos();
     int drained = 0;
     Duration currentPollInterval = initialPollInterval();
-    while (!stopRequested.get() && System.nanoTime() < idleDeadline) {
+    while (!stopRequested.get()
+        && System.nanoTime() < idleDeadline
+        && (!bounded || System.nanoTime() - startedAt < maxNanos)) {
       emitHeartbeatIfDue(Instant.now());
       if (drainOneTransaction(stageLabel)) {
         drained++;

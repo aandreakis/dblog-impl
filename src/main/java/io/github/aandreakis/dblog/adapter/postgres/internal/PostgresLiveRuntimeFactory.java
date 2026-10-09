@@ -26,15 +26,19 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Builds the first real stream-fed PostgreSQL runtime path. */
 public final class PostgresLiveRuntimeFactory {
+  private static final Logger log = LoggerFactory.getLogger(PostgresLiveRuntimeFactory.class);
   private static final int POSTGRES_IDENTIFIER_MAX_LENGTH = 63;
 
   private final PostgresPgoutputStreamFactory streamFactory;
   private final PostgresReplicationResourcesPreflight replicationResourcesPreflight;
   private final JdbcPostgresReplicaIdentityInspector replicaIdentityInspector;
   private final PostgresReplicaIdentityPolicy replicaIdentityPolicy;
+  private final PostgresVisibilityProbe visibilityProbe;
 
   public PostgresLiveRuntimeFactory() {
     this(new JdbcPostgresPgoutputStreamFactory(), new PostgresReplicationResourcesPreflight());
@@ -55,6 +59,20 @@ public final class PostgresLiveRuntimeFactory {
       PostgresReplicationResourcesPreflight replicationResourcesPreflight,
       JdbcPostgresReplicaIdentityInspector replicaIdentityInspector,
       PostgresReplicaIdentityPolicy replicaIdentityPolicy) {
+    this(
+        streamFactory,
+        replicationResourcesPreflight,
+        replicaIdentityInspector,
+        replicaIdentityPolicy,
+        new JdbcPostgresVisibilityProbe());
+  }
+
+  public PostgresLiveRuntimeFactory(
+      PostgresPgoutputStreamFactory streamFactory,
+      PostgresReplicationResourcesPreflight replicationResourcesPreflight,
+      JdbcPostgresReplicaIdentityInspector replicaIdentityInspector,
+      PostgresReplicaIdentityPolicy replicaIdentityPolicy,
+      PostgresVisibilityProbe visibilityProbe) {
     this.streamFactory = Objects.requireNonNull(streamFactory, "streamFactory");
     this.replicationResourcesPreflight =
         Objects.requireNonNull(replicationResourcesPreflight, "replicationResourcesPreflight");
@@ -62,6 +80,7 @@ public final class PostgresLiveRuntimeFactory {
         Objects.requireNonNull(replicaIdentityInspector, "replicaIdentityInspector");
     this.replicaIdentityPolicy =
         Objects.requireNonNull(replicaIdentityPolicy, "replicaIdentityPolicy");
+    this.visibilityProbe = Objects.requireNonNull(visibilityProbe, "visibilityProbe");
   }
 
   /**
@@ -124,12 +143,12 @@ public final class PostgresLiveRuntimeFactory {
     PostgresLsn loadedCheckpoint = checkpointStore.load(config.sourceId()).orElse(null);
     PostgresLsn startLsn = loadedCheckpoint;
 
-    // Startup preflight: all captured tables must use REPLICA IDENTITY FULL before we commit to
-    // opening the replication slot. Deferring this to the first RELATION message on the stream
-    // would leak partial events; this gate intentionally runs up front.
+    // Startup preflight: all captured tables must be leaf tables and use REPLICA IDENTITY FULL
+    // before we commit to opening the replication slot. Deferring this to the first RELATION
+    // message on the stream would leak partial events; this gate intentionally runs up front.
     for (TableSchema schema : contractSchemas) {
       TableId tableId = schema.tableId();
-      replicaIdentityPolicy.requireReplicaIdentityFull(
+      PostgresReplicaIdentityState state =
           replicaIdentityInspector
               .readReplicaIdentity(sqlConnection, tableId)
               .orElseThrow(
@@ -137,7 +156,9 @@ public final class PostgresLiveRuntimeFactory {
                       new IllegalStateException(
                           "captured PostgreSQL table is missing or inaccessible at replica-identity"
                               + " preflight: "
-                              + tableId.displayName())));
+                              + tableId.displayName()));
+      replicaIdentityPolicy.requireLeafTable(state);
+      replicaIdentityPolicy.requireReplicaIdentityFull(state);
     }
 
     watermarkWriter.ensureMetadataTable(sqlConnection);
@@ -161,6 +182,14 @@ public final class PostgresLiveRuntimeFactory {
                     slotFailover,
                     slotOwnership)));
     validateStartLsnAvailability(loadedCheckpoint, replicationResources.slot(), config.sourceId(), checkpointStore);
+    if (loadedCheckpoint != null) {
+      validateStartLsnAgainstServer(
+          loadedCheckpoint,
+          replicationResources.slot(),
+          visibilityProbe.currentWalInsertLsn(sqlConnection),
+          config.sourceId(),
+          checkpointStore);
+    }
 
     PostgresPgoutputStream stream =
         streamFactory.open(
@@ -190,6 +219,7 @@ public final class PostgresLiveRuntimeFactory {
               watermarkWriter,
               heartbeatWriter,
               session,
+              new PostgresVisibilityGuard(visibilityProbe, statusInterval),
               tap),
           chunkReader,
           loadedCheckpoint == null ? null : loadedCheckpoint.displayValue());
@@ -262,6 +292,53 @@ public final class PostgresLiveRuntimeFactory {
         "PostgreSQL logical slot no longer retains required checkpoint LSN "
             + loadedCheckpoint.displayValue()
             + "; full dump required because data loss was detected";
+    checkpointStore.saveFullDumpRequiredSignal(sourceId, null, reason);
+    throw new IllegalStateException(reason);
+  }
+
+  /**
+   * Open-time checks of the local checkpoint against the server (commit-visibility premise 2: the
+   * stream's start point is not ahead of the server's WAL).
+   *
+   * <ul>
+   *   <li>A slot {@code confirmed_flush_lsn} above the local checkpoint is logged: the server then
+   *       starts streaming at its confirmed position, skipping transactions DBLog never
+   *       acknowledged. Possible only after an automatic flush (disabled by this adapter) or an
+   *       external slot advance.
+   *   <li>A local checkpoint above {@code pg_current_wal_insert_lsn()} fails closed with a
+   *       full-dump-required signal: the server lost WAL that DBLog already consumed, for example
+   *       after a failover to a standby that was behind.
+   * </ul>
+   */
+  private static void validateStartLsnAgainstServer(
+      PostgresLsn loadedCheckpoint,
+      PostgresReplicationSlotState slotState,
+      PostgresLsn serverWalInsertLsn,
+      String sourceId,
+      PostgresSourceCheckpointStore checkpointStore) {
+    slotState
+        .confirmedFlushLsn()
+        .filter(confirmedFlush -> confirmedFlush.compareTo(loadedCheckpoint) > 0)
+        .ifPresent(
+            confirmedFlush ->
+                log.warn(
+                    "PostgreSQL logical slot {} confirmed_flush_lsn {} is above the local checkpoint"
+                        + " {}; the server streams from its confirmed position, so transactions in"
+                        + " between were confirmed without DBLog acknowledging them (automatic"
+                        + " flush or an external slot advance)",
+                    slotState.slotName(),
+                    confirmedFlush.displayValue(),
+                    loadedCheckpoint.displayValue()));
+    if (loadedCheckpoint.compareTo(serverWalInsertLsn) <= 0) {
+      return;
+    }
+    String reason =
+        "PostgreSQL local checkpoint LSN "
+            + loadedCheckpoint.displayValue()
+            + " is ahead of the server's current WAL insert position "
+            + serverWalInsertLsn.displayValue()
+            + "; the server lost WAL that DBLog already consumed (for example after a failover to"
+            + " a standby that was behind); full dump required because data loss was detected";
     checkpointStore.saveFullDumpRequiredSignal(sourceId, null, reason);
     throw new IllegalStateException(reason);
   }

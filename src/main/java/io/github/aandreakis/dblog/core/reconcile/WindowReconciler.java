@@ -22,23 +22,39 @@ import java.util.Objects;
  * and one active {@link WatermarkWindow}.
  *
  * <p>The reconciler preserves log-event order while suppressing stale snapshot rows that collide
- * with same-table log events inside the watermark window. Snapshot rows that survive reconciliation
- * are emitted only when the matching high watermark arrives.
+ * with same-table log events applied before the high watermark. Snapshot rows that survive
+ * reconciliation are emitted only when the matching high watermark arrives.
+ *
+ * <h2>Precondition</h2>
+ *
+ * <p>A session sees only log events read after its window call started: the runtime pauses log
+ * reading for the window call (low-watermark write, chunk read, high-watermark write), and the
+ * coordinator opens the session right after that call returns, before it reads the log again.
+ * The position where log reading paused is the session's <em>pause position</em>; every event the
+ * session applies lies after it in log order.
  *
  * <h2>State machine</h2>
  *
- * <p>Three semantic phases keyed off {@code lowSeen} / {@code highSeen}:
+ * <p>Two semantic phases keyed off {@code highSeen}; {@code lowSeen} only guards the watermark
+ * sequence:
  *
  * <ul>
- *   <li><b>before low</b> — non-watermark events pass through immediately.
- *   <li><b>between low and high</b> — non-watermark events pass through in original order; when an
- *       event targets the <em>same table</em> as the chunk and the same {@link PrimaryKeyHash} as
- *       a buffered snapshot row, that snapshot row is removed from the chunk buffer. A collision
- *       suppresses at most one {@code SELECT}-origin refresh row. Changes for other tables inside
- *       the window never suppress chunk rows.
+ *   <li><b>before high</b> — non-watermark events pass through in original order; when an event
+ *       targets the <em>same table</em> as the chunk and the same {@link PrimaryKeyHash} as a
+ *       buffered snapshot row, that snapshot row is removed from the chunk buffer. This holds for
+ *       events before the low watermark as well as between the low and high watermarks: on a
+ *       PostgreSQL primary a transaction can reach the log before new snapshots see it, so an
+ *       event read after the pause position but before the low watermark may be missing from
+ *       the chunk read. Removing the row loses nothing: the event itself is emitted, and every
+ *       change the chunk read saw committed before the high watermark, so its event is emitted
+ *       no later than the high watermark (before the pause position, or in this window in log
+ *       order); the key's last emitted state at the high watermark is therefore at least as new
+ *       as the selected row. A collision suppresses at most one {@code SELECT}-origin refresh
+ *       row. Changes for other tables never suppress chunk rows.
  *   <li><b>after high</b> — the remaining buffered chunk rows are emitted as {@code UPDATE} events
- *       with {@code captureOrigin=SELECT}. If the high watermark has not yet arrived, the chunk
- *       remains incomplete and the completed-chunk checkpoint must not advance.
+ *       with {@code captureOrigin=SELECT} at the high watermark, and later events pass through.
+ *       If the high watermark has not yet arrived, the chunk remains incomplete and the
+ *       completed-chunk checkpoint must not advance.
  * </ul>
  *
  * <h2>Fail-closed watermark sequence rules</h2>
@@ -80,6 +96,11 @@ public final class WindowReconciler {
     return session.snapshot();
   }
 
+  /**
+   * Open a reconciliation session for one window. The caller must open it right after the window
+   * call returns and apply only log events read after that call started (see the class Javadoc's
+   * precondition).
+   */
   public ReconciliationSession openSession(Chunk chunk, WatermarkWindow window) {
     return new ReconciliationSession(chunk, window, null, tap);
   }
@@ -101,6 +122,9 @@ public final class WindowReconciler {
    * interference detection belongs to the heartbeat path, not the watermark reconciler. Watermark
    * events with a missing or blank run id still fail closed — that is a writer-contract
    * violation, not a recoverable orphan.
+   *
+   * <p>As for {@link #openSession(Chunk, WatermarkWindow)}, the session must see only log events
+   * read after the window call started.
    */
   public ReconciliationSession openSession(
       Chunk chunk, WatermarkWindow window, String currentRunId) {
@@ -220,6 +244,11 @@ public final class WindowReconciler {
       this.tap = Objects.requireNonNull(tap, "tap");
     }
 
+    /**
+     * Apply log events in source order. Every event must have been read after this session's
+     * window call started; until the high watermark arrives, each non-watermark event removes a
+     * buffered chunk row with the same table and primary key.
+     */
     public void apply(List<ChangeEvent> logEvents) {
       Objects.requireNonNull(logEvents, "logEvents");
       for (ChangeEvent event : logEvents) {
@@ -319,7 +348,7 @@ public final class WindowReconciler {
                 .formatted(token, chunk.tableName()));
       }
 
-      if (!lowSeen || highSeen) {
+      if (highSeen) {
         emittedEvents.add(event);
         return;
       }

@@ -9,6 +9,8 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
 /**
@@ -18,13 +20,18 @@ import org.slf4j.MDC;
  * single-threaded.
  */
 public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
+  private static final Logger log = LoggerFactory.getLogger(RuntimeRequestPump.class);
   private static final Duration DEFAULT_PENDING_REQUEST_COUNT_REFRESH_INTERVAL =
       Duration.ofMillis(250);
+  private static final long RETRIED_FAILURE_LOG_INTERVAL_NANOS = Duration.ofSeconds(30).toNanos();
 
   private final RuntimeStreamingPump<TX> streamingPump;
   private final RuntimeLoopObserver<TX> observer;
   private final Duration pendingRequestCountRefreshInterval;
   private final AtomicBoolean stopRequested;
+  private long retriedFailuresSinceLog;
+  private long retriedFailureLoggedAtNanos;
+  private boolean retriedFailureLogged;
 
   public RuntimeRequestPump(RuntimeStreamingPump<TX> streamingPump) {
     this(
@@ -80,7 +87,9 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
       }
       Optional<ScheduledRequestBatch<TX>> maybeBatch = coordinator.coordinateNextBatch();
       if (maybeBatch.isEmpty()) {
-        streamingPump.drainStreaming("request-idle-drain", idleDrainTimeout);
+        // Bounded by idleDrainTimeout even under continuous traffic, so a request whose window
+        // calls are deferred (for example while source visibility is pending) is retried.
+        streamingPump.drainStreaming("request-idle-drain", idleDrainTimeout, idleDrainTimeout);
         continue;
       }
       ScheduledRequestBatch<TX> batch = maybeBatch.orElseThrow();
@@ -114,6 +123,7 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
       try {
         maybeBatch = coordinator.coordinateNextBatch();
       } catch (CoreRequestExecutionException failure) {
+        logRetriedFailure(failure);
         streamingPump.sleepPollInterval(idlePollBackoff.nextSleepIntervalAfterIdle());
         continue;
       }
@@ -149,6 +159,24 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
 
   public void requestStop() {
     stopRequested.set(true);
+  }
+
+  /** One WARN line at most every 30 s for request windows that failed and are retried. */
+  private void logRetriedFailure(CoreRequestExecutionException failure) {
+    retriedFailuresSinceLog++;
+    long now = System.nanoTime();
+    if (retriedFailureLogged
+        && now - retriedFailureLoggedAtNanos < RETRIED_FAILURE_LOG_INTERVAL_NANOS) {
+      return;
+    }
+    log.warn(
+        "request window failed and will be retried ({} failure(s) since the last report): {}",
+        retriedFailuresSinceLog,
+        failure.getMessage(),
+        failure.getCause());
+    retriedFailureLogged = true;
+    retriedFailureLoggedAtNanos = now;
+    retriedFailuresSinceLog = 0;
   }
 
   @FunctionalInterface

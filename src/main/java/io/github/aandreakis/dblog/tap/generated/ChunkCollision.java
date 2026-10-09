@@ -15,7 +15,7 @@ import com.fasterxml.jackson.annotation.JsonValue;
 /**
  * ChunkCollision
  * <p>
- * An in-window CDC event caused a PK removal from the chunk refresh buffer.
+ * A CDC event read after log reading paused for the window, and before its HIGH watermark, caused a PK removal from the chunk refresh buffer.
  * 
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -95,12 +95,12 @@ public class ChunkCollision {
     @JsonPropertyDescription("Canonical PK literal of the row dropped from the buffer. Absent when the originating row-image has no captured schema.")
     private String excludedPk;
     /**
-     * LSN of the triggering in-window CDC event.
+     * LSN of the triggering CDC event (read after the pause, before the HIGH watermark).
      * (Required)
      * 
      */
     @JsonProperty("cause_lsn")
-    @JsonPropertyDescription("LSN of the triggering in-window CDC event.")
+    @JsonPropertyDescription("LSN of the triggering CDC event (read after the pause, before the HIGH watermark).")
     private String causeLsn;
     /**
      * 
@@ -129,7 +129,7 @@ public class ChunkCollision {
      * @param sourceId
      *     Configured dblog.source.id.
      * @param causeLsn
-     *     LSN of the triggering in-window CDC event.
+     *     LSN of the triggering CDC event (read after the pause, before the HIGH watermark).
      * @param v
      *     Tap schema version; always 1.
      * @param runId
@@ -310,7 +310,7 @@ public class ChunkCollision {
     }
 
     /**
-     * LSN of the triggering in-window CDC event.
+     * LSN of the triggering CDC event (read after the pause, before the HIGH watermark).
      * (Required)
      * 
      */
@@ -320,7 +320,7 @@ public class ChunkCollision {
     }
 
     /**
-     * LSN of the triggering in-window CDC event.
+     * LSN of the triggering CDC event (read after the pause, before the HIGH watermark).
      * (Required)
      * 
      */

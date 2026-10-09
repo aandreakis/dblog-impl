@@ -7,6 +7,7 @@ import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
@@ -83,25 +84,32 @@ public final class RetryingWatermarkWindowRuntime<
   }
 
   @Override
-  public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work)
+  public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work)
       throws SQLException {
-    return retrySupport.executeWithRetry(handle -> handle.executeChunkRead(reader, work));
+    return retrySupport.executeWithRetry(handle -> handle.executeChunkRead(table, reader, work));
   }
 
   @Override
   public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-      SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
+      TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
     try {
-      return retrySupport.currentHandle().executeChunkReadInWatermarkWindow(reader, work);
+      return retrySupport.currentHandle().executeChunkReadInWatermarkWindow(table, reader, work);
     } catch (SQLException failure) {
       retrySupport.recoverAfterFailure(failure);
       throw failure;
     }
   }
 
+  /**
+   * Reads the next committed transaction. After a failure the runtime is reopened and this call
+   * returns an empty poll: the reopened runtime restarts the log from the last checkpoint under a
+   * new run id, and an open window checks the run id before each read, so it aborts before it
+   * consumes anything from the reopened runtime. Streaming reads that data on the next poll.
+   */
   @Override
   public Optional<TX> readPendingTransaction() throws SQLException {
-    return retrySupport.readWithRetry(WatermarkWindowRuntime::readPendingTransaction);
+    return retrySupport.readOrReopen(
+        WatermarkWindowRuntime::readPendingTransaction, Optional.empty());
   }
 
   @Override

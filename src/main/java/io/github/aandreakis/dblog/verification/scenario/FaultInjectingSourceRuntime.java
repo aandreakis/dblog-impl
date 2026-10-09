@@ -7,6 +7,7 @@ import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
 import io.github.aandreakis.dblog.verification.scenario.support.ScenarioFailureSupport;
@@ -53,15 +54,15 @@ public final class FaultInjectingSourceRuntime<TX extends SourceTransaction<?>>
   }
 
   @Override
-  public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work)
+  public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work)
       throws SQLException {
-    return delegate.executeChunkRead(reader, work);
+    return delegate.executeChunkRead(table, reader, work);
   }
 
   @Override
   public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-      SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
-    return delegate.executeChunkReadInWatermarkWindow(reader, work);
+      TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
+    return delegate.executeChunkReadInWatermarkWindow(table, reader, work);
   }
 
   @Override

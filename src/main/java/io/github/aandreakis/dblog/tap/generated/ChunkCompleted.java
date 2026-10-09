@@ -114,12 +114,12 @@ public class ChunkCompleted {
     @JsonPropertyDescription("Refresh SELECT rows released on HIGH watermark.")
     private Long emitted;
     /**
-     * Rows dropped due to in-window collisions.
+     * Rows dropped due to collisions with CDC events read after log reading paused for the window and before its HIGH watermark.
      * (Required)
      * 
      */
     @JsonProperty("excluded")
-    @JsonPropertyDescription("Rows dropped due to in-window collisions.")
+    @JsonPropertyDescription("Rows dropped due to collisions with CDC events read after log reading paused for the window and before its HIGH watermark.")
     private Long excluded;
     /**
      * Chunk's lastPrimaryKey. Absent when the chunk has no last-primary-key tuple.
@@ -164,7 +164,7 @@ public class ChunkCompleted {
      * @param sourceId
      *     Configured dblog.source.id.
      * @param excluded
-     *     Rows dropped due to in-window collisions.
+     *     Rows dropped due to collisions with CDC events read after log reading paused for the window and before its HIGH watermark.
      * @param emitted
      *     Refresh SELECT rows released on HIGH watermark.
      * @param v
@@ -398,7 +398,7 @@ public class ChunkCompleted {
     }
 
     /**
-     * Rows dropped due to in-window collisions.
+     * Rows dropped due to collisions with CDC events read after log reading paused for the window and before its HIGH watermark.
      * (Required)
      * 
      */
@@ -408,7 +408,7 @@ public class ChunkCompleted {
     }
 
     /**
-     * Rows dropped due to in-window collisions.
+     * Rows dropped due to collisions with CDC events read after log reading paused for the window and before its HIGH watermark.
      * (Required)
      * 
      */

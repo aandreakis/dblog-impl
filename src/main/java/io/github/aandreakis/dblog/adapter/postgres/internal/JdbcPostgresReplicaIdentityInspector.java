@@ -8,7 +8,7 @@ import java.sql.SQLException;
 import java.util.Objects;
 import java.util.Optional;
 
-/** JDBC inspector for PostgreSQL table replica identity. */
+/** JDBC inspector for PostgreSQL table replica identity and parent tables. */
 public class JdbcPostgresReplicaIdentityInspector {
   public Optional<PostgresReplicaIdentityState> readReplicaIdentity(
       Connection connection, TableId tableId) throws SQLException {
@@ -31,7 +31,10 @@ public class JdbcPostgresReplicaIdentityInspector {
         }
         return Optional.of(
             new PostgresReplicaIdentityState(
-                tableId, PostgresReplicaIdentity.fromCatalogCode(catalogCode)));
+                tableId,
+                PostgresReplicaIdentity.fromCatalogCode(catalogCode),
+                resultSet.getBoolean("partitioned"),
+                resultSet.getBoolean("has_children")));
       }
     }
   }

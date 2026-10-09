@@ -698,8 +698,13 @@ public final class PostgresTransactionStreamingSession
       throw new IllegalStateException(
           "Received a pgoutput BEGIN while another transaction was still active");
     }
+    // The string id keeps its historical signed 32-bit form for observers, NDJSON and the tap;
+    // the unsigned value travels separately for the commit-visibility check.
     currentTransaction =
-        new TransactionBuffer(Integer.toString(beginMessage.transactionId()), beginMessage.finalLsn());
+        new TransactionBuffer(
+            Integer.toString((int) beginMessage.transactionId()),
+            beginMessage.transactionId(),
+            beginMessage.finalLsn());
   }
 
   private TransactionBuffer requireActiveTransaction() {
@@ -836,15 +841,19 @@ public final class PostgresTransactionStreamingSession
   }
 
   private record TransactionBuffer(
-      String transactionId, PostgresLsn beginFinalLsn, List<ChangeEvent> events) {
-    private TransactionBuffer(String transactionId, PostgresLsn beginFinalLsn) {
-      this(transactionId, beginFinalLsn, new ArrayList<>());
+      String transactionId,
+      long transactionXid,
+      PostgresLsn beginFinalLsn,
+      List<ChangeEvent> events) {
+    private TransactionBuffer(String transactionId, long transactionXid, PostgresLsn beginFinalLsn) {
+      this(transactionId, transactionXid, beginFinalLsn, new ArrayList<>());
     }
 
     private PostgresPgoutputTransaction commit(
         PostgresPgoutputDecoder.CommitMessage commitMessage, PostgresLsn checkpointLsn) {
       return new PostgresPgoutputTransaction(
           transactionId,
+          transactionXid,
           beginFinalLsn,
           commitMessage.commitLsn(),
           commitMessage.endLsn(),

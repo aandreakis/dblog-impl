@@ -103,6 +103,75 @@ class WindowReconcilerTests {
   }
 
   @Test
+  void eventsBeforeTheLowWatermarkCollideButOnlyForTheSameTableAndKey() {
+    // A session sees only events read after its window call started. On a PostgreSQL primary an
+    // event read after that pause but before the low watermark can be missing from the chunk
+    // read, so it removes the chunk row; events for other keys or tables do not.
+    TableSchema schema = schema();
+    TableSchema orders = ordersSchema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-before-low",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(row("1", "old-a"), row("2", "old-b"), row("3", "old-c")),
+            "3",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-b"), new WatermarkToken("hw-b"));
+
+    List<ChangeEvent> logEvents =
+        List.of(
+            logInsert(schema.tableId(), "1", "inserted-before-low", 1),
+            logUpdate(orders.tableId(), "2", "order-2", 2),
+            logInsert(schema.tableId(), "9", "outside-chunk", 3),
+            watermark(schema.tableId(), "lw-b"),
+            logDelete(schema.tableId(), "3", 4),
+            watermark(schema.tableId(), "hw-b"));
+
+    ReconciliationResult result =
+        new WindowReconciler(NoopTap.INSTANCE).reconcile(chunk, window, logEvents);
+
+    assertThat(result.chunkCompleted()).isTrue();
+    assertThat(result.emittedEvents())
+        .extracting(
+            event -> event.captureOrigin() + ":" + event.tableId().tableName() + ":" + event.primaryKey().get("id"))
+        .containsExactly(
+            "LOG:users:1", "LOG:orders:2", "LOG:users:9", "LOG:users:3", "SELECT:users:2");
+  }
+
+  @Test
+  void eventsAfterTheHighWatermarkPassThroughWithoutRemovingEmittedRows() {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-after-high",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(row("1", "old-a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-a"), new WatermarkToken("hw-a"));
+
+    ReconciliationResult result =
+        new WindowReconciler(NoopTap.INSTANCE)
+            .reconcile(
+                chunk,
+                window,
+                List.of(
+                    watermark(schema.tableId(), "lw-a"),
+                    watermark(schema.tableId(), "hw-a"),
+                    logUpdate(schema.tableId(), "1", "after-high", 5)));
+
+    assertThat(result.emittedEvents())
+        .extracting(event -> event.captureOrigin() + ":" + event.primaryKey().get("id"))
+        .containsExactly("SELECT:1", "LOG:1");
+  }
+
+  @Test
   void keepsSnapshotRowsWhenOtherTablesChangeInsideWindow() {
     TableSchema schema = schema();
     TableSchema orders = ordersSchema();

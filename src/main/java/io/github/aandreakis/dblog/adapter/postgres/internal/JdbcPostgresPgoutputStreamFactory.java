@@ -40,9 +40,16 @@ public final class JdbcPostgresPgoutputStreamFactory implements PostgresPgoutput
     if (serverVersion.supportsPgoutputOriginOption()) {
       builder = builder.withSlotOption("origin", "none");
     }
+    // Automatic flush off: with it on, pgJDBC raises the flush position on a keepalive to the
+    // server's send position when its last reported flush is at or above the start of the last
+    // received message, so the server could confirm transactions DBLog has received but not yet
+    // acknowledged (for example ones buffered in an open window). The flush position now moves
+    // only through acknowledge().
     builder =
-        builder.withStatusInterval(
-            Math.toIntExact(request.statusInterval().toMillis()), TimeUnit.MILLISECONDS);
+        builder
+            .withStatusInterval(
+                Math.toIntExact(request.statusInterval().toMillis()), TimeUnit.MILLISECONDS)
+            .withAutomaticFlush(false);
     if (request.startLsn() != null) {
       builder = builder.withStartPosition(LogSequenceNumber.valueOf(request.startLsn().asLong()));
     }

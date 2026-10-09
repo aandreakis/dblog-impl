@@ -31,10 +31,21 @@ the following hold:
   selected-column contract at startup
 - all captured tables for one runtime request belong to the same actual MySQL
   database
+- `binlog_order_commits=ON` (the default). DBLog relies on it but does not
+  check it
 
 The `binlog_row_metadata=FULL` requirement is deliberate: DBLog depends on
 column names in `TABLE_MAP` events so row decoding remains stable across an
 offline `ALTER`.
+
+The `binlog_order_commits=ON` requirement keeps chunk reads complete. With it,
+transactions commit in the storage engine in binlog order, so once the
+low-watermark write returns, the chunk read sees every transaction logged
+before it, including every transaction DBLog has already read from the
+binlog. With it off, a chunk read can miss a change DBLog has already passed
+to the sink, and the window then emits the older row after that change. DBLog has no check that would
+catch this on MySQL; the PostgreSQL adapter, whose source gives no such
+guarantee, checks visibility itself (see `docs/adapters/postgres.md`).
 
 ### Transport security (TLS)
 
@@ -145,6 +156,11 @@ uncertain.
   chunk reads
 - targeted repair reuses the same watermark-window machinery as ordinary table
   dumps
+- a binlog thread reads events into a bounded in-process queue, and the
+  runtime's loop thread stops draining that queue while a window call runs. A
+  window reconciles every log event drained after that pause position and
+  before the high watermark against the chunk rows, not only the events after
+  the low watermark
 
 ### Temporal value limitation
 
@@ -167,8 +183,9 @@ origins. `mysql-binlog-connector-java` builds its `TIME` row values as a
 `TIME(6)` lose their last three digits on the live path regardless of what the
 chunk read does. The chunk read is deliberately held at the same ceiling rather
 than reading full microseconds: making the two origins disagree would hide the
-in-window collision between a snapshot row and a fresher log event for the same
-row. PostgreSQL is not limited this way (see `docs/adapters/postgres.md`).
+collision between a snapshot row and a fresher log event for the same row
+inside a watermark window. PostgreSQL is not limited this way (see
+`docs/adapters/postgres.md`).
 
 Two related edges are unsupported rather than approximated:
 

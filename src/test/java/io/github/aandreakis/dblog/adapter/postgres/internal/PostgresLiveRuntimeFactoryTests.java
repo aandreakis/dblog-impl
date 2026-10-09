@@ -118,7 +118,8 @@ class PostgresLiveRuntimeFactoryTests {
                     new PostgresReplicaIdentityState(tableId, PostgresReplicaIdentity.FULL));
               }
             },
-            new PostgresReplicaIdentityPolicy());
+            new PostgresReplicaIdentityPolicy(),
+            new FakePostgresVisibilityProbe());
     TableSchema schema =
         TableSchema.create(
             new io.github.aandreakis.dblog.core.model.TableId("appdb", "public", "customers"),
@@ -231,7 +232,8 @@ class PostgresLiveRuntimeFactoryTests {
                     new PostgresReplicaIdentityState(t, PostgresReplicaIdentity.FULL));
               }
             },
-            new PostgresReplicaIdentityPolicy());
+            new PostgresReplicaIdentityPolicy(),
+            new FakePostgresVisibilityProbe());
     TableSchema schema =
         TableSchema.create(
             new io.github.aandreakis.dblog.core.model.TableId("appdb", "public", "customers"),
@@ -274,5 +276,201 @@ class PostgresLiveRuntimeFactoryTests {
                   + " it until a runtime is returned")
           .isFalse();
     }
+  }
+
+  @Test
+  void failsClosedWhenTheLocalCheckpointIsAheadOfTheServerWal() throws Exception {
+    FakePostgresVisibilityProbe probe = new FakePostgresVisibilityProbe();
+    probe.walInsertLsn = PostgresLsn.parse("0/20");
+    PostgresLiveRuntimeFactory factory = factoryWithSlot(java.util.Optional.empty(), probe);
+
+    try (H2RuntimeStateStore stateStore =
+            new H2RuntimeStateStore(tempDir.resolve("checkpoint-ahead"));
+        Connection sqlConnection =
+            DriverManager.getConnection("jdbc:h2:mem:pg_checkpoint_ahead;DB_CLOSE_DELAY=-1")) {
+      PostgresSourceCheckpointStore checkpointStore = new PostgresSourceCheckpointStore(stateStore);
+      checkpointStore.save("sourceA", PostgresLsn.parse("0/2A"));
+
+      org.assertj.core.api.Assertions.assertThatThrownBy(
+              () -> open(factory, sqlConnection, checkpointStore))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("ahead of the server's current WAL insert position 0/20")
+          .hasMessageContaining("full dump required");
+      assertThat(stateStore.schemas().loadFullDumpRequiredSignals())
+          .singleElement()
+          .satisfies(signal -> assertThat(signal.reason()).contains("0/2A"));
+    }
+  }
+
+  @Test
+  void refusesToOpenWhenACapturedTableIsPartitioned() throws Exception {
+    FakePostgresVisibilityProbe probe = new FakePostgresVisibilityProbe();
+    PostgresLiveRuntimeFactory factory = factoryWithSlot(java.util.Optional.empty(), probe, true);
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("partitioned"));
+        Connection sqlConnection =
+            DriverManager.getConnection("jdbc:h2:mem:pg_partitioned;DB_CLOSE_DELAY=-1")) {
+      PostgresSourceCheckpointStore checkpointStore = new PostgresSourceCheckpointStore(stateStore);
+
+      org.assertj.core.api.Assertions.assertThatThrownBy(
+              () -> open(factory, sqlConnection, checkpointStore))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("must be leaf tables")
+          .hasMessageContaining("appdb.public.customers is a partitioned table");
+      assertThat(probe.calls).isEmpty();
+    }
+  }
+
+  @Test
+  void opensWhenTheSlotConfirmedPositionIsAboveTheLocalCheckpoint() throws Exception {
+    // Logged as a warning (only possible after automatic flush or an external slot advance),
+    // not a failure.
+    FakePostgresVisibilityProbe probe = new FakePostgresVisibilityProbe();
+    PostgresLiveRuntimeFactory factory =
+        factoryWithSlot(java.util.Optional.of(PostgresLsn.parse("0/40")), probe);
+
+    try (H2RuntimeStateStore stateStore =
+            new H2RuntimeStateStore(tempDir.resolve("slot-confirmed-ahead"));
+        Connection sqlConnection =
+            DriverManager.getConnection("jdbc:h2:mem:pg_slot_confirmed_ahead;DB_CLOSE_DELAY=-1")) {
+      PostgresSourceCheckpointStore checkpointStore = new PostgresSourceCheckpointStore(stateStore);
+      checkpointStore.save("sourceA", PostgresLsn.parse("0/2A"));
+
+      assertThat(open(factory, sqlConnection, checkpointStore).runtime())
+          .isInstanceOf(PostgresLiveStreamingRuntime.class);
+      assertThat(probe.calls).containsExactly("wal_insert_lsn");
+      assertThat(stateStore.schemas().loadFullDumpRequiredSignals()).isEmpty();
+    }
+  }
+
+  @Test
+  void skipsTheServerWalCheckWithoutALocalCheckpointAndDefersTheCapture() throws Exception {
+    FakePostgresVisibilityProbe probe = new FakePostgresVisibilityProbe();
+    PostgresLiveRuntimeFactory factory = factoryWithSlot(java.util.Optional.empty(), probe);
+
+    try (H2RuntimeStateStore stateStore =
+            new H2RuntimeStateStore(tempDir.resolve("no-checkpoint"));
+        Connection sqlConnection =
+            DriverManager.getConnection("jdbc:h2:mem:pg_no_checkpoint;DB_CLOSE_DELAY=-1")) {
+      PostgresSourceCheckpointStore checkpointStore = new PostgresSourceCheckpointStore(stateStore);
+
+      open(factory, sqlConnection, checkpointStore);
+
+      // The capture runs lazily at the runtime's first guarded read, not at open.
+      assertThat(probe.calls).isEmpty();
+    }
+  }
+
+  private static io.github.aandreakis.dblog.adapter.api.OpenedSourceRuntime<?> open(
+      PostgresLiveRuntimeFactory factory,
+      Connection sqlConnection,
+      PostgresSourceCheckpointStore checkpointStore)
+      throws Exception {
+    TableSchema schema =
+        TableSchema.create(
+            new io.github.aandreakis.dblog.core.model.TableId("appdb", "public", "customers"),
+            List.of(new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false)),
+            Instant.parse("2026-04-11T00:00:00Z"));
+    return factory.open(
+        new RelationalSourceConfig(
+            "sourceA",
+            "jdbc:postgresql://127.0.0.1:5432/appdb",
+            "postgres",
+            "secret",
+            "appdb",
+            List.of("public.customers"),
+            Map.of("postgres.publicationName", "pub", "postgres.slotName", "slot"),
+            false),
+        sqlConnection,
+        mock(Connection.class),
+        List.of(schema),
+        new JdbcPostgresChunkReader(),
+        new JdbcPostgresWatermarkTableHelper(),
+        new JdbcPostgresHeartbeatTableHelper(),
+        checkpointStore,
+        NoopTap.INSTANCE);
+  }
+
+  private static PostgresLiveRuntimeFactory factoryWithSlot(
+      java.util.Optional<PostgresLsn> confirmedFlushLsn, FakePostgresVisibilityProbe probe) {
+    return factoryWithSlot(confirmedFlushLsn, probe, false);
+  }
+
+  private static PostgresLiveRuntimeFactory factoryWithSlot(
+      java.util.Optional<PostgresLsn> confirmedFlushLsn,
+      FakePostgresVisibilityProbe probe,
+      boolean capturedTablePartitioned) {
+    return new PostgresLiveRuntimeFactory(
+        (connection, request) ->
+            new PostgresPgoutputStream() {
+              @Override
+              public java.util.Optional<java.nio.ByteBuffer> readPending() {
+                return java.util.Optional.empty();
+              }
+
+              @Override
+              public java.util.Optional<PostgresLsn> lastReceiveLsn() {
+                return java.util.Optional.empty();
+              }
+
+              @Override
+              public void setAppliedLsn(PostgresLsn lsn) {}
+
+              @Override
+              public void setFlushedLsn(PostgresLsn lsn) {}
+
+              @Override
+              public void forceUpdateStatus() {}
+
+              @Override
+              public void close() {}
+            },
+        new PostgresReplicationResourcesPreflight(
+            new PostgresPublicationManager() {
+              @Override
+              public java.util.Optional<PostgresPublicationState> readPublication(
+                  java.sql.Connection c, String d, String p) {
+                return java.util.Optional.empty();
+              }
+
+              @Override
+              public PostgresPublicationState ensurePublication(
+                  java.sql.Connection c, PostgresPublicationConfig cfg) {
+                return new PostgresPublicationState(
+                    cfg.databaseName(), cfg.publicationName(), false, false, true, true, true,
+                    false, false,
+                    cfg.capturedTables().stream()
+                        .map(t -> new PostgresPublicationTableState(t, false, false))
+                        .toList());
+              }
+            },
+            new PostgresReplicationSlotManager() {
+              @Override
+              public java.util.Optional<PostgresReplicationSlotState> readSlot(
+                  java.sql.Connection c, String s) {
+                return java.util.Optional.empty();
+              }
+
+              @Override
+              public PostgresReplicationSlotState ensureLogicalSlot(
+                  java.sql.Connection c, PostgresReplicationSlotConfig cfg) {
+                return new PostgresReplicationSlotState(
+                    cfg.slotName(), "logical", cfg.databaseName(), cfg.pluginName(),
+                    cfg.temporary(), false, cfg.twoPhase(), cfg.failover(),
+                    java.util.Optional.of(PostgresLsn.parse("0/10")),
+                    confirmedFlushLsn, "", "");
+              }
+            }),
+        new JdbcPostgresReplicaIdentityInspector() {
+          @Override
+          public java.util.Optional<PostgresReplicaIdentityState> readReplicaIdentity(
+              java.sql.Connection c, io.github.aandreakis.dblog.core.model.TableId t) {
+            return java.util.Optional.of(
+                new PostgresReplicaIdentityState(
+                    t, PostgresReplicaIdentity.FULL, capturedTablePartitioned, false));
+          }
+        },
+        new PostgresReplicaIdentityPolicy(),
+        probe);
   }
 }

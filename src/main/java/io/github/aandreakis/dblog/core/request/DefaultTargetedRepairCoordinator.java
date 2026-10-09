@@ -4,7 +4,6 @@ import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
-import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.reconcile.Chunk;
 import io.github.aandreakis.dblog.core.reconcile.WatermarkWindow;
 import io.github.aandreakis.dblog.core.reconcile.WindowReconciler;
@@ -96,31 +95,50 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
     // Single SELECT inside the watermark window (paper Algorithm 1 step 3). An empty result
     // means none of the requested primary keys currently exist; report all as missing. We
     // still drive the in-flight transactions through a reconciler session so log events that
-    // committed between LW and HW reach the sink (they would otherwise be destructively popped
+    // committed before the HW reach the sink (they would otherwise be destructively popped
     // from the source queue by an HW-search loop).
+    OpenedWindow opened = openWindow(request, schema, canonicalRequestedKeys);
+    if (opened.chunk().isEmpty()) {
+      TargetedRepairDrainBatch<TX> drain =
+          readUntilDrainComplete(request, opened, canonicalRequestedKeys);
+      return new TargetedRepairResult<>(Optional.of(drain), canonicalRequestedKeys);
+    }
+
+    Chunk chunk = opened.chunk().orElseThrow();
+    runtime.updateCapturedSchema(chunk.schema());
+    List<PrimaryKeyTuple> missingPrimaryKeys = missingRequestedKeys(canonicalRequestedKeys, chunk);
+    tap.onChunkSelected(request.requestId(), chunk);
+    TargetedRepairBatch<TX> batch = readUntilRepairComplete(request, chunk, opened, missingPrimaryKeys);
+    return new TargetedRepairResult<>(Optional.of(batch), missingPrimaryKeys);
+  }
+
+  /**
+   * Runs the window call and opens its reconciliation session. This is the only place that opens a
+   * repair window, and nothing between the two reads the log: the session must see only events
+   * read after the window call started (the {@link WindowReconciler} precondition). The only work
+   * in between is in memory: recording the runtime's run id and the schema check of the selected
+   * rows, which decides the chunk the session buffers.
+   */
+  private OpenedWindow openWindow(
+      DumpRequest request, TableSchema schema, List<PrimaryKeyTuple> canonicalRequestedKeys) {
     WatermarkWindowResult<Optional<Chunk>> windowResult =
         executeSql(
             () ->
                 runtime.executeChunkReadInWatermarkWindow(
+                    schema.tableId(),
                     chunkReader,
                     (reader, window) ->
                         reader.targetedPrimaryKeyTuples(
                             request.requestId(), schema, canonicalRequestedKeys)),
             "coordinate targeted primary keys within watermark window");
-    Optional<Chunk> coordinatedChunk = windowResult.value();
-    if (coordinatedChunk.isEmpty()) {
-      TargetedRepairDrainBatch<TX> drain =
-          readUntilDrainComplete(request, schema, windowResult.window(), canonicalRequestedKeys);
-      return new TargetedRepairResult<>(Optional.of(drain), canonicalRequestedKeys);
-    }
-
-    Chunk chunk = acceptCompatibleChunk(schema, coordinatedChunk.orElseThrow());
-    runtime.updateCapturedSchema(chunk.schema());
-    List<PrimaryKeyTuple> missingPrimaryKeys = missingRequestedKeys(canonicalRequestedKeys, chunk);
-    tap.onChunkSelected(request.requestId(), chunk);
-    TargetedRepairBatch<TX> batch =
-        readUntilRepairComplete(request, chunk, windowResult.window(), missingPrimaryKeys);
-    return new TargetedRepairResult<>(Optional.of(batch), missingPrimaryKeys);
+    String windowRunId = runtime.currentRunId();
+    Optional<Chunk> chunk = windowResult.value().map(selected -> acceptCompatibleChunk(schema, selected));
+    WindowReconciler.ReconciliationSession session =
+        windowReconciler.openSession(
+            chunk.orElseGet(() -> Chunk.drainOnly(request.requestId(), schema)),
+            windowResult.window(),
+            windowRunId);
+    return new OpenedWindow(windowResult.window(), chunk, windowRunId, session);
   }
 
   @Override
@@ -160,26 +178,30 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
    * the targeted-primary-key SELECT returned zero rows.
    */
   private TargetedRepairDrainBatch<TX> readUntilDrainComplete(
-      DumpRequest request,
-      TableSchema schema,
-      WatermarkWindow window,
-      List<PrimaryKeyTuple> missingPrimaryKeys) {
-    Chunk drainChunk = Chunk.drainOnly(request.requestId(), schema);
-    WindowReconciler.ReconciliationSession session =
-        windowReconciler.openSession(drainChunk, window, runtime.currentRunId());
+      DumpRequest request, OpenedWindow opened, List<PrimaryKeyTuple> missingPrimaryKeys) {
+    WindowReconciler.ReconciliationSession session = opened.session();
     while (true) {
-      TX transaction = awaitTransaction();
+      TX transaction = awaitTransaction(opened.runId());
       session.apply(transaction.events());
       if (session.chunkCompleted()) {
         return new TargetedRepairDrainBatch<>(
-            request, window, missingPrimaryKeys, session.emittedEvents(), transaction);
+            request, opened.window(), missingPrimaryKeys, session.emittedEvents(), transaction);
       }
     }
   }
 
-  private TX awaitTransaction() {
+  /**
+   * Waits for the next committed transaction of the window's run. Before every read it checks that
+   * the runtime was not reopened since the window started: a read that reopens the runtime returns
+   * an empty poll (see {@code RetryingWatermarkWindowRuntime}), so the window aborts before it
+   * consumes anything from the reopened runtime, whose log restarts at the last checkpoint and
+   * must reach the next reader intact. It checks again after an empty poll, so a reopen aborts the
+   * window right away, also when the reconnect outlasted the wait deadline.
+   */
+  private TX awaitTransaction(String windowRunId) {
     long deadline = System.nanoTime() + transactionWaitTimeout.toNanos();
     while (System.nanoTime() < deadline) {
+      requireWindowRun(windowRunId);
       try {
         Optional<TX> transaction = runtime.readPendingTransaction();
         if (transaction.isPresent()) {
@@ -190,6 +212,9 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
       } catch (Exception ex) {
         throw executionFailure("await " + transactionLabel, ex);
       }
+      // Also after an empty poll: a reopen that outlasted the wait deadline still aborts the
+      // window as retryable instead of ending in the timeout.
+      requireWindowRun(windowRunId);
       sleepPollInterval();
     }
     throw new IllegalStateException(
@@ -201,40 +226,37 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
   private TargetedRepairBatch<TX> readUntilRepairComplete(
       DumpRequest request,
       Chunk chunk,
-      WatermarkWindow window,
+      OpenedWindow opened,
       List<PrimaryKeyTuple> missingPrimaryKeys) {
-    return readUntilRepairComplete(request, chunk, window, missingPrimaryKeys, List.of());
-  }
-
-  private TargetedRepairBatch<TX> readUntilRepairComplete(
-      DumpRequest request,
-      Chunk chunk,
-      WatermarkWindow window,
-      List<PrimaryKeyTuple> missingPrimaryKeys,
-      List<ChangeEvent> initialLogEvents) {
-    WindowReconciler.ReconciliationSession reconciliationSession =
-        windowReconciler.openSession(chunk, window, runtime.currentRunId());
-    if (!initialLogEvents.isEmpty()) {
-      reconciliationSession.apply(initialLogEvents);
-      if (reconciliationSession.chunkCompleted()) {
-        throw new IllegalStateException(
-            adapterLabel
-                + " completed targeted repair reconciliation before a checkpoint transaction was available for "
-                + chunk.schema().tableId().displayName());
-      }
-    }
+    WindowReconciler.ReconciliationSession reconciliationSession = opened.session();
     while (true) {
-      TX transaction = awaitTransaction();
+      TX transaction = awaitTransaction(opened.runId());
       reconciliationSession.apply(transaction.events());
       if (reconciliationSession.chunkCompleted()) {
         return new TargetedRepairBatch<>(
             request,
             chunk,
-            window,
+            opened.window(),
             missingPrimaryKeys,
             reconciliationSession.emittedEvents(),
             transaction);
       }
+    }
+  }
+
+  /**
+   * Fails the open window when the runtime was reopened after the window call returned (for
+   * example by the source retry path after a lost connection). A reopened runtime has a new run
+   * id, drops the old run's watermarks and restarts the log from the last checkpoint, so the
+   * window's high watermark would never arrive. The failure is retryable: the repair reruns.
+   * It runs only before a read, never between a read and applying its transaction, so it
+   * discards nothing: the transactions the abandoned window applied are replayed by the
+   * reopened runtime from the last checkpoint.
+   */
+  private void requireWindowRun(String windowRunId) {
+    if (!Objects.equals(windowRunId, runtime.currentRunId())) {
+      throw new CoreRequestExecutionException(
+          adapterLabel + " runtime reopened during an open window; the window will be retried");
     }
   }
 
@@ -311,6 +333,12 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
     }
     return value;
   }
+
+  private record OpenedWindow(
+      WatermarkWindow window,
+      Optional<Chunk> chunk,
+      String runId,
+      WindowReconciler.ReconciliationSession session) {}
 
   @FunctionalInterface
   private interface SqlAction<T> {

@@ -21,7 +21,9 @@ public final class PostgresPgoutputDecoder {
       }
       DecodedMessage decoded =
           switch (readTag(message)) {
-            case 'B' -> new BeginMessage(readLsn(message), readTimestamp(message), message.getInt());
+            case 'B' ->
+                new BeginMessage(
+                    readLsn(message), readTimestamp(message), Integer.toUnsignedLong(message.getInt()));
             case 'C' -> decodeCommit(message);
             case 'R' -> decodeRelation(message);
             case 'Y' -> new TypeMessage(message.getInt(), namespaceOrPgCatalog(readString(message)), readString(message));
@@ -257,7 +259,11 @@ public final class PostgresPgoutputDecoder {
 
   public sealed interface DecodedMessage {}
 
-  public record BeginMessage(PostgresLsn finalLsn, Instant commitTimestamp, int transactionId)
+  /**
+   * pgoutput BEGIN. {@code transactionId} is the 32-bit top-level transaction id read as an
+   * unsigned value (0 to 2^32 - 1).
+   */
+  public record BeginMessage(PostgresLsn finalLsn, Instant commitTimestamp, long transactionId)
       implements DecodedMessage {}
 
   public record CommitMessage(PostgresLsn commitLsn, PostgresLsn endLsn, Instant commitTimestamp)

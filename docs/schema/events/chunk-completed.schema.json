@@ -15,7 +15,7 @@
     "request_id":  { "type": "string" },
     "table":       { "type": "string" },
     "emitted":     { "description": "Refresh SELECT rows released on HIGH watermark.", "type": "integer", "minimum": 0 },
-    "excluded":    { "description": "Rows dropped due to in-window collisions.", "type": "integer", "minimum": 0 },
+    "excluded":    { "description": "Rows dropped due to collisions with CDC events read after log reading paused for the window and before its HIGH watermark.", "type": "integer", "minimum": 0 },
     "last_pk":     { "description": "Chunk's lastPrimaryKey. Absent when the chunk has no last-primary-key tuple.", "type": "string" },
     "lsn":         { "description": "HIGH watermark's LSN — the refresh rows share it.", "type": "string" },
     "duration_ms": { "description": "Wall time from watermark.written LOW to this event.", "type": "integer", "minimum": 0 },

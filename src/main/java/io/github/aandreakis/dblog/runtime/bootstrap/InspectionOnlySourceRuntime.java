@@ -13,6 +13,7 @@ import io.github.aandreakis.dblog.adapter.api.WatermarkMetadataWriter;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowWork;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.model.CaptureOrigin;
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
@@ -173,7 +174,7 @@ public final class InspectionOnlySourceRuntime
   }
 
   @Override
-  public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work)
+  public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work)
       throws SQLException {
     return executeSqlWork(
         connection -> work.execute(new ConnectionBoundChunkReader(connection, reader)));
@@ -181,7 +182,7 @@ public final class InspectionOnlySourceRuntime
 
   @Override
   public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-      SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
+      TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
     return executeWithinWatermarkWindow(
         (connection, window) ->
             work.execute(new ConnectionBoundChunkReader(connection, reader), window));

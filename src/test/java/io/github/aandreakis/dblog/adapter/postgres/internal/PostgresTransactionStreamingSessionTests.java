@@ -71,6 +71,7 @@ class PostgresTransactionStreamingSessionTests {
       PostgresPgoutputTransaction transaction = session.readPendingTransaction().orElseThrow();
 
       assertThat(transaction.transactionId()).isEqualTo("42");
+      assertThat(transaction.transactionXid()).isEqualTo(42L);
       assertThat(transaction.beginFinalLsn()).isEqualTo(PostgresLsn.parse("0/16DA010"));
       assertThat(transaction.commitLsn()).isEqualTo(PostgresLsn.parse("0/16DA018"));
       assertThat(transaction.endLsn()).isEqualTo(PostgresLsn.parse("0/16DA020"));

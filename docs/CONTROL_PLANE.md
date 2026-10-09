@@ -68,6 +68,11 @@ Important semantics:
 - `COMPLETED` and `FAILED` are terminal,
 - chunk-level progress is persisted at batch boundaries, so a process restart
   resumes `ACTIVE` work from the last completed chunk without re-reading.
+- on PostgreSQL a dump or repair request can wait without progress while
+  transactions DBLog already read from the log are not yet visible to new
+  reads, for example while commits wait for a synchronous standby. The request
+  keeps its state and is retried; see
+  [adapters/postgres.md](adapters/postgres.md#commit-visibility).
 
 ### 3.1 Terminal-state retention
 
@@ -301,7 +306,7 @@ Thirteen event kinds, grouped by what they observe:
 | `watermark.written`     | DBLog wrote a LOW or HIGH watermark row on `dblog_meta.watermarks`.                                   |
 | `watermark.received`    | The reconciler observed the LOW or HIGH watermark token come back on the source change log.          |
 | `chunk.selected`        | A chunk SELECT finished inside the currently open watermark window.                                   |
-| `chunk.collision`       | An in-window CDC event caused a PK removal from the chunk refresh buffer.                             |
+| `chunk.collision`       | A CDC event read after log reading paused for the window, and before its HIGH watermark, caused a PK removal from the chunk refresh buffer. |
 | `chunk.completed`       | HIGH watermark observed, refresh rows emitted, chunk acknowledged.                                    |
 | `checkpoint.advanced`   | Buffered streaming checkpoint rolled forward.                                                         |
 | `request.transition`    | A dump request's durable state changed.                                                               |

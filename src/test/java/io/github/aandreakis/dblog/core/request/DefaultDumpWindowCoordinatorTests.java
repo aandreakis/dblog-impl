@@ -7,8 +7,11 @@ import io.github.aandreakis.dblog.adapter.api.BoundChunkReader;
 import io.github.aandreakis.dblog.adapter.api.ChunkReadWithWindowWork;
 import io.github.aandreakis.dblog.adapter.api.ChunkReadWork;
 import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
+import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
+import io.github.aandreakis.dblog.adapter.mysql.MySqlBinlogTransaction;
+import io.github.aandreakis.dblog.adapter.mysql.MySqlSourcePosition;
 import io.github.aandreakis.dblog.core.model.CaptureOrigin;
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
@@ -632,6 +635,290 @@ class DefaultDumpWindowCoordinatorTests {
     }
   }
 
+  @Test
+  void mySqlChunkKeyChangedBeforeTheLowWatermarkIsNotWrittenBackFromTheChunk() throws Exception {
+    // The window rule is source-neutral: the first transaction read after the window call (here
+    // a MySQL binlog transaction committed before the low watermark) is applied to the session
+    // and removes the chunk row with the same key.
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-mysql-before-low",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a"), Map.of("id", "2", "name", "stale-b")),
+            "2",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-my"), new WatermarkToken("hw-my"));
+    MySqlBinlogTransaction beforeLow =
+        mySqlTransaction("tx-before-low", 10, List.of(logUpdate(schema.tableId(), "2", "fresh-b", 10)));
+    MySqlBinlogTransaction low =
+        mySqlTransaction("tx-low", 11, List.of(watermark(schema.tableId(), "lw-my")));
+    MySqlBinlogTransaction high =
+        mySqlTransaction("tx-high", 12, List.of(watermark(schema.tableId(), "hw-my")));
+    ScriptedRuntime<MySqlBinlogTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("2"))),
+            Optional.of(chunk),
+            List.of(beforeLow, low, high));
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("mysql-key-before-low"))) {
+      DefaultDumpWindowCoordinator<MySqlBinlogTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "MySQL",
+              "binlog transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("2")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      DumpWindowBatch<MySqlBinlogTransaction> batch =
+          (DumpWindowBatch<MySqlBinlogTransaction>)
+              coordinator.coordinateNextTableChunk("job-mysql-before-low", schema, 100).orElseThrow();
+
+      assertThat(batch.emittedEvents())
+          .extracting(event -> event.captureOrigin() + ":" + event.primaryKey().get("id"))
+          .containsExactly("LOG:2", "SELECT:1");
+      assertThat(batch.checkpointTransaction()).isEqualTo(high);
+      // The window call comes before every log read of the session.
+      assertThat(runtime.calls).containsExactly("chunk-read", "window", "read", "read", "read");
+    }
+  }
+
+  @Test
+  void runtimeReopenedDuringAnOpenChunkWindowAbortsTheWindowRetryably() throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-reopen",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-reopen"), new WatermarkToken("hw-reopen"));
+    TestTransaction replayed =
+        new TestTransaction(
+            "tx-replayed",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "1", "replayed-after-reopen", 1)));
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of(replayed));
+    // The source retry path reopens the runtime inside the first log read: the new runtime has a
+    // new run id and replays the log from the last checkpoint; that read returns an empty poll.
+    runtime.reopenAtRead = 1;
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("reopen-chunk"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-reopen", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("runtime reopened during an open window");
+
+      // Nothing from the abandoned window was applied or completed; the persisted active chunk
+      // makes the next attempt restart from the last completed boundary.
+      DumpTableProgress progress =
+          stateStore.dumpProgress().load("job-reopen", schema.tableId().displayName()).orElseThrow();
+      assertThat(progress.hasActiveChunk()).isTrue();
+      assertThat(progress.lastCompletedPrimaryKey()).isNull();
+      assertThat(runtime.acknowledged).isEmpty();
+      // The window aborted before reading from the reopened runtime: its first transaction still
+      // reaches the next reader instead of being discarded.
+      assertThat(runtime.reads).isEqualTo(1);
+      assertThat(runtime.transactions).containsExactly(replayed);
+    }
+  }
+
+  @Test
+  void reconnectOutlastingTheWaitDeadlineStillAbortsTheWindowRetryably() throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-slow-reopen",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-slow"), new WatermarkToken("hw-slow"));
+    TestTransaction replayed =
+        new TestTransaction(
+            "tx-replayed",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "1", "replayed-after-reopen", 1)));
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of(replayed));
+    // The first read reconnects for longer than the whole transaction wait timeout.
+    runtime.reopenAtRead = 1;
+    runtime.reopenMillis = 200;
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("slow-reopen"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(20),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-slow-reopen", schema, 100))
+          .as("retryable, not the wait timeout")
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("runtime reopened during an open window");
+      assertThat(runtime.reads).isEqualTo(1);
+      assertThat(runtime.transactions).containsExactly(replayed);
+    }
+  }
+
+  @Test
+  void runtimeReopenedDuringAnOpenDrainWindowAbortsTheWindowRetryably() throws Exception {
+    TableSchema schema = schema();
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-reopen-d"), new WatermarkToken("hw-reopen-d"));
+    TestTransaction lowWatermark =
+        new TestTransaction(
+            "tx-low", new ComparablePosition(1), List.of(watermark(schema.tableId(), "lw-reopen-d")));
+    TestTransaction replayed =
+        new TestTransaction(
+            "tx-replayed",
+            new ComparablePosition(2),
+            List.of(logInsert(schema.tableId(), "7", "replayed", 2)));
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("9"))),
+            Optional.empty(),
+            List.of(lowWatermark, replayed));
+    // The second read reopens the runtime and returns an empty poll.
+    runtime.reopenAtRead = 2;
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("reopen-drain"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(null, Optional.of("9")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-reopen-drain", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("runtime reopened during an open window");
+      assertThat(runtime.reads).isEqualTo(2);
+      assertThat(runtime.acknowledged).isEmpty();
+      assertThat(runtime.transactions).containsExactly(replayed);
+    }
+  }
+
+  @Test
+  void runtimeReopenedOnAnIdleSourceAbortsTheChunkWindowBeforeTheTransactionWaitTimeout()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-idle-reopen",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-idle"), new WatermarkToken("hw-idle"));
+    // An idle source: every poll is empty. The source retry path reopens the runtime on the third
+    // poll; no transaction ever arrives that would carry the old run's high watermark.
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of());
+    runtime.onRead =
+        () -> {
+          if (runtime.reads == 3) {
+            runtime.runId = "run-after-reopen";
+          }
+        };
+    Duration transactionWaitTimeout = Duration.ofSeconds(30);
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("idle-reopen-chunk"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              transactionWaitTimeout,
+              Duration.ofMillis(5),
+              NoopTap.INSTANCE);
+
+      long started = System.nanoTime();
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-idle-reopen", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("runtime reopened during an open window");
+      Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
+
+      assertThat(elapsed)
+          .as("the reopen must abort the window on the next empty poll, not at the wait timeout")
+          .isLessThan(Duration.ofSeconds(5));
+      assertThat(runtime.reads).isEqualTo(3);
+      assertThat(runtime.calls).containsExactly("chunk-read", "window", "read", "read", "read");
+      DumpTableProgress progress =
+          stateStore
+              .dumpProgress()
+              .load("job-idle-reopen", schema.tableId().displayName())
+              .orElseThrow();
+      assertThat(progress.hasActiveChunk()).isTrue();
+      assertThat(progress.lastCompletedPrimaryKey()).isNull();
+      assertThat(runtime.acknowledged).isEmpty();
+    }
+  }
+
   private static TableSchema schema() {
     return TableSchema.create(
         new TableId("source", "appdb", "widgets"),
@@ -662,6 +949,30 @@ class DefaultDumpWindowCoordinatorTests {
         new OpaqueSourcePosition("lsn:" + ordinal),
         "tx-" + ordinal,
         null);
+  }
+
+  private static ChangeEvent logUpdate(
+      TableId tableId, String primaryKey, String name, int ordinal) {
+    return new ChangeEvent(
+        tableId,
+        OperationType.UPDATE,
+        CaptureOrigin.LOG,
+        ImmutableRowImage.of(Map.of("id", primaryKey)),
+        ImmutableRowImage.of(Map.of("id", primaryKey, "name", "old-" + name)),
+        ImmutableRowImage.of(Map.of("id", primaryKey, "name", name)),
+        new OpaqueSourcePosition("lsn:" + ordinal),
+        "tx-" + ordinal,
+        null);
+  }
+
+  private static MySqlBinlogTransaction mySqlTransaction(
+      String transactionId, long position, List<ChangeEvent> events) {
+    return new MySqlBinlogTransaction(
+        transactionId,
+        null,
+        new MySqlSourcePosition("binlog.000001", position, null),
+        Instant.parse("2026-03-25T00:00:00Z"),
+        events);
   }
 
   private static ChangeEvent watermark(TableId tableId, String token) {
@@ -719,7 +1030,7 @@ class DefaultDumpWindowCoordinatorTests {
     }
 
     @Override
-    public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work) {
+    public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
       @SuppressWarnings("unchecked")
       T value = (T) sqlResults.removeFirst();
       return value;
@@ -727,7 +1038,7 @@ class DefaultDumpWindowCoordinatorTests {
 
     @Override
     public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-        SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+        TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
       windowOpenCount++;
       @SuppressWarnings("unchecked")
       T value = (T) windowChunk;
@@ -742,6 +1053,92 @@ class DefaultDumpWindowCoordinatorTests {
     @Override
     public void acknowledge(TestTransaction transaction) {
       acknowledged.add(transaction);
+    }
+  }
+
+  /**
+   * Generic scripted runtime that records the order of its calls and lets a test change the run
+   * id (as a reopen through the source retry path does) from inside a log read.
+   */
+  private static void sleepQuietly(long millis) {
+    if (millis <= 0) {
+      return;
+    }
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(interrupted);
+    }
+  }
+
+  private static final class ScriptedRuntime<TX extends SourceTransaction<?>>
+      implements WatermarkWindowRuntime<TX> {
+    private final WatermarkWindow window;
+    private final Deque<Object> sqlResults;
+    private final Optional<Chunk> windowChunk;
+    private final Deque<TX> transactions;
+    private final List<String> calls = new java.util.ArrayList<>();
+    private final List<TX> acknowledged = new java.util.ArrayList<>();
+    private String runId = "run-1";
+    private Runnable onRead = () -> {};
+    private int reads;
+    /** The read at which the source retry path reopens the runtime: it returns an empty poll. */
+    private int reopenAtRead = -1;
+    /** How long that reopening read takes (a slow reconnect). */
+    private long reopenMillis;
+
+    private ScriptedRuntime(
+        WatermarkWindow window,
+        List<Object> sqlResults,
+        Optional<Chunk> windowChunk,
+        List<TX> transactions) {
+      this.window = window;
+      this.sqlResults = new ArrayDeque<>(sqlResults);
+      this.windowChunk = windowChunk;
+      this.transactions = new ArrayDeque<>(transactions);
+    }
+
+    @Override
+    public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
+      calls.add("chunk-read");
+      @SuppressWarnings("unchecked")
+      T value = (T) sqlResults.removeFirst();
+      return value;
+    }
+
+    @Override
+    public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+        TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+      calls.add("window");
+      @SuppressWarnings("unchecked")
+      T value = (T) windowChunk;
+      return new WatermarkWindowResult<>(value, window);
+    }
+
+    @Override
+    public Optional<TX> readPendingTransaction() {
+      calls.add("read");
+      reads++;
+      if (reads == reopenAtRead) {
+        // As RetryingWatermarkWindowRuntime: a read that reopens the runtime consumes nothing.
+        sleepQuietly(reopenMillis);
+        runId = "run-after-reopen";
+        return Optional.empty();
+      }
+      TX transaction = transactions.pollFirst();
+      onRead.run();
+      return Optional.ofNullable(transaction);
+    }
+
+    @Override
+    public void acknowledge(TX transaction) {
+      acknowledged.add(transaction);
+    }
+
+    @Override
+    public String currentRunId() {
+      return runId;
     }
   }
 
@@ -761,7 +1158,7 @@ class DefaultDumpWindowCoordinatorTests {
     }
 
     @Override
-    public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work) {
+    public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
       if (sqlResults.isEmpty()) {
         throw new AssertionError(
             "RecordingRuntime.executeChunkRead called without a canned result — test expected zero"
@@ -774,7 +1171,7 @@ class DefaultDumpWindowCoordinatorTests {
 
     @Override
     public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-        SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+        TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
       windowOpenCount++;
       return new WatermarkWindowResult<>(null, window);
     }

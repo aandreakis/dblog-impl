@@ -400,6 +400,224 @@ class DefaultTargetedRepairCoordinatorTests {
     assertThat(runtime.acknowledged).containsExactly(transaction);
   }
 
+  @Test
+  void repairKeyChangedBeforeTheLowWatermarkIsNotWrittenBackFromTheRead() throws Exception {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-before-low", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "stale")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rb"), new WatermarkToken("hw-rb"));
+    TestTransaction beforeLow =
+        new TestTransaction(
+            "tx-before-low",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "5", "fresh", 1)));
+    TestTransaction lowAndHigh =
+        new TestTransaction(
+            "tx-watermarks",
+            new ComparablePosition(2),
+            List.of(watermark(schema.tableId(), "lw-rb"), watermark(schema.tableId(), "hw-rb")));
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of(beforeLow, lowAndHigh));
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofSeconds(1),
+            Duration.ofMillis(1),
+            NoopTap.INSTANCE);
+
+    TargetedRepairResult<TestTransaction> result = coordinator.coordinate(request, schema);
+
+    TargetedRepairBatch<TestTransaction> batch =
+        (TargetedRepairBatch<TestTransaction>) result.outcome().orElseThrow();
+    assertThat(batch.emittedEvents())
+        .extracting(event -> event.captureOrigin() + ":" + event.afterRow().get("name"))
+        .containsExactly("LOG:fresh");
+  }
+
+  @Test
+  void runtimeReopenedDuringAnOpenRepairWindowAbortsTheRepairRetryably() throws Exception {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-reopen", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "selected")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rr"), new WatermarkToken("hw-rr"));
+    TestTransaction replayed =
+        new TestTransaction(
+            "tx-replayed",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "6", "replayed", 1)));
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of(replayed));
+    runtime.reopenAtRead = 1;
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofSeconds(1),
+            Duration.ofMillis(1),
+            NoopTap.INSTANCE);
+
+    assertThatThrownBy(() -> coordinator.coordinate(request, schema))
+        .isInstanceOf(CoreRequestExecutionException.class)
+        .hasMessageContaining("runtime reopened during an open window");
+    assertThat(runtime.acknowledged).isEmpty();
+    // Aborted before reading from the reopened runtime: its first transaction is not discarded.
+    assertThat(runtime.remainingTransactions()).isEqualTo(1);
+  }
+
+  @Test
+  void reconnectOutlastingTheWaitDeadlineStillAbortsTheRepairRetryably() throws Exception {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-slow-reopen", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "selected")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rs"), new WatermarkToken("hw-rs"));
+    TestTransaction replayed =
+        new TestTransaction(
+            "tx-replayed",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "6", "replayed", 1)));
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of(replayed));
+    runtime.reopenAtRead = 1;
+    runtime.reopenMillis = 200;
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofMillis(20),
+            Duration.ofMillis(1),
+            NoopTap.INSTANCE);
+
+    assertThatThrownBy(() -> coordinator.coordinate(request, schema))
+        .as("retryable, not the wait timeout")
+        .isInstanceOf(CoreRequestExecutionException.class)
+        .hasMessageContaining("runtime reopened during an open window");
+    assertThat(runtime.remainingTransactions()).isEqualTo(1);
+  }
+
+  @Test
+  void runtimeReopenedDuringAnOpenRepairDrainWindowAbortsTheRepairRetryably() throws Exception {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-reopen-drain", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rd"), new WatermarkToken("hw-rd"));
+    TestTransaction replayed =
+        new TestTransaction(
+            "tx-replayed",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "6", "replayed", 1)));
+    FakeRuntime runtime = new FakeRuntime(Optional.empty(), window, List.of(replayed));
+    runtime.reopenAtRead = 1;
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new RecordingChunkReader(Optional.empty()),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofSeconds(1),
+            Duration.ofMillis(1),
+            NoopTap.INSTANCE);
+
+    assertThatThrownBy(() -> coordinator.coordinate(request, schema))
+        .isInstanceOf(CoreRequestExecutionException.class)
+        .hasMessageContaining("runtime reopened during an open window");
+    assertThat(runtime.remainingTransactions()).isEqualTo(1);
+  }
+
+  @Test
+  void runtimeReopenedOnAnIdleSourceAbortsTheRepairWindowBeforeTheTransactionWaitTimeout() {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-idle-reopen", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "selected")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-ri"), new WatermarkToken("hw-ri"));
+    // An idle source: every poll is empty. The source retry path reopens the runtime on the third
+    // poll; no transaction ever arrives that would carry the old run's high watermark.
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of());
+    int[] reads = {0};
+    runtime.onRead =
+        () -> {
+          reads[0]++;
+          if (reads[0] == 3) {
+            runtime.runId = "run-after-reopen";
+          }
+        };
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofSeconds(30),
+            Duration.ofMillis(5),
+            NoopTap.INSTANCE);
+
+    long started = System.nanoTime();
+    assertThatThrownBy(() -> coordinator.coordinate(request, schema))
+        .isInstanceOf(CoreRequestExecutionException.class)
+        .hasMessageContaining("runtime reopened during an open window");
+    Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
+
+    assertThat(elapsed)
+        .as("the reopen must abort the window on the next empty poll, not at the wait timeout")
+        .isLessThan(Duration.ofSeconds(5));
+    assertThat(reads[0]).isEqualTo(3);
+    assertThat(runtime.acknowledged).isEmpty();
+  }
+
   private static TableSchema schema() {
     return TableSchema.create(
         new TableId("source", "appdb", "widgets"),
@@ -463,6 +681,13 @@ class DefaultTargetedRepairCoordinatorTests {
     private final WatermarkWindow window;
     private final Deque<TestTransaction> transactions;
     private final java.util.List<TestTransaction> acknowledged = new java.util.ArrayList<>();
+    private String runId = "run-1";
+    private Runnable onRead = () -> {};
+    private int reads;
+    /** The read at which the source retry path reopens the runtime: it returns an empty poll. */
+    private int reopenAtRead = -1;
+    /** How long that reopening read takes (a slow reconnect). */
+    private long reopenMillis;
 
     private FakeRuntime(Optional<Chunk> windowChunk, WatermarkWindow window, List<TestTransaction> transactions) {
       this.windowChunk = windowChunk;
@@ -471,7 +696,7 @@ class DefaultTargetedRepairCoordinatorTests {
     }
 
     @Override
-    public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work) {
+    public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
       @SuppressWarnings("unchecked")
       T value = (T) windowChunk;
       return value;
@@ -479,7 +704,7 @@ class DefaultTargetedRepairCoordinatorTests {
 
     @Override
     public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-        SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+        TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
       @SuppressWarnings("unchecked")
       T value = (T) windowChunk;
       return new WatermarkWindowResult<>(value, window);
@@ -487,12 +712,33 @@ class DefaultTargetedRepairCoordinatorTests {
 
     @Override
     public Optional<TestTransaction> readPendingTransaction() {
-      return Optional.ofNullable(transactions.pollFirst());
+      reads++;
+      if (reads == reopenAtRead) {
+        // As RetryingWatermarkWindowRuntime: a read that reopens the runtime consumes nothing.
+        if (reopenMillis > 0) {
+          try {
+            Thread.sleep(reopenMillis);
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(interrupted);
+          }
+        }
+        runId = "run-after-reopen";
+        return Optional.empty();
+      }
+      TestTransaction transaction = transactions.pollFirst();
+      onRead.run();
+      return Optional.ofNullable(transaction);
     }
 
     @Override
     public void acknowledge(TestTransaction transaction) {
       acknowledged.add(transaction);
+    }
+
+    @Override
+    public String currentRunId() {
+      return runId;
     }
 
     int remainingTransactions() {
@@ -515,7 +761,7 @@ class DefaultTargetedRepairCoordinatorTests {
     }
 
     @Override
-    public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work) {
+    public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
       try {
         return work.execute(new ConnectionBoundChunkReader(null, reader));
       } catch (RuntimeException ex) {
@@ -527,7 +773,7 @@ class DefaultTargetedRepairCoordinatorTests {
 
     @Override
     public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-        SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+        TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
       try {
         T value = work.execute(new ConnectionBoundChunkReader(null, reader), window);
         return new WatermarkWindowResult<>(value, window);

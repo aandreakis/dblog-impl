@@ -44,16 +44,23 @@ A chunked snapshot can race with live log events. DBLog makes that race explicit
 and deterministic:
 
 1. keep consuming committed source-log transactions.
-2. write a **low watermark** row into the source metadata table.
+2. pause log reading and write a **low watermark** row into the source
+   metadata table.
 3. read a bounded primary-key chunk.
 4. write a **high watermark** row.
-5. while the log advances from low to high, pass log events through and remove
-   any selected chunk row whose primary key was changed by a fresher log event.
+5. resume reading; from the point where reading paused until the high
+   watermark, pass log events through and remove any selected chunk row whose
+   primary key was changed by one of those log events.
 6. when the high watermark appears on the log stream, emit the remaining chunk
    rows and persist completed-chunk progress before acknowledging the source
    checkpoint.
 
-Snapshot rows are provisional. In-window log events are newer and take precedence on collision. For the formal algorithm and motivation, read
+Snapshot rows are provisional. Log events from the point where log reading
+paused up to the high watermark are at least as new as the chunk rows and take
+precedence on collision. On PostgreSQL the chunk read also waits until every change already
+read from the log is visible to it
+([commit visibility](docs/adapters/postgres.md#commit-visibility)).
+For the formal algorithm and motivation, read
 the [paper](https://arxiv.org/abs/2010.12597) and the
 [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b).
 For a paper-to-code audit map, see [docs/PAPER_MAP.md](docs/PAPER_MAP.md).

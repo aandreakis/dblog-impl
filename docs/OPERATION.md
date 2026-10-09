@@ -339,6 +339,10 @@ Current PostgreSQL runtime requirements:
 - the metadata tables must be writable and visible on the same logical stream
 - the runtime role must satisfy the privilege and ownership contract documented
   in `docs/adapters/postgres.md`
+- every writer of a captured table must be in the logical stream. On
+  PostgreSQL 16 and later, changes applied under a replication origin (for
+  example by a logical-replication subscription) are not streamed and are
+  outside DBLog's guarantees
 
 **Slot lifecycle is an operator responsibility.** DBLog creates the logical
 replication slot on first run, reuses it across restarts, and never drops it,
@@ -870,6 +874,8 @@ Typical triggers:
 - primary-key drift that invalidated in-flight progress
 - live primary-key update on a captured table
 - PostgreSQL key-only or missing old tuple for a captured-table update/delete
+- PostgreSQL local checkpoint ahead of the server's current WAL insert position
+  at startup, for example after a failover to a standby that was behind
 
 MySQL-specific limitation: the live binlog path does not parse DDL. MySQL Query
 events carry a default database and raw SQL text, so row-state- or
@@ -890,6 +896,68 @@ If DBLog reports schema uncertainty without a full-dump-required state:
 Typical triggers include malformed DBLog metadata rows, unexpected singleton
 metadata behavior, or another DBLog run writing heartbeats on the same source
 stream after this runtime has confirmed its own heartbeat.
+
+### 6.5 PostgreSQL dumps waiting for commit visibility
+
+On a PostgreSQL primary a committed transaction can reach the logical stream
+before new snapshots see it. DBLog therefore runs a dump or repair read only
+after every transaction that changed the read's table is visible: those it has
+already read from the log, and, at the first such read of each runtime instance
+(startup, restart, or an in-process reopen after a lost connection), those then
+holding a write lock on the table, read from `pg_locks`. The mechanism is
+described in `docs/adapters/postgres.md` (commit visibility).
+
+When the check does not pass within its polling budget (at most 20 s, and less
+with a short `wal_sender_timeout`), the read is skipped and nothing changes:
+the request keeps its state and progress, and window calls are retried after
+1 s, doubling to 30 s while checks keep failing and resetting after the next
+completed window. Streaming continues between attempts.
+
+Expect waits:
+
+- while a synchronous standby is unavailable: commits wait for it and stay
+  invisible. DBLog's own watermark and heartbeat writes wait for it too, as
+  they always have, so the runtime loop stalls at its next such write,
+- while commits steadily take several seconds to become visible: each chunk's
+  check starts again at a 1 s budget and doubles, so with a steady 10 s delay a
+  chunk takes about 40 s, about 25 s of it with log reading paused,
+- at a runtime's first dump or repair read, behind transactions that held a
+  write lock on the read's table then: long write transactions, sessions idle
+  in transaction after writing it, and prepared transactions that wrote it. An
+  orphaned prepared transaction blocks dumps and repairs of those tables until
+  it is committed or rolled back, and a request queued behind a blocked one
+  waits too.
+
+What to look for:
+
+- WARN lines, each at most once every 30 s, from the PostgreSQL check
+  (`dump or repair read deferred: ... pending transactions=N [<id> (pending
+  <ms> ms), ...] (consecutive failed checks=K)`) and from the request scheduler
+  (`dump and repair reads are waiting for processed source transactions to
+  become visible; retrying in <ms> ms requestId=... scope=...`),
+- an INFO line when a runtime's capture finds such transactions
+  (`PostgreSQL visibility capture found N running transaction(s) holding write
+  locks; ...`),
+- with metrics enabled (`dblog.observability.metrics-enabled`, on by default),
+  meters tagged `adapter=postgres` in the runtime's Micrometer registry:
+  `dblog.runtime.source_visibility.check.failures.total`,
+  `dblog.runtime.source_visibility.check.duration` (polling included), and the
+  gauge `dblog.runtime.source_visibility.unconfirmed_transactions`. These are
+  not part of the curated `/api/v1/metrics` payload. A deferred window also
+  counts in `dblog.runtime.chunking.chunk_read_window.failures.total`.
+
+To find the transactions named in the WARN line, match the low 32 bits of each
+id against `backend_xid` in `pg_stat_activity` or `transaction` in
+`pg_prepared_xacts` (queries in `docs/adapters/postgres.md`). End or resolve
+them, or restore the standby; dumps and repairs then resume on their own.
+
+Related slot behavior: pgJDBC's automatic flush is off on the replication
+stream, so the slot's `confirmed_flush_lsn` advances only with DBLog's own
+acknowledgements, after local state is durable. On an idle source it trails the
+server's WAL by up to about one heartbeat interval (`dblog.heartbeat.interval`)
+plus the checkpoint flush interval (`dblog.checkpoint.max-interval`) plus the
+status interval (`dblog.source.postgres.status-interval`), about 15 s with the
+defaults. That small, steady lag is expected.
 
 ## 7. Canonical demos and packaged example
 
@@ -1078,6 +1146,7 @@ Use this table as the first-pass operator guide.
 | Target apply keeps retrying | transient target outage or target DB not yet reachable | `runtime/status`, recent logs | restore target availability and wait for retry convergence |
 | Target apply fails hard instead of retrying | target contract breach such as missing schema/table/column or PK mismatch | recent logs, target apply spec | align target schema/privileges/PK contract, then restart or retry |
 | No requests drain after submission | runtime not processing requests or state-path mismatch | `GET /api/v1/requests`, `runtime/status` | confirm request submission path and active runtime state |
+| PostgreSQL dump or repair stays `ACTIVE` without progress, WARN `dump or repair read deferred` | transactions that changed the dumped table are not yet visible: a synchronous standby is down, or transactions holding a write lock on the table at the runtime's first dump read (sessions idle in transaction after writing it, prepared transactions) have not ended; a request queued behind a blocked one also waits | recent logs, `pg_stat_activity`, `pg_prepared_xacts`, §6.5 | restore the standby or end/resolve the named transactions; the request resumes on its own |
 | Demo starts but no convergence happens | source not changing, dump not submitted, or target not aligned | demo log, control plane, target DB query | submit the expected request and verify target schema plus runtime health |
 
 When in doubt:

@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://github.com/aandreakis/dblog-impl/blob/main/docs/schema/events/chunk-collision.schema.json",
   "title": "ChunkCollision",
-  "description": "An in-window CDC event caused a PK removal from the chunk refresh buffer.",
+  "description": "A CDC event read after log reading paused for the window, and before its HIGH watermark, caused a PK removal from the chunk refresh buffer.",
   "type": "object",
   "properties": {
     "v":           { "description": "Tap schema version; always 1.", "type": "integer", "minimum": 1 },
@@ -13,7 +13,7 @@
     "kind":        { "type": "string", "enum": ["chunk.collision"] },
     "chunk_id":    { "type": "integer", "minimum": 0 },
     "excluded_pk": { "description": "Canonical PK literal of the row dropped from the buffer. Absent when the originating row-image has no captured schema.", "type": "string" },
-    "cause_lsn":   { "description": "LSN of the triggering in-window CDC event.", "type": "string" },
+    "cause_lsn":   { "description": "LSN of the triggering CDC event (read after the pause, before the HIGH watermark).", "type": "string" },
     "cause_op":    { "type": "string", "enum": ["INSERT", "UPDATE", "DELETE"] },
     "cause_tx_id": { "description": "Transaction id of the triggering CDC when available.", "type": "string" }
   },

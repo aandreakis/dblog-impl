@@ -33,7 +33,18 @@ public final class SingletonMetadataRowSupport {
     Objects.requireNonNull(statement, "statement");
     requireNonBlank(dialectLabel, "dialectLabel");
     requireNonBlank(metadataKind, "metadataKind");
-    int updatedRows = statement.executeUpdate();
+    requireSingletonRowCount(statement.executeUpdate(), dialectLabel, metadataKind);
+  }
+
+  /**
+   * Fail closed unless a singleton metadata write touched exactly one row. For writes that cannot
+   * use {@link #executeSingletonUpdate} (for example an UPDATE with a RETURNING clause, whose
+   * returned rows the caller counts).
+   */
+  public static void requireSingletonRowCount(
+      int updatedRows, String dialectLabel, String metadataKind) {
+    requireNonBlank(dialectLabel, "dialectLabel");
+    requireNonBlank(metadataKind, "metadataKind");
     if (updatedRows != 1) {
       throw new MetadataCorruptionException(
           dialectLabel

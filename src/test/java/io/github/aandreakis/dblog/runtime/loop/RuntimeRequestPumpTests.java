@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 class RuntimeRequestPumpTests {
   @Test
@@ -85,6 +86,37 @@ class RuntimeRequestPumpTests {
     assertThat(sink.batches.getFirst()).hasSize(1);
     assertThat(coordinator.acknowledgedBatches).containsExactly(batch);
     assertThat(observer.pendingRequestCounts).containsExactly(1, 0);
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void processPendingRequestsReturnsToSchedulingUnderContinuousTraffic() throws Exception {
+    // A coordinator whose window calls are deferred returns no batch; the idle drain that
+    // follows must not run forever while transactions keep arriving.
+    EndlessRuntime runtime = new EndlessRuntime();
+    RecordingObserver observer = new RecordingObserver();
+    RuntimeStreamingPump<TestTransaction> streamingPump =
+        new RuntimeStreamingPump<>(
+            runtime,
+            events -> {} /* retains nothing under endless traffic */,
+            new BufferedCheckpointDispatcher<>(
+                runtime,
+                new CheckpointFlushPolicy(100, Duration.ofMinutes(5)),
+                observer,
+                NoopTap.INSTANCE),
+            observer,
+            Duration.ofMillis(1),
+            Duration.ofSeconds(5),
+            new AtomicBoolean(false),
+            NoopTap.INSTANCE);
+    RuntimeRequestPump<TestTransaction> requestPump =
+        new RuntimeRequestPump<>(streamingPump, observer, Duration.ofMillis(1), new AtomicBoolean(false));
+    DeferringCoordinator coordinator = new DeferringCoordinator(3);
+
+    requestPump.processPendingRequests(coordinator, Duration.ofMillis(20));
+
+    assertThat(coordinator.coordinateCalls).isEqualTo(3);
+    assertThat(runtime.reads).isGreaterThan(0);
   }
 
   private static io.github.aandreakis.dblog.core.schema.TableSchema schema() {
@@ -220,6 +252,47 @@ class RuntimeRequestPumpTests {
     @Override
     public void acknowledge(TestTransaction transaction) {
       acknowledgedTransactions.add(transaction);
+    }
+  }
+
+  /** A source with continuous traffic: every read returns a new transaction. */
+  private static final class EndlessRuntime implements SourceRuntime<TestTransaction> {
+    private int reads;
+
+    @Override
+    public Optional<TestTransaction> readPendingTransaction() {
+      reads++;
+      return Optional.of(transaction("tx-" + reads, reads, 1));
+    }
+
+    @Override
+    public void acknowledge(TestTransaction transaction) {}
+  }
+
+  /**
+   * Keeps one request pending and returns no batch (as when window calls are deferred) until the
+   * given number of calls, then reports no pending request.
+   */
+  private static final class DeferringCoordinator implements DumpRequestCoordinator<TestTransaction> {
+    private final int callsUntilDone;
+    private int coordinateCalls;
+
+    private DeferringCoordinator(int callsUntilDone) {
+      this.callsUntilDone = callsUntilDone;
+    }
+
+    @Override
+    public Optional<ScheduledRequestBatch<TestTransaction>> coordinateNextBatch() {
+      coordinateCalls++;
+      return Optional.empty();
+    }
+
+    @Override
+    public void acknowledgeCompletedBatch(ScheduledRequestBatch<TestTransaction> batch) {}
+
+    @Override
+    public int pendingRequestCount() {
+      return coordinateCalls >= callsUntilDone ? 0 : 1;
     }
   }
 

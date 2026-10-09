@@ -12,18 +12,26 @@ import io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
 import io.github.aandreakis.dblog.adapter.api.WatermarkWindowWork;
 import io.github.aandreakis.dblog.adapter.postgres.internal.PostgresTransactionStreamingSession;
+import io.github.aandreakis.dblog.adapter.postgres.internal.PostgresVisibilityGuard;
+import io.github.aandreakis.dblog.core.model.ChangeEvent;
+import io.github.aandreakis.dblog.core.model.OperationType;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.model.WatermarkToken;
 import io.github.aandreakis.dblog.core.reconcile.WatermarkWindow;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
 import io.github.aandreakis.dblog.tap.Tap;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.binder.MeterBinder;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -31,9 +39,25 @@ import java.util.UUID;
  *
  * <p>Unlike the buffered inspection shell, this runtime reads committed transactions from a live
  * pgoutput session collaborator instead of manual enqueue calls.
+ *
+ * <h2>Commit visibility</h2>
+ *
+ * <p>On a PostgreSQL primary a transaction can reach the log before new snapshots see it. Every
+ * source read made for a dump or repair ({@link #executeChunkRead}, {@link
+ * #executeWithinWatermarkWindow}) therefore runs only after the {@link PostgresVisibilityGuard}
+ * confirms that every transaction that changed the read's table is visible: those this runtime
+ * processed with a row change, and those holding a write lock at this runtime's first guarded read
+ * (read from {@code pg_locks}, each with the tables it locked). In a window the low watermark
+ * carries the snapshot of its own UPDATE when a check is needed, so a passing check costs no extra
+ * round trip. A failed check throws {@link
+ * io.github.aandreakis.dblog.adapter.api.SourceVisibilityPendingException} before the read: no
+ * rows are read, no high watermark is written, and a written low watermark stays behind as an
+ * orphan token of this run that the next window drains.
  */
 public final class PostgresLiveStreamingRuntime
-    implements WatermarkWindowRuntime<PostgresPgoutputTransaction>, RuntimeStatusInspectable {
+    implements WatermarkWindowRuntime<PostgresPgoutputTransaction>,
+        RuntimeStatusInspectable,
+        MeterBinder {
   private final String runId;
   private final Connection sqlConnection;
   private final Connection replicationConnection;
@@ -43,6 +67,7 @@ public final class PostgresLiveStreamingRuntime
   private final WatermarkMetadataWriter watermarkWriter;
   private final HeartbeatMetadataWriter heartbeatWriter;
   private final PostgresTransactionStreamingSession session;
+  private final PostgresVisibilityGuard visibilityGuard;
   private final Tap tap;
   private boolean metadataInitialized;
 
@@ -66,6 +91,7 @@ public final class PostgresLiveStreamingRuntime
       WatermarkMetadataWriter watermarkWriter,
       HeartbeatMetadataWriter heartbeatWriter,
       PostgresTransactionStreamingSession session,
+      PostgresVisibilityGuard visibilityGuard,
       Tap tap) {
     this(
         UUID.randomUUID().toString(),
@@ -77,6 +103,7 @@ public final class PostgresLiveStreamingRuntime
         watermarkWriter,
         heartbeatWriter,
         session,
+        visibilityGuard,
         tap);
   }
 
@@ -90,6 +117,7 @@ public final class PostgresLiveStreamingRuntime
       WatermarkMetadataWriter watermarkWriter,
       HeartbeatMetadataWriter heartbeatWriter,
       PostgresTransactionStreamingSession session,
+      PostgresVisibilityGuard visibilityGuard,
       Tap tap) {
     this.runId = requireNonBlank(runId, "runId");
     this.sqlConnection = Objects.requireNonNull(sqlConnection, "sqlConnection");
@@ -100,20 +128,45 @@ public final class PostgresLiveStreamingRuntime
     this.watermarkWriter = Objects.requireNonNull(watermarkWriter, "watermarkWriter");
     this.heartbeatWriter = Objects.requireNonNull(heartbeatWriter, "heartbeatWriter");
     this.session = Objects.requireNonNull(session, "session");
+    this.visibilityGuard = Objects.requireNonNull(visibilityGuard, "visibilityGuard");
     this.tap = Objects.requireNonNull(tap, "tap");
   }
 
+  /** Runs SQL on the runtime's connection without the commit-visibility check. */
   public <T> T executeSqlWork(SourceSqlWork<T> work) throws SQLException {
     return Objects.requireNonNull(work, "work").execute(sqlConnection);
   }
 
+  /**
+   * Low watermark, read, high watermark. The read runs only after the commit-visibility check
+   * passes; when U is not empty the low watermark returns its own snapshot for the check.
+   */
   public <T> WatermarkWindowResult<T> executeWithinWatermarkWindow(WatermarkWindowWork<T> work)
       throws SQLException {
+    return executeWithinWatermarkWindow(null, work);
+  }
+
+  /**
+   * Low watermark, read, high watermark, as {@link #executeWithinWatermarkWindow(WatermarkWindowWork)};
+   * the check waits only for transactions that changed one of {@code readTables} ({@code null}: any).
+   */
+  private <T> WatermarkWindowResult<T> executeWithinWatermarkWindow(
+      Set<TableId> readTables, WatermarkWindowWork<T> work) throws SQLException {
     Objects.requireNonNull(work, "work");
     ensureMetadataInitialized();
+    ensureCaptured();
     WatermarkWindow window = new WatermarkWindow(WatermarkToken.random(), WatermarkToken.random());
-    watermarkWriter.writeWatermark(sqlConnection, runId, window.low());
-    tap.onWatermarkWritten(Tap.WatermarkLevel.LOW, window.low());
+    if (!visibilityGuard.hasUnconfirmed(readTables)) {
+      watermarkWriter.writeWatermark(sqlConnection, runId, window.low());
+      tap.onWatermarkWritten(Tap.WatermarkLevel.LOW, window.low());
+      // Nothing to wait for: the check passes without a query; this also resets its failure count.
+      visibilityGuard.awaitVisible(sqlConnection, null, readTables);
+    } else {
+      String lowWatermarkSnapshot =
+          visibilityGuard.writeWatermarkReturningSnapshot(sqlConnection, runId, window.low());
+      tap.onWatermarkWritten(Tap.WatermarkLevel.LOW, window.low());
+      visibilityGuard.awaitVisible(sqlConnection, lowWatermarkSnapshot, readTables);
+    }
     T value = work.execute(sqlConnection, window);
     watermarkWriter.writeWatermark(sqlConnection, runId, window.high());
     tap.onWatermarkWritten(Tap.WatermarkLevel.HIGH, window.high());
@@ -125,28 +178,50 @@ public final class PostgresLiveStreamingRuntime
     return runId;
   }
 
+  /** A dump or repair read outside a window (upper bound, remaining work), after the check. */
   @Override
-  public <T> T executeChunkRead(SourceChunkReader reader, ChunkReadWork<T> work)
+  public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work)
       throws SQLException {
+    Objects.requireNonNull(table, "table");
+    ensureCaptured();
+    visibilityGuard.awaitVisible(sqlConnection, null, Set.of(table));
     return executeSqlWork(
         connection -> work.execute(new ConnectionBoundChunkReader(connection, reader)));
   }
 
   @Override
   public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
-      SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
+      TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work)
+      throws SQLException {
+    Objects.requireNonNull(table, "table");
     return executeWithinWatermarkWindow(
+        Set.of(table),
         (connection, window) ->
             work.execute(new ConnectionBoundChunkReader(connection, reader), window));
   }
 
-  @Override
-  public Optional<PostgresPgoutputTransaction> readPendingTransaction() throws SQLException {
-    return session.readPendingTransaction();
+  /** The capture, once per runtime instance. */
+  private void ensureCaptured() throws SQLException {
+    visibilityGuard.ensureCaptured(sqlConnection);
   }
 
   @Override
-  public void acknowledge(PostgresPgoutputTransaction transaction) {
+  public Optional<PostgresPgoutputTransaction> readPendingTransaction() throws SQLException {
+    visibilityGuard.pruneIfOversized(sqlConnection);
+    Optional<PostgresPgoutputTransaction> transaction = session.readPendingTransaction();
+    if (transaction.isPresent()) {
+      Set<TableId> changedTables = rowChangeTables(transaction.orElseThrow());
+      if (!changedTables.isEmpty()) {
+        visibilityGuard.recordProcessed(transaction.orElseThrow().transactionXid(), changedTables);
+      }
+    }
+    return transaction;
+  }
+
+  /** Maps tracked ids to 64 bits while the slot still protects them, then acknowledges. */
+  @Override
+  public void acknowledge(PostgresPgoutputTransaction transaction) throws SQLException {
+    visibilityGuard.mapBeforeAcknowledge(sqlConnection);
     session.acknowledge(transaction);
   }
 
@@ -174,8 +249,19 @@ public final class PostgresLiveStreamingRuntime
             sqlConnection, runId, sourceStreamId, heartbeatTime, requiredMinimumInterval);
     if (written) {
       nextHeartbeatDueAt = heartbeatTime.plus(requiredMinimumInterval);
+      visibilityGuard.pruneIfUnconfirmed(sqlConnection);
     }
     return written;
+  }
+
+  @Override
+  public void bindTo(MeterRegistry registry) {
+    visibilityGuard.bindMetrics(registry);
+  }
+
+  /** Number of tracked transactions not yet confirmed visible (U's size). */
+  public int unconfirmedTransactionCount() {
+    return visibilityGuard.unconfirmedCount();
   }
 
   @Override
@@ -243,6 +329,21 @@ public final class PostgresLiveStreamingRuntime
     if (firstFailure != null) {
       throw firstFailure;
     }
+  }
+
+  /**
+   * The tables of the transaction's row changes, by the {@code isControlEvent} rule of the streaming
+   * pump: any event other than a watermark or heartbeat.
+   */
+  private static Set<TableId> rowChangeTables(PostgresPgoutputTransaction transaction) {
+    Set<TableId> tables = new HashSet<>(2);
+    for (ChangeEvent event : transaction.events()) {
+      if (event.operationType() != OperationType.WATERMARK
+          && event.operationType() != OperationType.HEARTBEAT) {
+        tables.add(event.tableId());
+      }
+    }
+    return tables;
   }
 
   private static String requireNonBlank(String value, String name) {
