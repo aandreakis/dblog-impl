@@ -124,6 +124,126 @@ class JdbcTypedChangeEventSinkTests {
   }
 
   @Test
+  void deleteThenReinsertOfOneKeyInOneBatchKeepsTheReinsertedRow() {
+    try (JdbcTypedChangeEventSink sink =
+        JdbcTypedChangeEventSink.forH2(tempDir.resolve("typed-mirror-delete-reinsert"))) {
+      sink.validateCapturedSchemas(List.of(widgetsSchema()));
+      sink.appendEvents(List.of(insertWidget(4L, "first", false)));
+
+      // One batch in log order: the row is deleted and then inserted again.
+      sink.appendEvents(List.of(deleteWidget(4L), insertWidget(4L, "second", true)));
+
+      Map<String, Object> row = sink.loadCurrentRow(WIDGETS, primaryKey("id", 4L)).orElseThrow();
+      assertThat(row).containsEntry("name", "second").containsEntry("enabled", true);
+      assertThat(sink.countRows(WIDGETS)).isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void appliesOneBatchInEventOrderAcrossAlternatingUpsertsAndDeletes() {
+    try (JdbcTypedChangeEventSink sink =
+        JdbcTypedChangeEventSink.forH2(tempDir.resolve("typed-mirror-batch-order"))) {
+      sink.validateCapturedSchemas(List.of(widgetsSchema()));
+
+      sink.appendEvents(
+          List.of(
+              // Key 1 ends present with its last state.
+              insertWidget(1L, "a", false),
+              deleteWidget(1L),
+              insertWidget(1L, "b", false),
+              updateWidget(1L, "c", true),
+              // Key 2 ends absent.
+              insertWidget(2L, "x", true),
+              deleteWidget(2L),
+              // Key 3 was never present, is deleted and then inserted.
+              deleteWidget(3L),
+              insertWidget(3L, "y", true)));
+
+      Map<String, Object> first = sink.loadCurrentRow(WIDGETS, primaryKey("id", 1L)).orElseThrow();
+      assertThat(first).containsEntry("name", "c").containsEntry("enabled", true);
+      assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 2L))).isEmpty();
+      Map<String, Object> third = sink.loadCurrentRow(WIDGETS, primaryKey("id", 3L)).orElseThrow();
+      assertThat(third).containsEntry("name", "y");
+      assertThat(sink.countRows(WIDGETS)).isEqualTo(2L);
+      EventSummary summary = sink.summarizeEvents();
+      assertThat(summary.totalEvents()).isEqualTo(8L);
+      assertThat(summary.logEvents()).isEqualTo(8L);
+    }
+  }
+
+  @Test
+  void keepsEventOrderPerTableWhenOneBatchInterleavesTwoTables() {
+    try (JdbcTypedChangeEventSink sink =
+        JdbcTypedChangeEventSink.forH2(tempDir.resolve("typed-mirror-batch-order-tables"))) {
+      sink.validateCapturedSchemas(List.of(widgetsSchema(), paymentsSchema()));
+
+      sink.appendEvents(
+          List.of(
+              insertWidget(1L, "first", false),
+              insertPayment(9L, new BigDecimal("1.0000")),
+              deleteWidget(1L),
+              deletePayment(9L),
+              insertWidget(1L, "again", true),
+              insertPayment(9L, new BigDecimal("2.5000")),
+              insertPayment(10L, new BigDecimal("7.0000")),
+              deletePayment(10L)));
+
+      Map<String, Object> widget = sink.loadCurrentRow(WIDGETS, primaryKey("id", 1L)).orElseThrow();
+      assertThat(widget).containsEntry("name", "again").containsEntry("enabled", true);
+      Map<String, Object> payment =
+          sink.loadCurrentRow(PAYMENTS, primaryKey("id", 9L)).orElseThrow();
+      assertThat(payment).containsEntry("amount", new BigDecimal("2.5000"));
+      assertThat(sink.loadCurrentRow(PAYMENTS, primaryKey("id", 10L))).isEmpty();
+      assertThat(sink.countRows(WIDGETS)).isEqualTo(1L);
+      assertThat(sink.countRows(PAYMENTS)).isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void appliesSelectOriginRefreshRowsInEventOrderWithDeletes() {
+    try (JdbcTypedChangeEventSink sink =
+        JdbcTypedChangeEventSink.forH2(tempDir.resolve("typed-mirror-batch-order-select"))) {
+      sink.validateCapturedSchemas(List.of(widgetsSchema()));
+      sink.appendEvents(List.of(insertWidget(5L, "old", false), insertWidget(6L, "old", false)));
+
+      sink.appendEvents(
+          List.of(
+              deleteWidget(5L),
+              selectOriginRefreshWidget(5L, "refreshed"),
+              selectOriginRefreshWidget(6L, "refreshed"),
+              deleteWidget(6L)));
+
+      Map<String, Object> row = sink.loadCurrentRow(WIDGETS, primaryKey("id", 5L)).orElseThrow();
+      assertThat(row).containsEntry("name", "refreshed");
+      assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 6L))).isEmpty();
+      assertThat(sink.countRows(WIDGETS)).isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void aFailingStatementRollsBackTheBatchesAlreadyExecutedInTheSameCall() {
+    try (JdbcTypedChangeEventSink sink =
+        JdbcTypedChangeEventSink.forH2(tempDir.resolve("typed-mirror-batch-rollback"))) {
+      sink.validateCapturedSchemas(List.of(widgetsSchema()));
+      sink.appendEvents(
+          List.of(insertWidget(1L, "kept", true), insertWidget(2L, "also kept", true)));
+
+      // The delete of key 1 is executed when the batch switches to the upsert of key 3. That
+      // upsert fails when the batch switches again, and the whole call must be undone.
+      assertThatThrownBy(
+              () ->
+                  sink.appendEvents(
+                      List.of(deleteWidget(1L), insertWidgetWithInvalidFlag(3L), deleteWidget(2L))))
+          .isInstanceOf(RuntimeException.class);
+
+      assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 1L))).isPresent();
+      assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 2L))).isPresent();
+      assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 3L))).isEmpty();
+      assertThat(sink.countRows(WIDGETS)).isEqualTo(2L);
+    }
+  }
+
+  @Test
   void closeSurfacesTypedSinkCleanupFailures() throws Exception {
     String jdbcUrl = JdbcTypedChangeEventSink.h2JdbcUrl(tempDir.resolve("typed-close-failure"));
 
@@ -265,6 +385,41 @@ class JdbcTypedChangeEventSinkTests {
         afterRow,
         new OpaqueSourcePosition("payments:" + id + ":insert"),
         "tx-pay-" + id,
+        null);
+  }
+
+  /** An insert whose {@code enabled} value the BOOLEAN column cannot take. */
+  private static ChangeEvent insertWidgetWithInvalidFlag(long id) {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("id", id);
+    LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+    afterRow.put("id", id);
+    afterRow.put("name", "broken");
+    afterRow.put("enabled", "not-a-boolean");
+    return ChangeEventTestFixtures.fromRowMaps(
+        WIDGETS,
+        OperationType.INSERT,
+        CaptureOrigin.LOG,
+        primaryKey,
+        null,
+        afterRow,
+        new OpaqueSourcePosition("widgets:" + id + ":insert-invalid"),
+        "tx-" + id + "-invalid",
+        null);
+  }
+
+  private static ChangeEvent deletePayment(long id) {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("id", id);
+    return ChangeEventTestFixtures.fromRowMaps(
+        PAYMENTS,
+        OperationType.DELETE,
+        CaptureOrigin.LOG,
+        primaryKey,
+        new LinkedHashMap<>(primaryKey),
+        null,
+        new OpaqueSourcePosition("payments:" + id + ":delete"),
+        "tx-pay-" + id + "-del",
         null);
   }
 

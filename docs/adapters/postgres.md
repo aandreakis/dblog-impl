@@ -126,6 +126,10 @@ DBLog-managed publications may be created or repaired inside that narrow model.
 If an existing publication is already broad or schema-scoped, the adapter fails
 closed rather than mutating it in place.
 
+Because the publication does not publish `TRUNCATE`, a truncate of a captured
+table never reaches DBLog. See
+[`TRUNCATE` is not captured](#truncate-is-not-captured).
+
 ## Logical-slot contract
 
 The PostgreSQL slot contract is also intentionally narrow.
@@ -521,6 +525,14 @@ Current policy:
   captured-table `UPDATE` / `DELETE` messages, and live primary-key updates
   record a full-dump-required signal and fail closed
 
+The `TRUNCATE` guard in that list acts only on a truncate message that reaches
+the decoder. PostgreSQL sends one only for a publication that publishes
+`TRUNCATE`, and the runtime checks the publication against the contract each
+time it opens the stream. So the guard fires only when the publication was
+changed behind that check. Under the publication contract no such message is
+sent, and the truncate goes unseen (see
+[`TRUNCATE` is not captured](#truncate-is-not-captured)).
+
 The live `pgoutput` decoder maps tuple values by selected column name, so an
 added unselected relation column can be ignored mechanically. Relation messages
 also carry type OIDs, but this runtime does not use live relation OIDs as a
@@ -541,7 +553,27 @@ The current PostgreSQL adapter intentionally does not do the following:
 - support `FOR ALL TABLES` or schema-scoped publications
 - clean up logical slots automatically
 - replay broad DDL history
+- capture a `TRUNCATE` of a captured table
 - broaden into a general-purpose PostgreSQL CDC platform
+
+### `TRUNCATE` is not captured
+
+The publication does not publish `TRUNCATE`, so PostgreSQL sends DBLog nothing
+when a captured table is truncated. The runtime keeps running and reports
+nothing. DBLog emits no delete for the rows the truncate removed. A JDBC target
+and the H2 inspection sink keep them, and a consumer of the NDJSON stream is
+never told that they are gone. Later changes to the table still arrive. A later
+dump does not remove those rows either, because a dump emits only the rows it
+finds at the source.
+
+Avoid `TRUNCATE` on captured tables and use `DELETE` where rows have to go.
+`REVOKE TRUNCATE` stops other roles, but not the table's owner or a superuser.
+A `BEFORE TRUNCATE` trigger that raises an error stops every role. After a
+truncate, remove those rows from the target yourself, for example by emptying
+a JDBC target table, and then submit a `TABLE` dump.
+
+The MySQL adapter differs. A `TRUNCATE` in a captured database stops the runtime
+(see [mysql.md](mysql.md#schema-and-ddl-policy)).
 
 ## Read the code
 

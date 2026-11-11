@@ -202,6 +202,8 @@ Scope boundaries:
 - local submit/query control plane only: no pause, resume, or cancel endpoints.
 - embedded H2 state only: no distributed state store.
 - MySQL and PostgreSQL sources only.
+- a PostgreSQL `TRUNCATE` of a captured table is not captured, so no delete
+  reaches the sinks (see [docs/adapters/postgres.md](docs/adapters/postgres.md#truncate-is-not-captured)).
 - NDJSON, H2 inspection, JDBC target apply, and no-op sinks only.
 - conservative schema handling: no online schema-evolution workflow, DDL replay,
   or schema-history topic.

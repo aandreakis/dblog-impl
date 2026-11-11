@@ -18,6 +18,12 @@ import org.slf4j.MDC;
  * {@link #processPendingRequests} drains the queue and returns; {@link #runUntilStopped} runs
  * until {@link #requestStop} is called (cooperative — current batch finishes first). Each is
  * single-threaded.
+ *
+ * <p>Unless a stop is requested, {@link #processPendingRequests} returns only after the
+ * coordinator reported no pending request in a read made after the last request it served
+ * completed. A request submitted while the drain serves another one is therefore drained too,
+ * and the observer is not told a count of zero while such a request is queued. A request
+ * submitted after that last read belongs to the next call.
  */
 public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
   private static final Logger log = LoggerFactory.getLogger(RuntimeRequestPump.class);
@@ -77,12 +83,12 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
     pendingRequestCountTracker.refreshNow();
 
     while (!stopRequested.get()) {
-      if (pendingRequestCountTracker.hasNoPendingRequests()) {
+      if (pendingRequestCountTracker.confirmedNoPendingRequests()) {
         break;
       }
       streamingPump.emitHeartbeatIfDue(java.time.Instant.now());
       pendingRequestCountTracker.refreshIfDue();
-      if (pendingRequestCountTracker.hasNoPendingRequests()) {
+      if (pendingRequestCountTracker.confirmedNoPendingRequests()) {
         break;
       }
       Optional<ScheduledRequestBatch<TX>> maybeBatch = coordinator.coordinateNextBatch();
@@ -101,7 +107,7 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
       effectiveHook.beforeAcknowledge(batch);
       coordinator.acknowledgeCompletedBatch(batch);
       pendingRequestCountTracker.markRequestCompleted(batch.finalRequestBatch());
-      pendingRequestCountTracker.publishIfChanged();
+      pendingRequestCountTracker.publishConfirmedIfChanged();
       streamingPump.markCheckpointAdvanced(batch.checkpointTransaction());
     }
     pendingRequestCountTracker.publishZero();
@@ -220,6 +226,9 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
     private long nextRefreshAtNanos;
     private int latestCount = -1;
     private int lastPublishedCount = Integer.MIN_VALUE;
+    // False while latestCount holds a value counted down in memory since the last read of the
+    // coordinator's count.
+    private boolean latestCountReadFromCoordinator;
 
     private PendingRequestCountTracker(
         DumpRequestCoordinator<TX> coordinator,
@@ -247,6 +256,7 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
         return;
       }
       latestCount = Math.max(0, latestCount - 1);
+      latestCountReadFromCoordinator = false;
     }
 
     private void publishZero() {
@@ -254,8 +264,32 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
       publishIfChanged();
     }
 
-    private boolean hasNoPendingRequests() {
+    /**
+     * Whether the coordinator reports no pending request. A zero that was reached by counting
+     * completed requests down in memory is read again from the coordinator first: a request
+     * submitted since the last refresh is not in that count, and a drain that trusted it would
+     * return with the request still queued.
+     */
+    private boolean confirmedNoPendingRequests() {
+      if (latestCount != 0) {
+        return false;
+      }
+      if (!latestCountReadFromCoordinator) {
+        refreshNow();
+      }
       return latestCount == 0;
+    }
+
+    /**
+     * Publishes the count after a request completed in a drain. A zero counted down in memory is
+     * read again from the coordinator first, so the observer never sees a zero while a request
+     * submitted in the meantime is queued.
+     */
+    private void publishConfirmedIfChanged() {
+      if (latestCount == 0 && !latestCountReadFromCoordinator) {
+        refreshNow();
+      }
+      publishIfChanged();
     }
 
     private void publishIfChanged() {
@@ -276,6 +310,7 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
         return;
       }
       latestCount = pendingRequestCount;
+      latestCountReadFromCoordinator = true;
       publishIfChanged();
     }
   }

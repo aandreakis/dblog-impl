@@ -38,7 +38,8 @@ import java.util.regex.Pattern;
  * H2-backed inspection sink that mirrors source state with one target table per captured source
  * table. Schema is derived once from the {@link SinkSchemaValidator#validateCapturedSchemas} hook
  * at runtime bootstrap; from then on each change event is applied as a MERGE (insert / update /
- * select-origin refresh) or DELETE keyed on the source primary key. There are no event-log or
+ * select-origin refresh) or DELETE keyed on the source primary key, in the order the events
+ * arrive for their table. There are no event-log or
  * value-detail tables — only the latest row per primary key per source table — so write
  * amplification is one statement per event regardless of how many columns the row carries.
  *
@@ -114,7 +115,7 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
       return;
     }
     // Group events by source TableId so we can prepare one MERGE and one DELETE statement per
-    // target table and batch all of that table's writes in a single round trip.
+    // target table and batch that table's writes. Each table's events keep their order.
     Map<TableId, List<ChangeEvent>> grouped = new LinkedHashMap<>();
     for (ChangeEvent event : events) {
       OperationType op = event.operationType();
@@ -257,6 +258,12 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
 
   // ---- internals -----------------------------------------------------------------------------
 
+  /**
+   * Applies one table's events in event order. Consecutive upserts share one JDBC batch and so do
+   * consecutive deletes; a pending batch of one kind is executed before the first event of the
+   * other kind is added. A key that is deleted and then inserted again in one call therefore ends
+   * present, as it does at the source.
+   */
   private void applyEventsForTable(
       Connection connection, TargetTable target, List<ChangeEvent> events) throws SQLException {
     PreparedStatement mergeStatement = null;
@@ -272,6 +279,11 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
           selectEvents.incrementAndGet();
         }
         if (event.operationType() == OperationType.DELETE) {
+          if (mergeBatched) {
+            // The upserts before this delete come first in event order.
+            mergeStatement.executeBatch();
+            mergeBatched = false;
+          }
           if (deleteStatement == null) {
             deleteStatement = connection.prepareStatement(target.deleteSql);
           }
@@ -283,6 +295,11 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
           // afterRow when present, else the primaryKey (e.g. for a SELECT-origin row image with
           // only the key materialized).
           ImmutableRowImage source = event.afterRow() != null ? event.afterRow() : event.primaryKey();
+          if (deleteBatched) {
+            // The deletes before this upsert come first in event order.
+            deleteStatement.executeBatch();
+            deleteBatched = false;
+          }
           if (mergeStatement == null) {
             mergeStatement = connection.prepareStatement(target.mergeSql);
           }
@@ -291,6 +308,7 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
           mergeBatched = true;
         }
       }
+      // At most one kind is still pending: the other was executed when the kind last switched.
       if (mergeBatched) {
         mergeStatement.executeBatch();
       }

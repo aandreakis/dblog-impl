@@ -90,6 +90,77 @@ class RuntimeRequestPumpTests {
 
   @Test
   @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void processPendingRequestsDrainsARequestSubmittedWhileAnotherIsServed() throws Exception {
+    FakeRuntime runtime = new FakeRuntime(List.of());
+    RecordingSink sink = new RecordingSink();
+    RecordingObserver observer = new RecordingObserver();
+    RuntimeStreamingPump<TestTransaction> streamingPump =
+        new RuntimeStreamingPump<>(
+            runtime,
+            sink,
+            new CheckpointFlushPolicy(100, Duration.ofMinutes(5)),
+            observer, NoopTap.INSTANCE);
+    // A refresh interval far longer than the test: the periodic refresh never sees the late
+    // request, so only a read of the store before the drain returns can find it.
+    RuntimeRequestPump<TestTransaction> requestPump =
+        new RuntimeRequestPump<>(
+            streamingPump,
+            observer,
+            Duration.ofMinutes(10),
+            new AtomicBoolean(false));
+    ScheduledRequestBatch<TestTransaction> first = repairBatch("request-1", 1);
+    ScheduledRequestBatch<TestTransaction> late = repairBatch("request-2", 2);
+    FakeCoordinator coordinator = new FakeCoordinator(List.of(first));
+
+    requestPump.processPendingRequests(
+        coordinator,
+        Duration.ofMillis(5),
+        batch -> {
+          // Another caller submits a request while the first one is being served.
+          if (batch == first) {
+            coordinator.batches.addLast(late);
+          }
+        });
+
+    assertThat(coordinator.acknowledgedBatches).containsExactly(first, late);
+    assertThat(coordinator.pendingRequestCount()).isZero();
+    assertThat(sink.batches).hasSize(2);
+    // 1 at the start and 0 at the end. The observer sees no zero while the late request is
+    // queued: the count after the first request is read from the store before it is published.
+    assertThat(observer.pendingRequestCounts).containsExactly(1, 0);
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void processPendingRequestsReadsTheStoreOnceMoreBeforeItReturns() throws Exception {
+    FakeRuntime runtime = new FakeRuntime(List.of());
+    RecordingObserver observer = new RecordingObserver();
+    RuntimeStreamingPump<TestTransaction> streamingPump =
+        new RuntimeStreamingPump<>(
+            runtime,
+            new RecordingSink(),
+            new CheckpointFlushPolicy(100, Duration.ofMinutes(5)),
+            observer, NoopTap.INSTANCE);
+    RuntimeRequestPump<TestTransaction> requestPump =
+        new RuntimeRequestPump<>(
+            streamingPump,
+            observer,
+            Duration.ofMinutes(10),
+            new AtomicBoolean(false));
+    FakeCoordinator coordinator = new FakeCoordinator(List.of(repairBatch("request-1", 1)));
+
+    requestPump.processPendingRequests(coordinator, Duration.ofMillis(5));
+
+    // One read at the start and one after the last request completed. A drain of an empty
+    // queue reads the store only once.
+    assertThat(coordinator.pendingRequestCountCalls).isEqualTo(2);
+    FakeCoordinator empty = new FakeCoordinator(List.of());
+    requestPump.processPendingRequests(empty, Duration.ofMillis(5));
+    assertThat(empty.pendingRequestCountCalls).isEqualTo(1);
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
   void processPendingRequestsReturnsToSchedulingUnderContinuousTraffic() throws Exception {
     // A coordinator whose window calls are deferred returns no batch; the idle drain that
     // follows must not run forever while transactions keep arriving.
@@ -117,6 +188,35 @@ class RuntimeRequestPumpTests {
 
     assertThat(coordinator.coordinateCalls).isEqualTo(3);
     assertThat(runtime.reads).isGreaterThan(0);
+  }
+
+  private static ScheduledRequestBatch<TestTransaction> repairBatch(String requestId, int ordinal) {
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            requestId,
+            DumpScope.PRIMARY_KEYS,
+            new TableId("source", "appdb", "widgets"),
+            schema(),
+            List.of(String.valueOf(ordinal)));
+    TestTransaction checkpointTransaction = transaction("tx-" + ordinal, ordinal, 1);
+    return ScheduledRequestBatch.targetedRepair(
+        request,
+        new TargetedRepairBatch<>(
+            request,
+            io.github.aandreakis.dblog.core.reconcile.Chunk.fromMapRows(
+                request.requestId(),
+                request.tableId().displayName(),
+                schema(),
+                null,
+                List.of(Map.of("id", ordinal)),
+                String.valueOf(ordinal),
+                true),
+            new io.github.aandreakis.dblog.core.reconcile.WatermarkWindow(
+                new io.github.aandreakis.dblog.core.model.WatermarkToken("lw-" + ordinal),
+                new io.github.aandreakis.dblog.core.model.WatermarkToken("hw-" + ordinal)),
+            List.of(),
+            checkpointTransaction.events(),
+            checkpointTransaction));
   }
 
   private static io.github.aandreakis.dblog.core.schema.TableSchema schema() {
@@ -318,6 +418,7 @@ class RuntimeRequestPumpTests {
     private final Deque<ScheduledRequestBatch<TestTransaction>> batches = new ArrayDeque<>();
     private final List<ScheduledRequestBatch<TestTransaction>> acknowledgedBatches = new ArrayList<>();
     private Runnable onCoordinate = () -> {};
+    private int pendingRequestCountCalls;
 
     private FakeCoordinator(List<ScheduledRequestBatch<TestTransaction>> batches) {
       this.batches.addAll(batches);
@@ -336,6 +437,7 @@ class RuntimeRequestPumpTests {
 
     @Override
     public int pendingRequestCount() {
+      pendingRequestCountCalls++;
       return batches.size();
     }
   }

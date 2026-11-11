@@ -800,13 +800,17 @@ different metadata:
 | extra row metadata column | ignored by contract | ignored by contract |
 | missing selected column | fail closed | fail closed |
 | selected type drift | fail via DDL path | not an OID guard |
-| `TRUNCATE` | fail closed | fail closed |
+| `TRUNCATE` | fail closed | not captured |
 | live PK update | fail closed | fail closed |
 | key-only old tuple | n/a | fail closed |
 | replica identity drift | n/a | fail closed |
 
 Important details for code reviewers and AI agents:
 
+- A PostgreSQL `TRUNCATE` of a captured table is not captured. The publication
+  does not publish it, so the runtime keeps running, no delete reaches the
+  sinks, and a later dump does not remove the truncated rows from a target. See
+  [adapters/postgres.md](adapters/postgres.md#truncate-is-not-captured).
 - MySQL `Query` events expose raw SQL plus a default database, not a structured
   target table id. DBLog therefore fails closed on row-state- or
   schema-affecting DDL in a captured database, including additive `ADD COLUMN`.
@@ -986,9 +990,10 @@ for transient availability failures. Contract and correctness failures, such as
 unsupported DDL or incompatible schema changes, still fail closed by design.
 For unsupported live DDL, restart alone is not recovery: the same persisted
 state/checkpoint can replay the DDL before a fresh dump can be submitted. When
-the state store is available, destructive live DDL, truncate, selected-column
-source metadata drift, selected-column row tuple drift, and live primary-key
-update paths record a full-dump-required signal before failing closed. Verify
+the state store is available, destructive live DDL, a truncate that reaches
+DBLog, selected-column source metadata drift, selected-column row tuple drift,
+and live primary-key update paths record a full-dump-required signal before
+failing closed. Verify
 or rebootstrap the target, clear or replace the affected runtime state files,
 then restart and submit a fresh `ALL_TABLES` dump. Remember that
 `dblog.runtime.state-path` is an H2 file prefix, not a directory: remove
