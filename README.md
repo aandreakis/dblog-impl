@@ -233,7 +233,7 @@ cargo build --release --bins
 The same binary attaches to a live DBLog process when started without a
 scenario flag (`./target/release/hydroscope`). See
 [ops/tap-tui/README.md](ops/tap-tui/README.md) for live-mode setup and the
-[Hydroscope walkthrough](https://aandreakis.github.io/dblog-impl/ops/tap-tui/docs/)
+[Hydroscope walkthrough](https://aandreakis.com/dblog-impl/ops/tap-tui/docs)
 for annotated screenshots.
 
 The tap is intentionally off by default and is for teaching only. A slow

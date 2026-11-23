@@ -6,7 +6,7 @@ stream on the top-left, sink stream (post-reconciliation) on the
 bottom-left, and an active-chunk reconciler sidebar on the right.
 
 > 📖 **Full walkthrough with annotated screenshots and a live
-> animation:** [Hydroscope walkthrough](https://aandreakis.github.io/dblog-impl/ops/tap-tui/docs/).
+> animation:** [Hydroscope walkthrough](https://aandreakis.com/dblog-impl/ops/tap-tui/docs).
 
 Layout (72% / 28% horizontal split):
 
