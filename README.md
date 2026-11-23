@@ -3,15 +3,16 @@
 [![CI](https://github.com/aandreakis/dblog-impl/actions/workflows/ci.yml/badge.svg)](https://github.com/aandreakis/dblog-impl/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Java 21](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
+[![Blog Post](https://img.shields.io/badge/blog-aandreakis.com-0e7c66)](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project)
 
 An implementation of **DBLog**, the watermark-based
 change-data-capture algorithm for refreshing table state while transaction-log
 capture keeps running.
 
-This repository is published by one of the co-authors of the original DBLog
-paper and Netflix Technology Blog post. Its purpose is to make the published
+This repository is published by one of the co-authors of the original [DBLog
+paper](https://arxiv.org/abs/2010.12597) and [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b). Its purpose is to make the published
 algorithm executable, inspectable, and easy to test from public material, so
-readers can study DBLog and understand how the watermark algorithm works.
+readers can study DBLog and understand how the watermark algorithm works. Read the companion write-up on [aandreakis.com](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project).
 
 [![Hydroscope - DBLog algorithm visualizer](ops/tap-tui/docs/img/hero.gif)](ops/tap-tui/README.md)
 
