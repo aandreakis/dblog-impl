@@ -59,30 +59,30 @@
     .m-cur{opacity:0;animation-name:kcur}
     .m-fl41{transform:translate(182px,84px);animation-name:kfl41}
     .m-fl43{transform:translate(96px,84px);animation-name:kfl43}
-    @keyframes kf03{0%,3%{opacity:0}5.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf10{0%,10%{opacity:0}12.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf15{0%,15%{opacity:0}17.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf27{0%,27%{opacity:0}29.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf37{0%,37%{opacity:0}39.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf45{0%,45%{opacity:0}47.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf53{0%,53%{opacity:0}55.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kf59{0%,59%{opacity:0}61.5%,96%{opacity:1}99.5%,100%{opacity:0}}
-    @keyframes kd06{0%,6%{opacity:0;transform:translateY(-12px)}9%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd10{0%,10%{opacity:0;transform:translateY(-12px)}13%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd17{0%,17%{opacity:0;transform:translateY(-12px)}20%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd23{0%,23%{opacity:0;transform:translateY(-12px)}26%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd27{0%,27%{opacity:0;transform:translateY(-12px)}30%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd31{0%,31%{opacity:0;transform:translateY(-12px)}34%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd33{0%,33%{opacity:0;transform:translateY(-12px)}36%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd41{0%,41%{opacity:0;transform:translateY(-12px)}44%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd49{0%,49%{opacity:0;transform:translateY(-12px)}52%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd69{0%,69%{opacity:0;transform:translateY(-12px)}72%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kd73{0%,73%{opacity:0;transform:translateY(-12px)}76%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
-    @keyframes kprog{0%,8%{stroke-dashoffset:760;opacity:1}10%,13%{stroke-dashoffset:608}15%,25%{stroke-dashoffset:456}27%,35%{stroke-dashoffset:304}37%,57%{stroke-dashoffset:152}59%,96%{stroke-dashoffset:0;opacity:1}99.5%{stroke-dashoffset:0;opacity:0}100%{stroke-dashoffset:760;opacity:0}}
-    @keyframes kcol{0%,50%{stroke-dashoffset:60;opacity:1}53%,96%{stroke-dashoffset:0;opacity:1}99.5%,100%{stroke-dashoffset:0;opacity:0}}
-    @keyframes kcur{0%,37%{opacity:0;transform:translateX(0px)}38%,39%{opacity:1;transform:translateX(0px)}41%,43%{opacity:1;transform:translateX(68px)}45%,47%{opacity:1;transform:translateX(158px)}49%,57%{opacity:1;transform:translateX(248px)}59%,67%{opacity:1;transform:translateX(387px)}69%,71%{opacity:1;transform:translateX(526px)}73%,76%{opacity:1;transform:translateX(622px)}78%,100%{opacity:0;transform:translateX(622px)}}
-    @keyframes kfl41{0%,15%{opacity:0;transform:translate(0px,-12px)}18%,59%{opacity:1;transform:translate(0px,0px)}63%,96%{opacity:1;transform:translate(182px,84px)}99.5%,100%{opacity:0;transform:translate(182px,84px)}}
-    @keyframes kfl43{0%,19%{opacity:0;transform:translate(0px,-12px)}22%,60.5%{opacity:1;transform:translate(0px,0px)}64.5%,96%{opacity:1;transform:translate(96px,84px)}99.5%,100%{opacity:0;transform:translate(96px,84px)}}
+    @keyframes kf03{0%,22%{opacity:1}25%,26%{opacity:0}28.4%,100%{opacity:1}}
+    @keyframes kf10{0%,22%{opacity:1}25%,32.7%{opacity:0}35.1%,100%{opacity:1}}
+    @keyframes kf15{0%,22%{opacity:1}25%,37.5%{opacity:0}39.9%,100%{opacity:1}}
+    @keyframes kf27{0%,22%{opacity:1}25%,49%{opacity:0}51.4%,100%{opacity:1}}
+    @keyframes kf37{0%,22%{opacity:1}25%,58.6%{opacity:0}61%,100%{opacity:1}}
+    @keyframes kf45{0%,22%{opacity:1}25%,66.3%{opacity:0}68.7%,100%{opacity:1}}
+    @keyframes kf53{0%,22%{opacity:1}25%,74%{opacity:0}76.4%,100%{opacity:1}}
+    @keyframes kf59{0%,22%{opacity:1}25%,79.8%{opacity:0}82.2%,100%{opacity:1}}
+    @keyframes kd06{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,28.9%{opacity:0;transform:translateY(-12px)}31.8%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd10{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,32.7%{opacity:0;transform:translateY(-12px)}35.6%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd17{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,39.4%{opacity:0;transform:translateY(-12px)}42.3%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd23{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,45.2%{opacity:0;transform:translateY(-12px)}48.1%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd27{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,49%{opacity:0;transform:translateY(-12px)}51.9%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd31{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,52.9%{opacity:0;transform:translateY(-12px)}55.8%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd33{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,54.8%{opacity:0;transform:translateY(-12px)}57.7%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd41{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,62.5%{opacity:0;transform:translateY(-12px)}65.4%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd49{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,70.2%{opacity:0;transform:translateY(-12px)}73%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd69{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,89.4%{opacity:0;transform:translateY(-12px)}92.2%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kd73{0%,22%{opacity:1;transform:translateY(0px)}25%{opacity:0;transform:translateY(0px)}25.5%,93.2%{opacity:0;transform:translateY(-12px)}96.1%,100%{opacity:1;transform:translateY(0px)}}
+    @keyframes kprog{0%,22%{stroke-dashoffset:0;opacity:1}25%{stroke-dashoffset:0;opacity:0}25.5%{stroke-dashoffset:760;opacity:0}26%,30.8%{stroke-dashoffset:760;opacity:1}32.7%,35.6%{stroke-dashoffset:608}37.5%,47.1%{stroke-dashoffset:456}49%,56.7%{stroke-dashoffset:304}58.6%,77.8%{stroke-dashoffset:152}79.8%,100%{stroke-dashoffset:0;opacity:1}}
+    @keyframes kcol{0%,22%{stroke-dashoffset:0;opacity:1}25%{stroke-dashoffset:0;opacity:0}25.5%{stroke-dashoffset:60;opacity:0}26%,71.1%{stroke-dashoffset:60;opacity:1}74%,100%{stroke-dashoffset:0;opacity:1}}
+    @keyframes kcur{0%,58.6%{opacity:0;transform:translateX(0px)}59.6%,60.6%{opacity:1;transform:translateX(0px)}62.5%,64.4%{opacity:1;transform:translateX(68px)}66.3%,68.2%{opacity:1;transform:translateX(158px)}70.2%,77.8%{opacity:1;transform:translateX(248px)}79.8%,87.4%{opacity:1;transform:translateX(387px)}89.4%,91.3%{opacity:1;transform:translateX(526px)}93.2%,96.1%{opacity:1;transform:translateX(622px)}98%{opacity:0;transform:translateX(622px)}99.5%,100%{opacity:0;transform:translateX(0px)}}
+    @keyframes kfl41{0%,22%{opacity:1;transform:translate(182px,84px)}25%{opacity:0;transform:translate(182px,84px)}25.5%,37.5%{opacity:0;transform:translate(0px,-12px)}40.4%,79.8%{opacity:1;transform:translate(0px,0px)}83.6%,100%{opacity:1;transform:translate(182px,84px)}}
+    @keyframes kfl43{0%,22%{opacity:1;transform:translate(96px,84px)}25%{opacity:0;transform:translate(96px,84px)}25.5%,41.4%{opacity:0;transform:translate(0px,-12px)}44.2%,81.2%{opacity:1;transform:translate(0px,0px)}85%,100%{opacity:1;transform:translate(96px,84px)}}
     @media (prefers-reduced-motion: reduce){
       .a{animation:none !important}
       .fx{opacity:1 !important;transform:none !important}

@@ -1,7 +1,7 @@
 # Control Plane
 
-This file is the **human-readable control-plane guide** for the DBLog paper
-implementation in this repository.
+This file is the **human-readable control-plane guide** for this DBLog reference
+implementation.
 
 ## 1. Purpose and scope
 

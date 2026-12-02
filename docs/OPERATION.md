@@ -1,7 +1,7 @@
 # Operation
 
-This document is the practical runbook for operating the DBLog paper
-implementation in this repository.
+This document is the practical runbook for operating this DBLog reference
+implementation.
 
 If you are trying to get one real sync run working quickly, start with one of
 the canonical demo scripts under `scripts/demo/` (see §7), then use this file

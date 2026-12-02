@@ -6,13 +6,13 @@
 
 [DBLog Guide](https://aandreakis.com/dblog) · [Paper (arXiv)](https://arxiv.org/abs/2010.12597) · [Netflix Tech Blog](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) · [Companion Essay](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project)
 
-A Java reference implementation of **DBLog**, the watermark-based Change-Data-Capture (CDC) algorithm, by **Andreas Andreakis**, creator of DBLog. It makes the published algorithm executable, inspectable, and testable against real **MySQL** (`binlog`) and **PostgreSQL** (`pgoutput`) streams, interleaving bounded table chunks with live change events without write-blocking table locks or stalling writes.
+A Java 21 reference implementation of **DBLog**, by its creator **Andreas Andreakis**. DBLog is a Change-Data-Capture (CDC) algorithm that copies the full state of a source database alongside live changes, without blocking writes or stalling change event propagation. This repository makes the published algorithm executable, inspectable, and testable against real **MySQL** (`binlog`) and **PostgreSQL** (`pgoutput`) streams.
 
-DBLog originated at Netflix and was published in the [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) (2019) and the [DBLog paper](https://arxiv.org/abs/2010.12597) (2020). Its watermarked-chunk mechanism later informed incremental snapshots in [Debezium](https://debezium.io/) and [Apache Flink CDC](https://nightlies.apache.org/flink/flink-cdc-docs-stable/). For a conceptual walkthrough, start with [An introduction to DBLog](https://aandreakis.com/dblog); for the project overview, see [aandreakis.com/dblog-impl](https://aandreakis.com/dblog-impl); for how this codebase was built, read [I Vibe Coded My Old Netflix Project](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project).
+DBLog originated at Netflix and was published in the [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) (2019) and the [DBLog paper](https://arxiv.org/abs/2010.12597) (2020). Its watermarked-chunk mechanism later informed incremental snapshots in [Debezium](https://debezium.io/) and [Apache Flink CDC](https://nightlies.apache.org/flink/flink-cdc-docs-stable/). For a conceptual walkthrough, start with [An introduction to DBLog](https://aandreakis.com/dblog); for the companion web page and interactive Hydroscope replay, see the [dblog-impl overview](https://aandreakis.com/dblog-impl); for how this codebase was built, read [I Vibe Coded My Old Netflix Project](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project).
 
-[![Hydroscope terminal UI replaying a scripted showcase of DBLog low and high watermark windows reconciling change events with bounded chunk reads into one ordered sink stream](ops/tap-tui/docs/img/hero.gif)](ops/tap-tui/README.md)
+[![Hydroscope terminal UI replaying a scripted showcase of DBLog low and high watermark windows reconciling change events with bounded chunk reads into one ordered sink stream](ops/tap-tui/docs/img/hero.gif)](https://aandreakis.com/dblog-impl/ops/tap-tui/docs)
 
-*Scripted showcase replay (`hero.tape`) of DBLog watermark windows reconciling change-log events with bounded chunk reads into one ordered output stream, shown in the [Hydroscope TUI](https://aandreakis.com/dblog-impl/ops/tap-tui/docs).*
+*Scripted showcase replay of DBLog watermark windows reconciling change-log events with bounded chunk reads into one ordered output stream, shown in the [Hydroscope TUI](https://aandreakis.com/dblog-impl/ops/tap-tui/docs).*
 
 ## Why this exists
 
@@ -38,18 +38,19 @@ This repository is a reference implementation for study and experimentation, not
 A chunked snapshot can race with live log events. DBLog makes that race explicit
 and deterministic:
 
-1. keep consuming committed source-log transactions.
-2. pause log reading and write a **low watermark** row into the source
-   metadata table.
-3. read a bounded primary-key chunk.
-4. write a **high watermark** row.
-5. resume reading; from the point where reading paused until the high
-   watermark, keep log events in log order and remove any buffered chunk row
-   whose **table and primary key** match one of those log events.
-6. when the high watermark appears on the log stream, close the window,
-   append the reconciled window batch to the sink (in-window log events in
-   log order, followed by the surviving chunk rows in key order; watermark
-   markers are omitted), and persist completed-chunk progress before
+1. **Stream live changes.** Keep consuming committed source-log transactions.
+2. **Open the window.** Pause log reading and write a low watermark (`LOW`)
+   row into the source metadata table.
+3. **Read one chunk.** Select a bounded primary-key range into an in-memory
+   buffer.
+4. **Close the read.** Write a high watermark (`HIGH`) row.
+5. **Reconcile on resume.** Resume reading from the pause point until `HIGH`;
+   keep log events in log order and remove any buffered chunk row whose
+   **table and primary key** match one of those log events.
+6. **Flush and checkpoint.** When `HIGH` appears on the log stream, close the
+   window, append the reconciled window batch to the sink (in-window log
+   events in log order, followed by surviving chunk rows in key order;
+   watermark markers are omitted), and persist completed-chunk progress before
    acknowledging the source checkpoint.
 
 Snapshot rows are provisional. Every change the chunk read saw committed before
@@ -160,16 +161,16 @@ Coding agents should also read [AGENTS.md](AGENTS.md).
 
 ## Run locally
 
-The Python demos are the fastest path:
+Two additional Python demos cover NDJSON output and PostgreSQL-to-MySQL sync
+using the same fixture flow as `mysql_to_postgres.py` above:
 
 ```bash
-python3 scripts/demo/mysql_to_postgres.py
 python3 scripts/demo/mysql_to_ndjson.py
 python3 scripts/demo/postgres_to_mysql.py
 ```
 
-If the demos reuse a database stack you started manually with
-`docker compose -f ops/docker/compose.yml up -d`, they leave that stack running.
+If a demo reuses a database stack started manually with
+`docker compose -f ops/docker/compose.yml up -d`, it leaves that stack running.
 Stop it with `docker compose -f ops/docker/compose.yml down -v`.
 
 To run the runtime manually against the Docker fixtures:
@@ -201,7 +202,9 @@ For Docker-packaged examples and fixture reset details, see
 
 ## Scope and boundaries
 
-Scope boundaries:
+`dblog-impl` implements the 2019/2020 DBLog algorithm (chunked snapshots and targeted primary-key repair for existing keys) and does not implement the `ABSENT` / orphan-row repair extension.
+
+Runtime boundaries:
 
 - single process, single host: no HA, leader election, leases, or takeover protocol.
 - local submit/query control plane only: no pause, resume, or cancel endpoints.
@@ -214,12 +217,6 @@ Scope boundaries:
   or schema-history topic.
 - at-least-once delivery: JDBC apply is idempotent by primary-key upsert/delete,
   while NDJSON consumers must dedupe.
-
-Feature requests, broad adapter/sink expansion, HA work, roadmap asks, and
-support requests are out of scope. Concrete bug reports and small bug-fix pull
-requests within the existing scope may be considered (see
-[CONTRIBUTING.md](CONTRIBUTING.md)). Forks and private modifications are welcome
-under the license.
 
 ## Hydroscope
 
@@ -249,6 +246,9 @@ subscriber can block the DBLog pump thread by design. See
 [An introduction to DBLog](https://aandreakis.com/dblog)  
 Conceptual guide to DBLog, incremental snapshots in Debezium and Apache Flink CDC, and sink repairs
 
+[dblog-impl overview](https://aandreakis.com/dblog-impl)  
+Project page, interactive Hydroscope replay, and code map on aandreakis.com
+
 [DBLog: A Watermark Based Change-Data-Capture Framework](https://arxiv.org/abs/2010.12597)  
 Andreas Andreakis and Ioannis Papapanagiotou · arXiv · 2020
 
@@ -257,10 +257,12 @@ Andreas Andreakis and Ioannis Papapanagiotou · Netflix Technology Blog · 2019
 
 ## Maintenance posture
 
-This repository is published for study, verification, and experimentation,
-intentionally low-maintenance and feature-stable. Bug fixes may be accepted.
-Feature requests will not be acted on, and the project does not provide support
-or a public roadmap.
+This repository is intentionally low-maintenance and feature-stable. Feature
+requests, broad adapter/sink expansion, HA work, roadmap asks, and support
+requests are out of scope. Concrete bug reports and small bug-fix pull requests
+within the existing scope may be considered (see
+[CONTRIBUTING.md](CONTRIBUTING.md)). Forks and private modifications are welcome
+under the MIT License.
 
 ## Notice
 
