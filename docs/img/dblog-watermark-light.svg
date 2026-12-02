@@ -1,0 +1,271 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="548" viewBox="0 0 960 548" role="img" aria-labelledby="c1nl-title c1nl-desc">
+  <title id="c1nl-title">dblog-impl: one chunk reconciled against the live log (DBLog watermark algorithm)</title>
+  <desc id="c1nl-desc">The connector pauses log consumption, writes a LOW watermark, selects chunk rows pk=41, 42 and 43 into an in-memory buffer, writes a HIGH watermark and resumes. Replaying the log from the pause point, live changes pass through to the output in log order. UPDATE pk=42 lands inside the collision window (pause point to HIGH), so buffered row 42 is evicted: the log wins. When HIGH is observed, the surviving rows 41 and 43 are emitted in key order and LOW and HIGH are omitted from the output; the later changes to pk=46 and pk=39 then pass through in log order.</desc>
+  <style>
+    /* Typography */
+    .sans{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
+    .mono{font-family:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+    .eb{font-size:11px;font-weight:600;letter-spacing:1.2px;fill:#63645f}
+    .ttl{font-size:20px;font-weight:600;letter-spacing:-.2px;fill:#161616}
+    .dk{font-size:13px;fill:#3d3d3a}
+    .ph{font-size:12.5px;fill:#3d3d3a;text-anchor:middle}
+    .pn{font-size:11px;font-weight:700;text-anchor:middle}
+    .br{font-size:11px;fill:#63645f;text-anchor:middle}
+    .ln{font-size:11px;font-weight:700;letter-spacing:1px;fill:#3d3d3a}
+    .ls{font-size:11px;fill:#63645f}
+    .bh{font-size:10px;font-weight:600;letter-spacing:.6px}
+    .ty{font-size:10.5px;font-weight:600;letter-spacing:.5px;text-anchor:middle}
+    .ky{font-size:12.5px;font-weight:500;text-anchor:middle}
+    .wl{font-size:12.5px;font-weight:700;letter-spacing:.6px;text-anchor:middle}
+    .tg{font-size:11px;font-weight:600;text-anchor:middle}
+    .lg{font-size:11.5px;fill:#3d3d3a}
+    /* Ink */
+    .k2{fill:#3d3d3a}.k3{fill:#63645f}.kw{fill:#ffffff}
+    .ci{fill:#33408d}.ca{fill:#794d00}.cr{fill:#84163a}
+    /* Surfaces and semantic shapes */
+    .card{fill:#ffffff;stroke:#e1e1de;stroke-width:1}
+    .lane{fill:#f0f0ed;stroke:#e1e1de;stroke-width:1}
+    .box{fill:#f0f0ed;stroke:#cececa;stroke-width:1}
+    .chg{fill:#eaefff;stroke:#4759b7;stroke-width:1}
+    .row{fill:#fcecda;stroke:#ab6f01;stroke-width:1}
+    .wm{fill:#ffffff;stroke:#ab6f01;stroke-width:1.25;stroke-dasharray:4 3}
+    .ev{fill:#ffe9ec;stroke:#ad2751;stroke-width:1.25}
+    .gh{fill:none;stroke:#63645f;stroke-opacity:.75;stroke-width:1;stroke-dasharray:2 3}
+    .rule{fill:none;stroke:#e1e1de;stroke-width:1}
+    .rule2{fill:none;stroke:#cececa;stroke-width:1}
+    .brk{fill:none;stroke:#63645f;stroke-width:1}
+    .trk{fill:none;stroke:#cececa;stroke-width:2}
+    .prg{fill:none;stroke:#3d3d3a;stroke-width:2}
+    .nb{fill:#ffffff;stroke:#cececa;stroke-width:1}
+    .na{fill:#161616}
+    .hit{fill:none;stroke:#ad2751;stroke-width:1.5}
+    .hitf{fill:#ad2751}
+    .flw{fill:none;stroke:#ab6f01;stroke-width:1.25}
+    .flwf{fill:#ab6f01}
+    .crs{fill:#161616}
+    .pz{fill:#3d3d3a}
+    /* Animation: base styles are the final converged state */
+    .a{animation-duration:16s;animation-iteration-count:infinite;animation-timing-function:cubic-bezier(.45,0,.2,1)}
+    .m-f03{animation-name:kf03}.m-f10{animation-name:kf10}.m-f15{animation-name:kf15}
+    .m-f27{animation-name:kf27}.m-f37{animation-name:kf37}.m-f45{animation-name:kf45}
+    .m-f53{animation-name:kf53}.m-f59{animation-name:kf59}
+    .m-d06{animation-name:kd06}.m-d10{animation-name:kd10}.m-d17{animation-name:kd17}
+    .m-d23{animation-name:kd23}.m-d27{animation-name:kd27}.m-d31{animation-name:kd31}
+    .m-d33{animation-name:kd33}.m-d41{animation-name:kd41}.m-d49{animation-name:kd49}
+    .m-d69{animation-name:kd69}.m-d73{animation-name:kd73}
+    .m-prog{stroke-dasharray:760;stroke-dashoffset:0;animation-name:kprog}
+    .m-col{stroke-dasharray:60;stroke-dashoffset:0;animation-name:kcol}
+    .m-cur{opacity:0;animation-name:kcur}
+    .m-fl41{transform:translate(182px,84px);animation-name:kfl41}
+    .m-fl43{transform:translate(96px,84px);animation-name:kfl43}
+    @keyframes kf03{0%,3%{opacity:0}5.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf10{0%,10%{opacity:0}12.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf15{0%,15%{opacity:0}17.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf27{0%,27%{opacity:0}29.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf37{0%,37%{opacity:0}39.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf45{0%,45%{opacity:0}47.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf53{0%,53%{opacity:0}55.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kf59{0%,59%{opacity:0}61.5%,96%{opacity:1}99.5%,100%{opacity:0}}
+    @keyframes kd06{0%,6%{opacity:0;transform:translateY(-12px)}9%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd10{0%,10%{opacity:0;transform:translateY(-12px)}13%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd17{0%,17%{opacity:0;transform:translateY(-12px)}20%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd23{0%,23%{opacity:0;transform:translateY(-12px)}26%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd27{0%,27%{opacity:0;transform:translateY(-12px)}30%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd31{0%,31%{opacity:0;transform:translateY(-12px)}34%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd33{0%,33%{opacity:0;transform:translateY(-12px)}36%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd41{0%,41%{opacity:0;transform:translateY(-12px)}44%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd49{0%,49%{opacity:0;transform:translateY(-12px)}52%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd69{0%,69%{opacity:0;transform:translateY(-12px)}72%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kd73{0%,73%{opacity:0;transform:translateY(-12px)}76%,96%{opacity:1;transform:translateY(0px)}99.5%,100%{opacity:0;transform:translateY(0px)}}
+    @keyframes kprog{0%,8%{stroke-dashoffset:760;opacity:1}10%,13%{stroke-dashoffset:608}15%,25%{stroke-dashoffset:456}27%,35%{stroke-dashoffset:304}37%,57%{stroke-dashoffset:152}59%,96%{stroke-dashoffset:0;opacity:1}99.5%{stroke-dashoffset:0;opacity:0}100%{stroke-dashoffset:760;opacity:0}}
+    @keyframes kcol{0%,50%{stroke-dashoffset:60;opacity:1}53%,96%{stroke-dashoffset:0;opacity:1}99.5%,100%{stroke-dashoffset:0;opacity:0}}
+    @keyframes kcur{0%,37%{opacity:0;transform:translateX(0px)}38%,39%{opacity:1;transform:translateX(0px)}41%,43%{opacity:1;transform:translateX(68px)}45%,47%{opacity:1;transform:translateX(158px)}49%,57%{opacity:1;transform:translateX(248px)}59%,67%{opacity:1;transform:translateX(387px)}69%,71%{opacity:1;transform:translateX(526px)}73%,76%{opacity:1;transform:translateX(622px)}78%,100%{opacity:0;transform:translateX(622px)}}
+    @keyframes kfl41{0%,15%{opacity:0;transform:translate(0px,-12px)}18%,59%{opacity:1;transform:translate(0px,0px)}63%,96%{opacity:1;transform:translate(182px,84px)}99.5%,100%{opacity:0;transform:translate(182px,84px)}}
+    @keyframes kfl43{0%,19%{opacity:0;transform:translate(0px,-12px)}22%,60.5%{opacity:1;transform:translate(0px,0px)}64.5%,96%{opacity:1;transform:translate(96px,84px)}99.5%,100%{opacity:0;transform:translate(96px,84px)}}
+    @media (prefers-reduced-motion: reduce){
+      .a{animation:none !important}
+      .fx{opacity:1 !important;transform:none !important}
+      .m-prog,.m-col{opacity:1 !important;stroke-dashoffset:0 !important}
+      .m-fl41{opacity:1 !important;transform:translate(182px,84px) !important}
+      .m-fl43{opacity:1 !important;transform:translate(96px,84px) !important}
+      .m-cur{opacity:0 !important}
+    }
+  </style>
+  <rect class="card" x="8.5" y="8.5" width="943" height="531" rx="12"/>
+  <text class="mono eb" x="32" y="40">DBLOG-IMPL · WATERMARK ALGORITHM</text>
+  <text class="mono eb" x="928" y="40" text-anchor="end">ONE CHUNK · PK 41-43</text>
+  <text class="sans ttl" x="32" y="66">A chunk read, interleaved with the live log</text>
+  <text class="sans dk" x="32" y="90">Chunk rows wait in memory until HIGH; a key the log changes inside the window is dropped from the buffer.</text>
+  <path class="trk" d="M100 126H860"/>
+  <path class="prg a m-prog" d="M100 126H860"/>
+  <circle class="nb" cx="100" cy="126" r="10"/>
+  <circle class="nb" cx="252" cy="126" r="10"/>
+  <circle class="nb" cx="404" cy="126" r="10"/>
+  <circle class="nb" cx="556" cy="126" r="10"/>
+  <circle class="nb" cx="708" cy="126" r="10"/>
+  <circle class="nb" cx="860" cy="126" r="10"/>
+  <text class="mono pn k3" x="100" y="130">1</text>
+  <text class="mono pn k3" x="252" y="130">2</text>
+  <text class="mono pn k3" x="404" y="130">3</text>
+  <text class="mono pn k3" x="556" y="130">4</text>
+  <text class="mono pn k3" x="708" y="130">5</text>
+  <text class="mono pn k3" x="860" y="130">6</text>
+  <g class="a m-f03 fx"><circle class="na" cx="100" cy="126" r="10"/><text class="mono pn kw" x="100" y="130">1</text></g>
+  <g class="a m-f10 fx"><circle class="na" cx="252" cy="126" r="10"/><text class="mono pn kw" x="252" y="130">2</text></g>
+  <g class="a m-f15 fx"><circle class="na" cx="404" cy="126" r="10"/><text class="mono pn kw" x="404" y="130">3</text></g>
+  <g class="a m-f27 fx"><circle class="na" cx="556" cy="126" r="10"/><text class="mono pn kw" x="556" y="130">4</text></g>
+  <g class="a m-f37 fx"><circle class="na" cx="708" cy="126" r="10"/><text class="mono pn kw" x="708" y="130">5</text></g>
+  <g class="a m-f59 fx"><circle class="na" cx="860" cy="126" r="10"/><text class="mono pn kw" x="860" y="130">6</text></g>
+  <text class="sans ph" x="100" y="154">pause log</text>
+  <text class="sans ph" x="252" y="154">write LOW</text>
+  <text class="sans ph" x="404" y="154">SELECT chunk</text>
+  <text class="sans ph" x="556" y="154">write HIGH</text>
+  <text class="sans ph" x="708" y="154">resume · log wins</text>
+  <text class="sans ph" x="860" y="154">flush survivors</text>
+  <path class="rule2" d="M30.5 162V167.5H626.5V162"/>
+  <text class="sans br" x="328.5" y="183">log consumption paused · connector ↔ database</text>
+  <path class="rule2" d="M640.5 162V167.5H929.5V162"/>
+  <text class="sans br" x="785" y="183">log resumed · replayed from the pause point</text>
+  <path class="rule" d="M24 198.5H936"/>
+  <rect class="lane" x="124.5" y="244.5" width="799" height="57" rx="10"/>
+  <rect class="box" x="356.5" y="326.5" width="271" height="77" rx="10"/>
+  <rect class="lane" x="124.5" y="428.5" width="799" height="57" rx="10"/>
+  <text class="mono ln" x="32" y="268">LOG</text>
+  <text class="sans ls" x="32" y="284">log order →</text>
+  <text class="mono ln" x="32" y="358">BUFFER</text>
+  <text class="sans ls" x="32" y="374">provisional</text>
+  <text class="sans ls" x="32" y="388">until HIGH</text>
+  <text class="mono ln" x="32" y="452">OUTPUT</text>
+  <text class="sans ls" x="32" y="468">watermarks</text>
+  <text class="sans ls" x="32" y="482">omitted</text>
+  <text class="mono bh ca" x="370" y="343">IN-MEMORY BUFFER</text>
+  <text class="mono bh k3" x="614" y="343" text-anchor="end">chunk pk 41-43</text>
+  <g class="a m-f27 fx">
+    <text class="sans br" x="453.5" y="220">collision window · pause point → HIGH</text>
+    <path class="brk" d="M244.5 234V228.5H662.5V234"/>
+  </g>
+  <g class="a m-f03 fx">
+    <rect class="pz" x="238.5" y="258" width="3" height="18" rx="1"/>
+    <rect class="pz" x="246.5" y="258" width="3" height="18" rx="1"/>
+    <text class="mono ty k2" x="244" y="291">pause</text>
+  </g>
+  <g transform="translate(138 254)">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">UPDATE</text>
+    <text class="mono ky ci" x="38" y="30">pk=39</text>
+  </g>
+  <g transform="translate(274 254)"><g class="a m-d06 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">DELETE</text>
+    <text class="mono ky ci" x="38" y="30">pk=37</text>
+  </g></g>
+  <g transform="translate(370 254)"><g class="a m-d10 fx">
+    <rect class="wm" x=".625" y=".625" width="62.75" height="36.75" rx="7"/>
+    <text class="mono wl ca" x="32" y="23">LOW</text>
+  </g></g>
+  <g transform="translate(454 254)"><g class="a m-d23 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">UPDATE</text>
+    <text class="mono ky ci" x="38" y="30">pk=42</text>
+  </g></g>
+  <g transform="translate(599 254)"><g class="a m-d27 fx">
+    <rect class="wm" x=".625" y=".625" width="62.75" height="36.75" rx="7"/>
+    <text class="mono wl ca" x="32" y="23">HIGH</text>
+  </g></g>
+  <g transform="translate(732 254)"><g class="a m-d31 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">UPDATE</text>
+    <text class="mono ky ci" x="38" y="30">pk=46</text>
+  </g></g>
+  <g transform="translate(828 254)"><g class="a m-d33 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">DELETE</text>
+    <text class="mono ky ci" x="38" y="30">pk=39</text>
+  </g></g>
+  <g transform="translate(370 354)"><g class="a m-f59 fx">
+    <rect class="gh" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty k3" x="38" y="15">FLUSHED</text>
+    <text class="mono ky k3" x="38" y="30">pk=41</text>
+  </g></g>
+  <g transform="translate(538 354)"><g class="a m-f59 fx">
+    <rect class="gh" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty k3" x="38" y="15">FLUSHED</text>
+    <text class="mono ky k3" x="38" y="30">pk=43</text>
+  </g></g>
+  <g transform="translate(454 354)"><g class="a m-d17 fx">
+    <rect class="row" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ca" x="38" y="15">ROW</text>
+    <text class="mono ky ca" x="38" y="30">pk=42</text>
+  </g></g>
+  <g transform="translate(454 354)"><g class="a m-f53 fx">
+    <rect class="ev" x=".625" y=".625" width="74.75" height="36.75" rx="7"/>
+    <text class="mono ty cr" x="38" y="15">EVICTED</text>
+    <text class="mono ky cr" x="38" y="30">pk=42</text>
+    <path class="hit" d="M16 25.5H60"/>
+  </g></g>
+  <g transform="translate(138 438)">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">UPDATE</text>
+    <text class="mono ky ci" x="38" y="30">pk=39</text>
+  </g>
+  <g transform="translate(274 438)"><g class="a m-d41 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">DELETE</text>
+    <text class="mono ky ci" x="38" y="30">pk=37</text>
+  </g></g>
+  <g transform="translate(367 438)"><g class="a m-f45 fx">
+    <rect class="gh" x=".5" y=".5" width="69" height="37" rx="7"/>
+    <text class="mono ty k3" x="35" y="15">OMITTED</text>
+    <text class="mono ky k3" x="35" y="30">LOW</text>
+  </g></g>
+  <g transform="translate(454 438)"><g class="a m-d49 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">UPDATE</text>
+    <text class="mono ky ci" x="38" y="30">pk=42</text>
+  </g></g>
+  <g transform="translate(732 438)"><g class="a m-d69 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">UPDATE</text>
+    <text class="mono ky ci" x="38" y="30">pk=46</text>
+  </g></g>
+  <g transform="translate(828 438)"><g class="a m-d73 fx">
+    <rect class="chg" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ci" x="38" y="15">DELETE</text>
+    <text class="mono ky ci" x="38" y="30">pk=39</text>
+  </g></g>
+  <g class="a m-f59 fx">
+    <path class="flw" d="M408 393C408 416 590 410 590 430"/>
+    <path class="flwf" d="M585.5 430H594.5L590 437Z"/>
+    <path class="flw" d="M576 393C576 416 672 410 672 430"/>
+    <path class="flwf" d="M667.5 430H676.5L672 437Z"/>
+  </g>
+  <path class="hit a m-col" d="M492 293V346"/>
+  <g class="a m-f53 fx">
+    <path class="hitf" d="M487.5 346H496.5L492 353Z"/>
+    <g transform="translate(500 305)">
+      <rect class="ev" x=".625" y=".625" width="66.75" height="16.75" rx="8.4"/>
+      <text class="sans tg cr" x="34" y="13">log wins</text>
+    </g>
+  </g>
+  <g transform="translate(370 354)"><g class="a m-fl41">
+    <rect class="row" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ca" x="38" y="15">ROW</text>
+    <text class="mono ky ca" x="38" y="30">pk=41</text>
+  </g></g>
+  <g transform="translate(538 354)"><g class="a m-fl43">
+    <rect class="row" x=".5" y=".5" width="75" height="37" rx="7"/>
+    <text class="mono ty ca" x="38" y="15">ROW</text>
+    <text class="mono ky ca" x="38" y="30">pk=43</text>
+  </g></g>
+  <g transform="translate(244 0)"><g class="a m-cur"><path class="crs" d="M-6 236H6L0 243Z"/></g></g>
+  <path class="rule" d="M24 499.5H936"/>
+  <rect class="chg" x="32.5" y="511.5" width="21" height="13" rx="4"/>
+  <text class="sans lg" x="62" y="522">live change</text>
+  <rect class="wm" x="242.625" y="511.625" width="20.75" height="12.75" rx="4"/>
+  <text class="sans lg" x="272" y="522">watermark · never emitted</text>
+  <rect class="row" x="532.5" y="511.5" width="21" height="13" rx="4"/>
+  <text class="sans lg" x="562" y="522">chunk row (in memory)</text>
+  <rect class="ev" x="804.625" y="511.625" width="20.75" height="12.75" rx="4"/>
+  <text class="sans lg" x="834" y="522">evicted · log wins</text>
+</svg>

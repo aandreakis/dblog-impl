@@ -1,23 +1,18 @@
-# DBLog: Watermark-Based Change-Data Capture
+# DBLog: A Reference Implementation
 
 [![CI](https://github.com/aandreakis/dblog-impl/actions/workflows/ci.yml/badge.svg)](https://github.com/aandreakis/dblog-impl/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Java 21](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
-[![Blog Post](https://img.shields.io/badge/blog-aandreakis.com-0e7c66)](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project)
 
-An implementation of **DBLog**, the watermark-based
-change-data-capture algorithm for refreshing table state while transaction-log
-capture keeps running.
+[Project Overview](https://aandreakis.com/dblog-impl) · [DBLog Guide](https://aandreakis.com/dblog) · [Paper (arXiv)](https://arxiv.org/abs/2010.12597) · [Netflix Tech Blog](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) · [Companion Essay](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project)
 
-This repository is published by one of the co-authors of the original [DBLog
-paper](https://arxiv.org/abs/2010.12597) and [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b). Its purpose is to make the published
-algorithm executable, inspectable, and easy to test from public material, so
-readers can study DBLog and understand how the watermark algorithm works. Read the companion write-up on [aandreakis.com](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project).
+A Java reference implementation of **DBLog**, the watermark-based Change-Data-Capture (CDC) algorithm, by **Andreas Andreakis**, creator of DBLog. It makes the published algorithm executable, inspectable, and testable against real **MySQL** (`binlog`) and **PostgreSQL** (`pgoutput`) streams, interleaving bounded table chunks with live change events without write-blocking table locks or stalling writes.
 
-[![Hydroscope - DBLog algorithm visualizer](ops/tap-tui/docs/img/hero.gif)](ops/tap-tui/README.md)
+DBLog originated at Netflix and was published in the [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) (2019) and the [DBLog paper](https://arxiv.org/abs/2010.12597) (2020). Its watermarked-chunk mechanism later informed incremental snapshots in [Debezium](https://debezium.io/) and [Apache Flink CDC](https://nightlies.apache.org/flink/flink-cdc-docs-stable/). For a conceptual walkthrough, start with [An introduction to DBLog](https://aandreakis.com/dblog); for the project overview, see [aandreakis.com/dblog-impl](https://aandreakis.com/dblog-impl); for how this codebase was built, read [I Vibe Coded My Old Netflix Project](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project).
 
-*DBLog at work: the watermark algorithm merging transaction-log changes with
-bounded chunk reads into one clean ordered stream. Shown in the Hydroscope TUI.*
+[![Hydroscope terminal UI replaying a scripted showcase of DBLog low and high watermark windows reconciling change events with bounded chunk reads into one ordered sink stream](ops/tap-tui/docs/img/hero.gif)](ops/tap-tui/README.md)
+
+*Scripted showcase replay (`hero.tape`) of DBLog watermark windows reconciling change-log events with bounded chunk reads into one ordered output stream, shown in the [Hydroscope TUI](https://aandreakis.com/dblog-impl/ops/tap-tui/docs).*
 
 ## Why this exists
 
@@ -36,8 +31,7 @@ For auditors, [docs/PAPER_MAP.md](docs/PAPER_MAP.md) maps every Algorithm 1
 step to code, fail-closed guards, and test locks, and tracks paper deltas
 (modernizations and deliberate omissions) explicitly.
 
-This repository is not recommended for production use. For production CDC, use a
-maintained system such as [Debezium](https://debezium.io/).
+This repository is a reference implementation for study and experimentation, not a production connector. For production CDC with DBLog-based incremental snapshots, use a maintained system such as [Debezium](https://debezium.io/) or [Apache Flink CDC](https://nightlies.apache.org/flink/flink-cdc-docs-stable/).
 
 ## DBLog in one minute
 
@@ -50,16 +44,22 @@ and deterministic:
 3. read a bounded primary-key chunk.
 4. write a **high watermark** row.
 5. resume reading; from the point where reading paused until the high
-   watermark, pass log events through and remove any selected chunk row whose
-   primary key was changed by one of those log events.
-6. when the high watermark appears on the log stream, emit the remaining chunk
-   rows and persist completed-chunk progress before acknowledging the source
-   checkpoint.
+   watermark, keep log events in log order and remove any buffered chunk row
+   whose **table and primary key** match one of those log events.
+6. when the high watermark appears on the log stream, close the window,
+   append the reconciled window batch to the sink (in-window log events in
+   log order, followed by the surviving chunk rows in key order; watermark
+   markers are omitted), and persist completed-chunk progress before
+   acknowledging the source checkpoint.
 
-Snapshot rows are provisional. Log events from the point where log reading
-paused up to the high watermark are at least as new as the chunk rows and take
-precedence on collision. On PostgreSQL the chunk read also waits until every change already
-read from the log is visible to it
+Snapshot rows are provisional. Every change the chunk read saw committed before
+the high watermark, so any same-table collision event is emitted in log order no
+later than `HIGH` and **by `HIGH`, the key's last emitted state from the log is
+at least as new as the selected row**. In `dblog-impl`, in-window log events and
+surviving chunk rows are buffered during the window and appended as one
+reconciled batch when `HIGH` arrives. On PostgreSQL, the chunk read also waits
+until tracked transactions already read from the log that changed the table
+being read are visible to new snapshots
 ([commit visibility](docs/adapters/postgres.md#commit-visibility)).
 For the formal algorithm and motivation, read
 the [paper](https://arxiv.org/abs/2010.12597) and the
@@ -67,10 +67,14 @@ the [paper](https://arxiv.org/abs/2010.12597) and the
 For a paper-to-code audit map, see [docs/PAPER_MAP.md](docs/PAPER_MAP.md).
 
 <p align="center">
-  <img src="docs/img/dblog-one-minute.png" alt="DBLog watermark-window reconciliation" width="920">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/dblog-watermark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/img/dblog-watermark-light.svg">
+    <img src="docs/img/dblog-watermark-light.svg" alt="DBLog watermark reconciliation diagram: log consumption pauses while the connector writes LOW, selects chunk pk=41, 42, 43 into an in-memory buffer, and writes HIGH. On resume, same-table UPDATE pk=42 arrives inside the pause-to-HIGH collision window and evicts buffered pk=42 so the log state wins by HIGH. When HIGH arrives, the reconciled batch is emitted in logical order: in-window log events first, then surviving chunk rows pk=41 and pk=43 in key order, with watermarks omitted." width="920">
+  </picture>
 </p>
 
-<p align="center"><em>In this example the chunk selects pk=41, pk=42, and pk=43. The chunk entry for pk=42 is dropped because an UPDATE event for that key is received in the LOG within the observed LOW–HIGH window. The OUTPUT lane shows the reconciled stream after HIGH: in-window log events plus the surviving chunk rows.</em></p>
+<p align="center"><em>In this example, log consumption pauses while the connector writes LOW, selects chunk pk=41, 42, and 43 into memory, and writes HIGH. On resume, same-table UPDATE pk=42 arrives inside the pause-to-HIGH collision window and evicts buffered pk=42 so the key's final state from the log by HIGH is at least as new as the selected row. When HIGH arrives, the reconciled batch is appended to OUTPUT in logical order (in-window log events first, then surviving chunk rows pk=41 and pk=43 in key order), and watermark markers are omitted.</em></p>
 
 ## Quick start
 
@@ -242,6 +246,9 @@ subscriber can block the DBLog pump thread by design. See
 
 ## Sources
 
+[An introduction to DBLog](https://aandreakis.com/dblog)  
+Conceptual guide to DBLog, incremental snapshots in Debezium and Apache Flink CDC, and sink repairs
+
 [DBLog: A Watermark Based Change-Data-Capture Framework](https://arxiv.org/abs/2010.12597)  
 Andreas Andreakis and Ioannis Papapanagiotou · arXiv · 2020
 
@@ -257,10 +264,7 @@ or a public roadmap.
 
 ## Notice
 
-This is an independent implementation built from public material. It
-is not Netflix's production DBLog, does not contain Netflix production code, and
-is not affiliated with, endorsed by, or maintained by Netflix. See
-[NOTICE](NOTICE) for provenance notes.
+Built from the published DBLog paper and Netflix Technology Blog post. This is an independent open-source reference implementation, not Netflix's internal production codebase, and is not affiliated with, endorsed by, or sponsored by Netflix. See [NOTICE](NOTICE) and [PATENTS.md](PATENTS.md) for provenance and third-party patent context.
 
 ## License
 

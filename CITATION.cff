@@ -1,0 +1,54 @@
+cff-version: 1.2.0
+title: "dblog-impl: A DBLog Reference Implementation"
+message: "If you reference this implementation in a paper, talk, or design document, please cite this software and/or the original DBLog paper below."
+type: software
+authors:
+  - given-names: Andreas
+    family-names: Andreakis
+    orcid: "https://orcid.org/0009-0003-9025-9402"
+repository-code: "https://github.com/aandreakis/dblog-impl"
+url: "https://aandreakis.com/dblog-impl"
+abstract: >-
+  A Java 21 reference implementation of DBLog, the watermark-based
+  Change-Data-Capture (CDC) algorithm for incremental snapshots without
+  write-blocking table locks on MySQL (binlog) and PostgreSQL (pgoutput),
+  by Andreas Andreakis, creator of DBLog. Includes the Hydroscope Rust TUI
+  visualizer and an Algorithm 1 paper-to-code audit map.
+keywords:
+  - DBLog
+  - change-data-capture
+  - CDC
+  - incremental-snapshots
+  - watermark-algorithm
+  - reference-implementation
+  - MySQL
+  - PostgreSQL
+  - Debezium
+  - Flink-CDC
+license: MIT
+references:
+  - type: article
+    title: "DBLog: A Watermark Based Change-Data-Capture Framework"
+    authors:
+      - given-names: Andreas
+        family-names: Andreakis
+        orcid: "https://orcid.org/0009-0003-9025-9402"
+      - given-names: Ioannis
+        family-names: Papapanagiotou
+    year: 2020
+    doi: "10.48550/arXiv.2010.12597"
+    url: "https://arxiv.org/abs/2010.12597"
+    identifiers:
+      - type: other
+        value: "arXiv:2010.12597"
+        description: "arXiv preprint identifier"
+  - type: blog
+    title: "DBLog: A Generic Change-Data-Capture Framework"
+    authors:
+      - given-names: Andreas
+        family-names: Andreakis
+        orcid: "https://orcid.org/0009-0003-9025-9402"
+      - given-names: Ioannis
+        family-names: Papapanagiotou
+    year: 2019
+    url: "https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b"
