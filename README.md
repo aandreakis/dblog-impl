@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Java 21](https://img.shields.io/badge/Java-21-orange.svg)](https://openjdk.org/projects/jdk/21/)
 
-[Project Overview](https://aandreakis.com/dblog-impl) · [DBLog Guide](https://aandreakis.com/dblog) · [Paper (arXiv)](https://arxiv.org/abs/2010.12597) · [Netflix Tech Blog](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) · [Companion Essay](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project)
+[DBLog Guide](https://aandreakis.com/dblog) · [Paper (arXiv)](https://arxiv.org/abs/2010.12597) · [Netflix Tech Blog](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b) · [Companion Essay](https://aandreakis.com/posts/i-vibe-coded-my-old-netflix-project)
 
 A Java reference implementation of **DBLog**, the watermark-based Change-Data-Capture (CDC) algorithm, by **Andreas Andreakis**, creator of DBLog. It makes the published algorithm executable, inspectable, and testable against real **MySQL** (`binlog`) and **PostgreSQL** (`pgoutput`) streams, interleaving bounded table chunks with live change events without write-blocking table locks or stalling writes.
 
