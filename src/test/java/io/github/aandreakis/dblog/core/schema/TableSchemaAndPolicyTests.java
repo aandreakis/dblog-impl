@@ -157,4 +157,38 @@ class TableSchemaAndPolicyTests {
         .isInstanceOf(SchemaDriftException.class)
         .hasMessageContaining("selected-column contract changed");
   }
+
+  @Test
+  void enforcesPrimaryKeyOrdinalInvariantAndRejectsMismatchedTupleColumnOrder() {
+    List<ColumnDefinition> columns =
+        List.of(
+            new ColumnDefinition("order_id", "bigint", NeutralColumnType.INTEGER, true, 2, false),
+            new ColumnDefinition("tenant_id", "bigint", NeutralColumnType.INTEGER, true, 1, false),
+            new ColumnDefinition("amount", "decimal(10,2)", NeutralColumnType.DECIMAL, false, 0, true));
+
+    TableSchema canonical = TableSchema.create(TABLE_ID, columns, REFRESHED_AT);
+    assertThat(canonical.primaryKeyColumns()).containsExactly("tenant_id", "order_id");
+
+    assertThatThrownBy(
+            () ->
+                new TableSchema(
+                    TABLE_ID,
+                    columns,
+                    List.of("order_id", "tenant_id"),
+                    null,
+                    REFRESHED_AT,
+                    List.of()))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("primary key columns");
+
+    PrimaryKeyTuple reversedTuple =
+        PrimaryKeyTuple.fromValues(
+            List.of("order_id", "tenant_id"),
+            List.of(
+                PrimaryKeyValue.fromColumn(columns.get(0), 999L),
+                PrimaryKeyValue.fromColumn(columns.get(1), 100L)));
+    assertThatThrownBy(() -> canonical.primaryKeyRowFromTuple(reversedTuple))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("do not match schema primary key columns");
+  }
 }

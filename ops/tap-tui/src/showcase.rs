@@ -71,14 +71,19 @@ fn run_with_schema(
         label: label.into(),
     });
     let mut ctx = DemoCtx::new(schema);
+    let sink = EmitSink {
+        pacer: &pacer,
+        shutdown: &shutdown,
+        tx: &tx,
+    };
 
-    if !play_intro(&mut ctx, &pacer, &shutdown, &tx) {
+    if !play_intro(&mut ctx, &sink) {
         let _ = tx.send(SourceMessage::Finished);
         return;
     }
 
     while !shutdown.load(Ordering::Acquire) {
-        if !play_continuous_act(&mut ctx, &pacer, &shutdown, &tx) {
+        if !play_continuous_act(&mut ctx, &sink) {
             break;
         }
     }
@@ -121,7 +126,7 @@ impl DemoCtx {
             active_request: None,
             anchor: Utc.with_ymd_and_hms(2026, 4, 20, 14, 30, 0).unwrap(),
             elapsed_ms: 0,
-            rng_state: 0xC0FFEE_1234_5678,
+            rng_state: 0x00C0_FFEE_1234_5678,
             act_count: 0,
             acts_since_heartbeat: 0,
         }
@@ -195,20 +200,23 @@ impl DemoCtx {
     }
 }
 
-fn emit(
-    event: TapEvent,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
-    if shutdown.load(Ordering::Acquire) {
-        return false;
+struct EmitSink<'a> {
+    pacer: &'a Pacer,
+    shutdown: &'a Arc<AtomicBool>,
+    tx: &'a SyncSender<SourceMessage>,
+}
+
+impl EmitSink<'_> {
+    fn emit(&self, event: TapEvent) -> bool {
+        if self.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.tx.send(SourceMessage::Event(Box::new(event))).is_err() {
+            return false;
+        }
+        self.pacer.wait();
+        !self.shutdown.load(Ordering::Acquire)
     }
-    if tx.send(SourceMessage::Event(event)).is_err() {
-        return false;
-    }
-    pacer.wait();
-    !shutdown.load(Ordering::Acquire)
 }
 
 // ---------------------------------------------------------------------------
@@ -246,9 +254,7 @@ fn play_cdc_pair(
     pk: u64,
     op: Op,
     chunk_id: Option<u64>,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
+    sink: &EmitSink<'_>,
 ) -> bool {
     let lsn_bump = 1 + ctx.rng() % 4;
     let lsn = ctx.next_lsn(lsn_bump);
@@ -268,12 +274,12 @@ fn play_cdc_pair(
         pk: ctx.fmt_pk(pk),
         tx_id: Some(tx_id.clone()),
     });
-    if !emit(cdc, pacer, shutdown, tx) {
+    if !sink.emit(cdc) {
         return false;
     }
 
     ctx.advance_time(1);
-    let sink = TapEvent::SinkEvent(SinkEventBody {
+    let sink_ev = TapEvent::SinkEvent(SinkEventBody {
         v: 1,
         seq: Some(ctx.next_seq()),
         ts: ctx.now(),
@@ -289,15 +295,10 @@ fn play_cdc_pair(
         chunk_id,
         sink_name: "ndjson".into(),
     });
-    emit(sink, pacer, shutdown, tx)
+    sink.emit(sink_ev)
 }
 
-fn play_heartbeat(
-    ctx: &mut DemoCtx,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+fn play_heartbeat(ctx: &mut DemoCtx, sink: &EmitSink<'_>) -> bool {
     ctx.acts_since_heartbeat = 0;
     let advance = 30 + (ctx.rng() % 50) as i64;
     ctx.advance_time(advance);
@@ -311,16 +312,10 @@ fn play_heartbeat(
         queue_depth: depth,
         queue_capacity: 65_536,
     });
-    emit(e, pacer, shutdown, tx)
+    sink.emit(e)
 }
 
-fn play_checkpoint(
-    ctx: &mut DemoCtx,
-    reason: CheckpointReason,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+fn play_checkpoint(ctx: &mut DemoCtx, reason: CheckpointReason, sink: &EmitSink<'_>) -> bool {
     ctx.advance_time(1);
     let position = format!("binlog.000042:{}", ctx.lsn_cursor);
     let e = TapEvent::CheckpointAdvanced(CheckpointAdvancedBody {
@@ -333,15 +328,10 @@ fn play_checkpoint(
         buffered_events: ctx.rng() % 8,
         reason,
     });
-    emit(e, pacer, shutdown, tx)
+    sink.emit(e)
 }
 
-fn play_standby_resumed(
-    ctx: &mut DemoCtx,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+fn play_standby_resumed(ctx: &mut DemoCtx, sink: &EmitSink<'_>) -> bool {
     // Standby is out-of-band; seq is None.
     ctx.advance_time(20);
     let full_ms = 1_200 + ctx.rng_range(100, 800);
@@ -356,7 +346,7 @@ fn play_standby_resumed(
         reason: StandbyReason::QueueFull,
         message: "DBLog is on standby — waiting for the reader to advance".into(),
     });
-    if !emit(standby, pacer, shutdown, tx) {
+    if !sink.emit(standby) {
         return false;
     }
 
@@ -369,16 +359,11 @@ fn play_standby_resumed(
         source_id: SHOWCASE_SOURCE_ID.into(),
         standby_total_ms: full_ms + 150,
     });
-    emit(resumed, pacer, shutdown, tx)
+    sink.emit(resumed)
 }
 
-#[allow(dead_code)] // kept as a demo primitive — wire back in if desired
-fn play_error(
-    ctx: &mut DemoCtx,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+#[allow(dead_code)] // kept as a demo primitive -- wire back in if desired
+fn play_error(ctx: &mut DemoCtx, sink: &EmitSink<'_>) -> bool {
     ctx.advance_time(5);
     let mut context = std::collections::HashMap::new();
     context.insert(
@@ -403,20 +388,22 @@ fn play_error(
         message: "watermark token did not match outstanding token (transient)".into(),
         context: Some(context),
     });
-    emit(e, pacer, shutdown, tx)
+    sink.emit(e)
+}
+
+struct RequestTransitionSpec<'a> {
+    request_id: &'a str,
+    scope: RequestScope,
+    table: Option<&'a str>,
+    state: RequestState,
+    prev_state: Option<RequestState>,
+    reason: Option<&'a str>,
 }
 
 fn play_request_transition(
     ctx: &mut DemoCtx,
-    request_id: &str,
-    scope: RequestScope,
-    table: Option<&str>,
-    state: RequestState,
-    prev_state: Option<RequestState>,
-    reason: Option<&str>,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
+    spec: RequestTransitionSpec<'_>,
+    sink: &EmitSink<'_>,
 ) -> bool {
     ctx.advance_time(2);
     let e = TapEvent::RequestTransition(RequestTransitionBody {
@@ -425,14 +412,14 @@ fn play_request_transition(
         ts: ctx.now(),
         run_id: SHOWCASE_RUN_ID.into(),
         source_id: SHOWCASE_SOURCE_ID.into(),
-        request_id: request_id.to_string(),
-        scope,
-        table: table.map(String::from),
-        state,
-        prev_state,
-        reason: reason.map(String::from),
+        request_id: spec.request_id.to_string(),
+        scope: spec.scope,
+        table: spec.table.map(String::from),
+        state: spec.state,
+        prev_state: spec.prev_state,
+        reason: spec.reason.map(String::from),
     });
-    emit(e, pacer, shutdown, tx)
+    sink.emit(e)
 }
 
 // ---------------------------------------------------------------------------
@@ -448,13 +435,7 @@ struct ChunkConfig {
     table: Table,
 }
 
-fn play_chunk(
-    ctx: &mut DemoCtx,
-    cfg: ChunkConfig,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+fn play_chunk(ctx: &mut DemoCtx, cfg: ChunkConfig, sink: &EmitSink<'_>) -> bool {
     let chunk_id = ctx.next_chunk_id();
     let pk_min = ctx.pk_cursor;
     let pk_max = ctx.pk_cursor + cfg.rows - 1;
@@ -485,7 +466,7 @@ fn play_chunk(
         token: lw_token.clone(),
         chunk_id,
     });
-    if !emit(e, pacer, shutdown, tx) {
+    if !sink.emit(e) {
         return false;
     }
 
@@ -509,7 +490,7 @@ fn play_chunk(
         final_chunk: cfg.final_chunk,
         fingerprint,
     });
-    if !emit(e, pacer, shutdown, tx) {
+    if !sink.emit(e) {
         return false;
     }
 
@@ -525,11 +506,11 @@ fn play_chunk(
         token: hw_token.clone(),
         chunk_id,
     });
-    if !emit(e, pacer, shutdown, tx) {
+    if !sink.emit(e) {
         return false;
     }
 
-    // 4. watermark.received LW — window OPEN
+    // 4. watermark.received LW -- window OPEN
     let lw_advance = 8 + (ctx.rng() % 6) as i64;
     ctx.advance_time(lw_advance);
     let lw_rx_lsn = ctx.next_lsn(8);
@@ -545,7 +526,7 @@ fn play_chunk(
         lsn: lw_rx_lsn,
         latency_ms: Some(8 + ctx.rng_range(2, 15)),
     });
-    if !emit(e, pacer, shutdown, tx) {
+    if !sink.emit(e) {
         return false;
     }
 
@@ -570,7 +551,7 @@ fn play_chunk(
             } else {
                 Op::Update
             };
-            if !play_cdc_pair(ctx, cfg.table, pt_pk, op, Some(chunk_id), pacer, shutdown, tx) {
+            if !play_cdc_pair(ctx, cfg.table, pt_pk, op, Some(chunk_id), sink) {
                 return false;
             }
             passthrough_remaining -= 1;
@@ -600,7 +581,7 @@ fn play_chunk(
             pk: ctx.fmt_pk(coll_pk),
             tx_id: Some(tx_id.clone()),
         });
-        if !emit(cdc, pacer, shutdown, tx) {
+        if !sink.emit(cdc) {
             return false;
         }
 
@@ -617,12 +598,12 @@ fn play_chunk(
             cause_op: op,
             cause_tx_id: Some(tx_id.clone()),
         });
-        if !emit(coll, pacer, shutdown, tx) {
+        if !sink.emit(coll) {
             return false;
         }
 
         ctx.advance_time(1);
-        let sink = TapEvent::SinkEvent(SinkEventBody {
+        let sink_ev = TapEvent::SinkEvent(SinkEventBody {
             v: 1,
             seq: Some(ctx.next_seq()),
             ts: ctx.now(),
@@ -638,7 +619,7 @@ fn play_chunk(
             chunk_id: Some(chunk_id),
             sink_name: "ndjson".into(),
         });
-        if !emit(sink, pacer, shutdown, tx) {
+        if !sink.emit(sink_ev) {
             return false;
         }
     }
@@ -651,13 +632,13 @@ fn play_chunk(
         } else {
             Op::Update
         };
-        if !play_cdc_pair(ctx, cfg.table, pt_pk, op, Some(chunk_id), pacer, shutdown, tx) {
+        if !play_cdc_pair(ctx, cfg.table, pt_pk, op, Some(chunk_id), sink) {
             return false;
         }
         passthrough_remaining -= 1;
     }
 
-    // 6. watermark.received HW — window CLOSE
+    // 6. watermark.received HW -- window CLOSE
     let hw_latency = 70 + ctx.rng_range(20, 70);
     ctx.advance_time(hw_latency as i64);
     let hw_rx_lsn = ctx.next_lsn(12);
@@ -673,11 +654,11 @@ fn play_chunk(
         lsn: hw_rx_lsn.clone(),
         latency_ms: Some(hw_latency),
     });
-    if !emit(e, pacer, shutdown, tx) {
+    if !sink.emit(e) {
         return false;
     }
 
-    // 7. Refresh rows — one per surviving PK, all carrying HW's LSN.
+    // 7. Refresh rows -- one per surviving PK, all carrying HW's LSN.
     let collision_set: HashSet<u64> = collision_pks.iter().copied().collect();
     let mut emit_count = 0u64;
     for pk in pk_min..=pk_max {
@@ -701,7 +682,7 @@ fn play_chunk(
             chunk_id: Some(chunk_id),
             sink_name: "ndjson".into(),
         });
-        if !emit(e, pacer, shutdown, tx) {
+        if !sink.emit(e) {
             return false;
         }
         emit_count += 1;
@@ -720,18 +701,18 @@ fn play_chunk(
         request_id,
         table: cfg.table.display(ctx.schema).into(),
         emitted: emit_count,
-        excluded: cfg.collisions,
+        excluded: collision_set.len() as u64,
         last_pk: Some(ctx.fmt_pk(pk_max)),
         lsn: hw_rx_lsn,
         duration_ms,
         final_chunk: cfg.final_chunk,
     });
-    if !emit(e, pacer, shutdown, tx) {
+    if !sink.emit(e) {
         return false;
     }
 
     // 9. checkpoint.advanced
-    if !play_checkpoint(ctx, CheckpointReason::Boundary, pacer, shutdown, tx) {
+    if !play_checkpoint(ctx, CheckpointReason::Boundary, sink) {
         return false;
     }
 
@@ -740,26 +721,21 @@ fn play_chunk(
 }
 
 // ---------------------------------------------------------------------------
-// Intro — the scripted teaching sequence
+// Intro -- the scripted teaching sequence
 // ---------------------------------------------------------------------------
 
-fn play_intro(
-    ctx: &mut DemoCtx,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+fn play_intro(ctx: &mut DemoCtx, sink: &EmitSink<'_>) -> bool {
     // Phase 1: pre-request warmup
-    if !play_heartbeat(ctx, pacer, shutdown, tx) {
+    if !play_heartbeat(ctx, sink) {
         return false;
     }
-    if !play_cdc_pair(ctx, Table::Accounts, 500, Op::Update, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Accounts, 500, Op::Update, None, sink) {
         return false;
     }
-    if !play_cdc_pair(ctx, Table::Orders, 851, Op::Insert, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Orders, 851, Op::Insert, None, sink) {
         return false;
     }
-    if !play_checkpoint(ctx, CheckpointReason::Count, pacer, shutdown, tx) {
+    if !play_checkpoint(ctx, CheckpointReason::Count, sink) {
         return false;
     }
 
@@ -768,21 +744,21 @@ fn play_intro(
     let req = ctx.request_id_counter.to_string();
     if !play_request_transition(
         ctx,
-        &req,
-        RequestScope::Table,
-        Some("app.orders"),
-        RequestState::Active,
-        None,
-        None,
-        pacer,
-        shutdown,
-        tx,
+        RequestTransitionSpec {
+            request_id: &req,
+            scope: RequestScope::Table,
+            table: Some("app.orders"),
+            state: RequestState::Active,
+            prev_state: None,
+            reason: None,
+        },
+        sink,
     ) {
         return false;
     }
     ctx.active_request = Some(req);
 
-    // Phase 3: Chunk 1 — clean, no collisions (the happy path)
+    // Phase 3: Chunk 1 -- clean, no collisions (the happy path)
     if !play_chunk(
         ctx,
         ChunkConfig {
@@ -792,25 +768,23 @@ fn play_intro(
             final_chunk: false,
             table: Table::Orders,
         },
-        pacer,
-        shutdown,
-        tx,
+        sink,
     ) {
         return false;
     }
 
     // Phase 4: plain CDC between chunks (including a DELETE)
-    if !play_cdc_pair(ctx, Table::Orders, 837, Op::Delete, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Orders, 837, Op::Delete, None, sink) {
         return false;
     }
-    if !play_cdc_pair(ctx, Table::Orders, 853, Op::Insert, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Orders, 853, Op::Insert, None, sink) {
         return false;
     }
-    if !play_heartbeat(ctx, pacer, shutdown, tx) {
+    if !play_heartbeat(ctx, sink) {
         return false;
     }
 
-    // Phase 5: Chunk 2 — 3 collisions (medium contention, one DELETE hit)
+    // Phase 5: Chunk 2 -- 3 collisions (medium contention, one DELETE hit)
     if !play_chunk(
         ctx,
         ChunkConfig {
@@ -820,19 +794,17 @@ fn play_intro(
             final_chunk: false,
             table: Table::Orders,
         },
-        pacer,
-        shutdown,
-        tx,
+        sink,
     ) {
         return false;
     }
 
-    // Phase 6: standby/resumed — backpressure interlude
-    if !play_standby_resumed(ctx, pacer, shutdown, tx) {
+    // Phase 6: standby/resumed -- backpressure interlude
+    if !play_standby_resumed(ctx, sink) {
         return false;
     }
 
-    // Phase 7: Chunk 3 — 5 collisions (heavy contention)
+    // Phase 7: Chunk 3 -- 5 collisions (heavy contention)
     if !play_chunk(
         ctx,
         ChunkConfig {
@@ -842,14 +814,12 @@ fn play_intro(
             final_chunk: false,
             table: Table::Orders,
         },
-        pacer,
-        shutdown,
-        tx,
+        sink,
     ) {
         return false;
     }
 
-    // Phase 8: Chunk 4 — final chunk, 1 collision
+    // Phase 8: Chunk 4 -- final chunk, 1 collision
     if !play_chunk(
         ctx,
         ChunkConfig {
@@ -859,9 +829,7 @@ fn play_intro(
             final_chunk: true,
             table: Table::Orders,
         },
-        pacer,
-        shutdown,
-        tx,
+        sink,
     ) {
         return false;
     }
@@ -870,15 +838,15 @@ fn play_intro(
     if let Some(req) = ctx.active_request.clone() {
         if !play_request_transition(
             ctx,
-            &req,
-            RequestScope::Table,
-            Some("app.orders"),
-            RequestState::Completed,
-            Some(RequestState::Active),
-            None,
-            pacer,
-            shutdown,
-            tx,
+            RequestTransitionSpec {
+                request_id: &req,
+                scope: RequestScope::Table,
+                table: Some("app.orders"),
+                state: RequestState::Completed,
+                prev_state: Some(RequestState::Active),
+                reason: None,
+            },
+            sink,
         ) {
             return false;
         }
@@ -886,30 +854,25 @@ fn play_intro(
     ctx.active_request = None;
 
     // Phase 10: post-request plain CDC before the continuous loop takes over
-    if !play_cdc_pair(ctx, Table::Orders, 856, Op::Update, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Orders, 856, Op::Update, None, sink) {
         return false;
     }
-    if !play_cdc_pair(ctx, Table::Accounts, 700, Op::Update, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Accounts, 700, Op::Update, None, sink) {
         return false;
     }
-    if !play_cdc_pair(ctx, Table::Orders, 857, Op::Update, None, pacer, shutdown, tx) {
+    if !play_cdc_pair(ctx, Table::Orders, 857, Op::Update, None, sink) {
         return false;
     }
 
     // Phase 11: final heartbeat before entering the continuous loop
-    play_heartbeat(ctx, pacer, shutdown, tx)
+    play_heartbeat(ctx, sink)
 }
 
 // ---------------------------------------------------------------------------
-// Continuous loop — forever after the intro
+// Continuous loop -- forever after the intro
 // ---------------------------------------------------------------------------
 
-fn play_continuous_act(
-    ctx: &mut DemoCtx,
-    pacer: &Pacer,
-    shutdown: &Arc<AtomicBool>,
-    tx: &SyncSender<SourceMessage>,
-) -> bool {
+fn play_continuous_act(ctx: &mut DemoCtx, sink: &EmitSink<'_>) -> bool {
     ctx.act_count += 1;
     ctx.acts_since_heartbeat += 1;
 
@@ -919,15 +882,15 @@ fn play_continuous_act(
         let req = ctx.request_id_counter.to_string();
         if !play_request_transition(
             ctx,
-            &req,
-            RequestScope::Table,
-            Some("app.orders"),
-            RequestState::Active,
-            None,
-            None,
-            pacer,
-            shutdown,
-            tx,
+            RequestTransitionSpec {
+                request_id: &req,
+                scope: RequestScope::Table,
+                table: Some("app.orders"),
+                state: RequestState::Active,
+                prev_state: None,
+                reason: None,
+            },
+            sink,
         ) {
             return false;
         }
@@ -935,16 +898,14 @@ fn play_continuous_act(
     }
 
     // Force a heartbeat every ~15 acts so the queue-depth line stays fresh.
-    if ctx.acts_since_heartbeat >= 15 {
-        if !play_heartbeat(ctx, pacer, shutdown, tx) {
-            return false;
-        }
+    if ctx.acts_since_heartbeat >= 15 && !play_heartbeat(ctx, sink) {
+        return false;
     }
 
     let roll = ctx.rng() % 100;
     if roll < 40 {
-        // Plain CDC burst: 3–7 events, mixed orders/accounts, mixed ops.
-        let n = ctx.rng_range(3, 8) as u64;
+        // Plain CDC burst: 3-7 events, mixed orders/accounts, mixed ops.
+        let n = ctx.rng_range(3, 8);
         for _ in 0..n {
             let pk = 800 + ctx.rng_range(1, 200);
             let table = if ctx.rng() % 4 == 0 {
@@ -957,7 +918,7 @@ fn play_continuous_act(
                 1 => Op::Delete,
                 _ => Op::Update,
             };
-            if !play_cdc_pair(ctx, table, pk, op, None, pacer, shutdown, tx) {
+            if !play_cdc_pair(ctx, table, pk, op, None, sink) {
                 return false;
             }
         }
@@ -976,22 +937,22 @@ fn play_continuous_act(
             final_chunk,
             table: Table::Orders,
         };
-        if !play_chunk(ctx, cfg, pacer, shutdown, tx) {
+        if !play_chunk(ctx, cfg, sink) {
             return false;
         }
         if final_chunk {
             if let Some(req) = ctx.active_request.clone() {
                 if !play_request_transition(
                     ctx,
-                    &req,
-                    RequestScope::Table,
-                    Some("app.orders"),
-                    RequestState::Completed,
-                    Some(RequestState::Active),
-                    None,
-                    pacer,
-                    shutdown,
-                    tx,
+                    RequestTransitionSpec {
+                        request_id: &req,
+                        scope: RequestScope::Table,
+                        table: Some("app.orders"),
+                        state: RequestState::Completed,
+                        prev_state: Some(RequestState::Active),
+                        reason: None,
+                    },
+                    sink,
                 ) {
                     return false;
                 }
@@ -1000,16 +961,16 @@ fn play_continuous_act(
         }
         true
     } else if roll < 90 {
-        play_heartbeat(ctx, pacer, shutdown, tx)
+        play_heartbeat(ctx, sink)
     } else if roll < 98 {
         let reason = match ctx.rng() % 3 {
             0 => CheckpointReason::Count,
             1 => CheckpointReason::Time,
             _ => CheckpointReason::Boundary,
         };
-        play_checkpoint(ctx, reason, pacer, shutdown, tx)
+        play_checkpoint(ctx, reason, sink)
     } else {
-        play_standby_resumed(ctx, pacer, shutdown, tx)
+        play_standby_resumed(ctx, sink)
     }
 }
 
@@ -1020,20 +981,21 @@ mod tests {
     use std::sync::mpsc::{sync_channel, TryRecvError};
 
     /// Sanity-check the intro: it should produce at least four chunks with
-    /// the expected excluded counts, a request ACTIVE→COMPLETED transition,
+    /// the expected excluded counts, a request ACTIVE->COMPLETED transition,
     /// a standby/resumed pair, and a DELETE-op cdc.
     #[test]
     fn intro_covers_expected_cases() {
         let (_h, pacer) = crate::pacing::channel(0, false);
         let shutdown = Arc::new(AtomicBool::new(false));
-        // Large buffer so the synchronous test harness can drive the
-        // generator without the send-side blocking on a full channel.
-        // The runtime uses a tight cap (16) for live pacing; tests need
-        // headroom because nothing is reading the rx in parallel.
         let (tx, rx) = sync_channel::<SourceMessage>(4096);
 
         let mut ctx = DemoCtx::new(SchemaKind::Standard);
-        let ok = play_intro(&mut ctx, &pacer, &shutdown, &tx);
+        let sink = EmitSink {
+            pacer: &pacer,
+            shutdown: &shutdown,
+            tx: &tx,
+        };
+        let ok = play_intro(&mut ctx, &sink);
         drop(tx);
 
         assert!(ok, "intro aborted unexpectedly");
@@ -1048,23 +1010,26 @@ mod tests {
         let mut saw_final_chunk = false;
         loop {
             match rx.try_recv() {
-                Ok(SourceMessage::Event(TapEvent::ChunkCompleted(b))) => {
-                    if b.final_chunk {
-                        saw_final_chunk = true;
+                Ok(SourceMessage::Event(ev)) => match *ev {
+                    TapEvent::ChunkCompleted(b) => {
+                        if b.final_chunk {
+                            saw_final_chunk = true;
+                        }
+                        chunks_completed.push(b.excluded);
                     }
-                    chunks_completed.push(b.excluded);
-                }
-                Ok(SourceMessage::Event(TapEvent::RequestTransition(b))) => match b.state {
-                    RequestState::Active => active_transitions += 1,
-                    RequestState::Completed => completed_transitions += 1,
+                    TapEvent::RequestTransition(b) => match b.state {
+                        RequestState::Active => active_transitions += 1,
+                        RequestState::Completed => completed_transitions += 1,
+                        _ => {}
+                    },
+                    TapEvent::StreamStandby(_) => saw_standby = true,
+                    TapEvent::StreamResumed(_) => saw_resumed = true,
+                    TapEvent::Error(_) => saw_error = true,
+                    TapEvent::Cdc(b) if b.op == Op::Delete => {
+                        saw_delete_cdc = true;
+                    }
                     _ => {}
                 },
-                Ok(SourceMessage::Event(TapEvent::StreamStandby(_))) => saw_standby = true,
-                Ok(SourceMessage::Event(TapEvent::StreamResumed(_))) => saw_resumed = true,
-                Ok(SourceMessage::Event(TapEvent::Error(_))) => saw_error = true,
-                Ok(SourceMessage::Event(TapEvent::Cdc(b))) if b.op == Op::Delete => {
-                    saw_delete_cdc = true;
-                }
                 Ok(_) => {}
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -1086,16 +1051,17 @@ mod tests {
     fn continuous_loop_emits_forever_until_shutdown() {
         let (h, pacer) = crate::pacing::channel(0, false);
         let shutdown = Arc::new(AtomicBool::new(false));
-        // Large buffer so the synchronous test harness can drive the
-        // generator without the send-side blocking on a full channel.
-        // The runtime uses a tight cap (16) for live pacing; tests need
-        // headroom because nothing is reading the rx in parallel.
         let (tx, rx) = sync_channel::<SourceMessage>(4096);
 
         let mut ctx = DemoCtx::new(SchemaKind::Standard);
         ctx.active_request = Some("99".into());
+        let sink = EmitSink {
+            pacer: &pacer,
+            shutdown: &shutdown,
+            tx: &tx,
+        };
         for _ in 0..20 {
-            let ok = play_continuous_act(&mut ctx, &pacer, &shutdown, &tx);
+            let ok = play_continuous_act(&mut ctx, &sink);
             assert!(ok, "act aborted early");
         }
         shutdown.store(true, Ordering::Release);
@@ -1114,5 +1080,52 @@ mod tests {
         }
         assert!(event_count > 20, "20 acts should produce >20 events");
         assert!(max_seq > 10, "seq should advance");
+    }
+
+    #[test]
+    fn chunk_completed_excluded_matches_deduped_collisions_and_row_sum() {
+        let (_h, pacer) = crate::pacing::channel(0, false);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = sync_channel::<SourceMessage>(4096);
+
+        let mut ctx = DemoCtx::new(SchemaKind::Standard);
+        ctx.active_request = Some("77".into());
+        // Force collision_pks.dedup() to collapse duplicates (rows < collisions).
+        let cfg = ChunkConfig {
+            rows: 3,
+            collisions: 5,
+            passthroughs: 0,
+            final_chunk: false,
+            table: Table::Orders,
+        };
+        let sink = EmitSink {
+            pacer: &pacer,
+            shutdown: &shutdown,
+            tx: &tx,
+        };
+        assert!(play_chunk(&mut ctx, cfg.clone(), &sink));
+        drop(tx);
+
+        let mut collision_events = 0u64;
+        let mut completed: Option<ChunkCompletedBody> = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let SourceMessage::Event(ev) = msg {
+                match *ev {
+                    TapEvent::ChunkCollision(_) => collision_events += 1,
+                    TapEvent::ChunkCompleted(b) => completed = Some(b),
+                    _ => {}
+                }
+            }
+        }
+        let done = completed.expect("chunk.completed must be emitted");
+        assert_eq!(
+            done.excluded, collision_events,
+            "ChunkCompleted.excluded must match actual deduped collision events"
+        );
+        assert_eq!(
+            done.emitted + done.excluded,
+            cfg.rows,
+            "emitted + excluded must equal cfg.rows"
+        );
     }
 }

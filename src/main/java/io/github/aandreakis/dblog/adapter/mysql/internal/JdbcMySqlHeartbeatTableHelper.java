@@ -13,13 +13,16 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Calendar;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.TimeZone;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class JdbcMySqlHeartbeatTableHelper implements HeartbeatMetadataWriter {
   private static final Logger log = LoggerFactory.getLogger(JdbcMySqlHeartbeatTableHelper.class);
+  private static final TimeZone UTC_TIMEZONE = TimeZone.getTimeZone("UTC");
 
   @Override
   public void ensureHeartbeatTable(Connection connection) throws SQLException {
@@ -28,21 +31,27 @@ public final class JdbcMySqlHeartbeatTableHelper implements HeartbeatMetadataWri
     boolean binlogBypassActive = MySqlBinlogBypass.disableForSession(connection, log);
     try {
       try (Statement statement = connection.createStatement()) {
-        statement.execute("CREATE DATABASE IF NOT EXISTS " + MySqlSql.quoteIdentifier(HeartbeatMetadata.SCHEMA_NAME));
-        statement.execute(
-            "CREATE TABLE IF NOT EXISTS "
-                + MySqlSql.quoteIdentifier(HeartbeatMetadata.SCHEMA_NAME)
-                + "."
-                + MySqlSql.quoteIdentifier(HeartbeatMetadata.TABLE_NAME)
-                + " ("
-                + MySqlSql.quoteIdentifier(HeartbeatMetadata.PRIMARY_KEY_COLUMN)
-                + " BIGINT PRIMARY KEY, "
-                + MySqlSql.quoteIdentifier(HeartbeatMetadata.RUN_ID_COLUMN)
-                + " VARCHAR(255) NULL, "
-                + MySqlSql.quoteIdentifier(HeartbeatMetadata.SOURCE_STREAM_ID_COLUMN)
-                + " VARCHAR(255) NULL, "
-                + MySqlSql.quoteIdentifier(HeartbeatMetadata.TIMESTAMP_COLUMN)
-                + " TIMESTAMP NULL)");
+        if (!metadataDatabaseExists(connection)) {
+          statement.execute(
+              "CREATE DATABASE IF NOT EXISTS "
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.SCHEMA_NAME));
+        }
+        if (!heartbeatTableExists(connection)) {
+          statement.execute(
+              "CREATE TABLE IF NOT EXISTS "
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.SCHEMA_NAME)
+                  + "."
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.TABLE_NAME)
+                  + " ("
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.PRIMARY_KEY_COLUMN)
+                  + " BIGINT PRIMARY KEY, "
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.RUN_ID_COLUMN)
+                  + " VARCHAR(255) NULL, "
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.SOURCE_STREAM_ID_COLUMN)
+                  + " VARCHAR(255) NULL, "
+                  + MySqlSql.quoteIdentifier(HeartbeatMetadata.TIMESTAMP_COLUMN)
+                  + " TIMESTAMP NULL)");
+        }
       }
 
       try (PreparedStatement statement =
@@ -115,7 +124,7 @@ public final class JdbcMySqlHeartbeatTableHelper implements HeartbeatMetadataWri
                 + " = ?")) {
       statement.setString(1, runId);
       statement.setString(2, sourceStreamId);
-      statement.setTimestamp(3, Timestamp.from(heartbeatTime));
+      statement.setTimestamp(3, Timestamp.from(heartbeatTime), Calendar.getInstance(UTC_TIMEZONE));
       statement.setLong(4, HeartbeatMetadata.SINGLETON_ROW_ID);
       SingletonMetadataRowSupport.executeSingletonUpdate(statement, "MySQL", "heartbeat");
     }
@@ -143,7 +152,7 @@ public final class JdbcMySqlHeartbeatTableHelper implements HeartbeatMetadataWri
           return Optional.empty();
         }
         String storedRunId = resultSet.getString(1);
-        Timestamp timestamp = resultSet.getTimestamp(2);
+        Timestamp timestamp = resultSet.getTimestamp(2, Calendar.getInstance(UTC_TIMEZONE));
         if (storedRunId == null || storedRunId.isBlank() || !runId.equals(storedRunId)) {
           return Optional.empty();
         }
@@ -152,4 +161,23 @@ public final class JdbcMySqlHeartbeatTableHelper implements HeartbeatMetadataWri
     }
   }
 
+  private static boolean metadataDatabaseExists(Connection connection) throws SQLException {
+    try (PreparedStatement statement =
+            connection.prepareStatement(
+                "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'dblog_meta'");
+        ResultSet resultSet = statement.executeQuery()) {
+      resultSet.next();
+      return resultSet.getLong(1) > 0L;
+    }
+  }
+
+  private static boolean heartbeatTableExists(Connection connection) throws SQLException {
+    try (PreparedStatement statement =
+            connection.prepareStatement(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'dblog_meta' AND table_name = 'heartbeats'");
+        ResultSet resultSet = statement.executeQuery()) {
+      resultSet.next();
+      return resultSet.getLong(1) > 0L;
+    }
+  }
 }

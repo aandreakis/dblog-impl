@@ -210,6 +210,67 @@ class H2RuntimeStateStoreTests {
   }
 
   @Test
+  void preservesCompositePrimaryKeyOrdinalOrderAcrossReopen() {
+    Path databasePath = tempDir.resolve("next-composite-pk-order-store");
+    TableId ordersId = new TableId("source", "appdb", "orders");
+    TableSchema ordersSchema =
+        TableSchema.create(
+            ordersId,
+            List.of(
+                new ColumnDefinition("order_id", "bigint", NeutralColumnType.INTEGER, true, 2, false),
+                new ColumnDefinition("tenant_id", "bigint", NeutralColumnType.INTEGER, true, 1, false),
+                new ColumnDefinition("amount", "decimal(10,2)", NeutralColumnType.DECIMAL, false, 0, true)),
+            Instant.parse("2026-03-29T00:00:00Z"));
+    TableId ledgerId = new TableId("source", "appdb", "ledger");
+    TableSchema ledgerSchema =
+        TableSchema.create(
+            ledgerId,
+            List.of(
+                new ColumnDefinition("seq", "bigint", NeutralColumnType.INTEGER, true, 3, false),
+                new ColumnDefinition("region", "varchar(32)", NeutralColumnType.STRING, true, 1, false),
+                new ColumnDefinition("bucket", "int", NeutralColumnType.INTEGER, true, 2, false)),
+            Instant.parse("2026-03-29T00:01:00Z"));
+    assertThat(ordersSchema.primaryKeyColumns()).containsExactly("tenant_id", "order_id");
+    assertThat(ledgerSchema.primaryKeyColumns()).containsExactly("region", "bucket", "seq");
+
+    try (H2RuntimeStateStore store = new H2RuntimeStateStore(databasePath)) {
+      store.schemas().saveContractSchema(ordersSchema);
+      store.schemas().saveContractSchema(ledgerSchema);
+      store.schemas().saveObservedSchema(ordersSchema);
+    }
+
+    try (H2RuntimeStateStore reopened = new H2RuntimeStateStore(databasePath)) {
+      TableSchema reloadedOrders =
+          reopened.schemas().loadContractSchema(ordersId.displayName()).orElseThrow();
+      assertThat(reloadedOrders.primaryKeyColumns()).containsExactly("tenant_id", "order_id");
+      assertThat(reloadedOrders.primaryKeyFingerprint()).isEqualTo(ordersSchema.primaryKeyFingerprint());
+      assertThat(reloadedOrders).isEqualTo(ordersSchema);
+      assertThat(reloadedOrders.primaryKeyRowFromLiteral("(100,999)"))
+          .containsEntry("tenant_id", java.math.BigInteger.valueOf(100))
+          .containsEntry("order_id", java.math.BigInteger.valueOf(999));
+
+      TableSchema reloadedObservedOrders =
+          reopened.schemas().loadObservedSchema(ordersId.displayName()).orElseThrow();
+      assertThat(reloadedObservedOrders.primaryKeyColumns()).containsExactly("tenant_id", "order_id");
+
+      List<TableSchema> allContract = reopened.schemas().loadAllContractSchemas();
+      assertThat(allContract)
+          .filteredOn(schema -> schema.tableId().equals(ordersId))
+          .singleElement()
+          .satisfies(schema -> assertThat(schema.primaryKeyColumns()).containsExactly("tenant_id", "order_id"));
+      assertThat(allContract)
+          .filteredOn(schema -> schema.tableId().equals(ledgerId))
+          .singleElement()
+          .satisfies(schema -> assertThat(schema.primaryKeyColumns()).containsExactly("region", "bucket", "seq"));
+
+      List<TableSchema> allObserved = reopened.schemas().loadAllObservedSchemas();
+      assertThat(allObserved)
+          .singleElement()
+          .satisfies(schema -> assertThat(schema.primaryKeyColumns()).containsExactly("tenant_id", "order_id"));
+    }
+  }
+
+  @Test
   void invalidatesDumpProgressAndRetiresNonTerminalRequestsForPkChange() {
     Path databasePath = tempDir.resolve("next-pk-invalidation-store");
     TableSchema schema = contractSchema();
@@ -319,6 +380,442 @@ class H2RuntimeStateStoreTests {
     try (H2RuntimeStateStore reopened = new H2RuntimeStateStore(databasePath)) {
       assertThat(reopened.dumpRequests().loadPending()).hasSize(threadCount * requestsPerThread);
       assertThat(reopened.dumpRequests().countPending()).isEqualTo(threadCount * requestsPerThread);
+    }
+  }
+
+  @Test
+  void createGeneratedSkipsExistingManualNumericRequestIdsWithoutUniqueCollision() {
+    Path databasePath = tempDir.resolve("next-generated-collision-store");
+    TableId tableId = new TableId("source", "appdb", "widgets");
+
+    try (H2RuntimeStateStore store = new H2RuntimeStateStore(databasePath)) {
+      store.dumpRequests().upsert(new DumpRequest("2", DumpScope.TABLE, tableId, List.of()));
+      store.dumpRequests().upsert(new DumpRequest("4", DumpScope.TABLE, tableId, List.of()));
+
+      DumpRequest firstGenerated =
+          store.dumpRequests().createGenerated(DumpScope.TABLE, tableId, List.of());
+      DumpRequest secondGenerated =
+          store.dumpRequests().createGenerated(DumpScope.TABLE, tableId, List.of());
+      DumpRequest thirdGenerated =
+          store.dumpRequests().createGenerated(DumpScope.TABLE, tableId, List.of());
+
+      assertThat(firstGenerated.requestId()).isEqualTo("3");
+      assertThat(secondGenerated.requestId()).isEqualTo("5");
+      assertThat(thirdGenerated.requestId()).isEqualTo("6");
+      assertThat(store.dumpRequests().loadAll())
+          .extracting(DumpRequest::requestId)
+          .containsExactly("2", "4", "3", "5", "6");
+    }
+  }
+
+  @Test
+  void createGeneratedAdvancesMonotonicHintToAvoidRepeated23505Collisions() {
+    Path databasePath = tempDir.resolve("next-generated-hint-store");
+    TableId tableId = new TableId("source", "appdb", "widgets");
+
+    try (H2RuntimeStateStore store = new H2RuntimeStateStore(databasePath)) {
+      // Manual numeric ID "2" occupies seq 1; the first createGenerated() at seq 2 collides once
+      // and jumps to "3", after which subsequent calls must not repeatedly collide with prior IDs.
+      store.dumpRequests().upsert(new DumpRequest("2", DumpScope.TABLE, tableId, List.of()));
+
+      java.util.List<String> generatedIds = new java.util.ArrayList<>();
+      for (int i = 0; i < 20; i++) {
+        generatedIds.add(
+            store.dumpRequests().createGenerated(DumpScope.TABLE, tableId, List.of()).requestId());
+      }
+
+      assertThat(generatedIds)
+          .containsExactly(
+              "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+              "13", "14", "15", "16", "17", "18", "19", "20", "21", "22");
+      io.github.aandreakis.dblog.state.jdbc.JdbcDumpRequestRepository repo =
+          (io.github.aandreakis.dblog.state.jdbc.JdbcDumpRequestRepository) store.dumpRequests();
+      assertThat(repo.generatedIdCollisionCount())
+          .as("only the initial collision with manual ID '2' should hit 23505")
+          .isEqualTo(1L);
+    }
+  }
+
+  @Test
+  void createGeneratedHandlesConcurrentSubmissionsOnSingleSharedStoreAroundManualNumericIds()
+      throws Exception {
+    Path databasePath = tempDir.resolve("next-generated-shared-concurrent-store");
+    TableId tableId = new TableId("source", "appdb", "widgets");
+
+    try (H2RuntimeStateStore sharedStore = new H2RuntimeStateStore(databasePath)) {
+      for (int id = 1; id <= 8; id++) {
+        sharedStore.dumpRequests().upsert(
+            new DumpRequest(Integer.toString(id * 2), DumpScope.TABLE, tableId, List.of()));
+      }
+
+      int threadCount = 6;
+      int requestsPerThread = 10;
+      ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+      CountDownLatch ready = new CountDownLatch(threadCount);
+      CountDownLatch start = new CountDownLatch(1);
+      CountDownLatch done = new CountDownLatch(threadCount);
+      ConcurrentLinkedQueue<String> requestIds = new ConcurrentLinkedQueue<>();
+      ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
+
+      for (int threadIndex = 0; threadIndex < threadCount; threadIndex++) {
+        executor.submit(
+            () -> {
+              ready.countDown();
+              try {
+                start.await();
+                for (int i = 0; i < requestsPerThread; i++) {
+                  requestIds.add(
+                      sharedStore.dumpRequests()
+                          .createGenerated(DumpScope.TABLE, tableId, List.of())
+                          .requestId());
+                }
+              } catch (Throwable failure) {
+                failures.add(failure);
+              } finally {
+                done.countDown();
+              }
+            });
+      }
+
+      assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+      start.countDown();
+      assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+      executor.shutdownNow();
+
+      assertThat(failures).isEmpty();
+      assertThat(requestIds).hasSize(threadCount * requestsPerThread);
+      assertThat(new java.util.LinkedHashSet<>(requestIds))
+          .hasSize(threadCount * requestsPerThread);
+      for (int id = 1; id <= 8; id++) {
+        assertThat(requestIds).doesNotContain(Integer.toString(id * 2));
+      }
+      io.github.aandreakis.dblog.state.jdbc.JdbcDumpRequestRepository repo =
+          (io.github.aandreakis.dblog.state.jdbc.JdbcDumpRequestRepository) sharedStore.dumpRequests();
+      // At most the 8 manual IDs can trigger an initial collision; subsequent IDs above 16 must not cascade.
+      assertThat(repo.generatedIdCollisionCount()).isLessThanOrEqualTo(12L);
+    }
+  }
+
+  @Test
+  void createGeneratedHandlesConcurrentSubmissionsAroundPreexistingManualNumericIds()
+      throws Exception {
+    Path databasePath = tempDir.resolve("next-generated-concurrent-collision-store");
+    TableId tableId = new TableId("source", "appdb", "widgets");
+
+    try (H2RuntimeStateStore setup = new H2RuntimeStateStore(databasePath)) {
+      for (int id = 1; id <= 8; id++) {
+        setup.dumpRequests().upsert(
+            new DumpRequest(Integer.toString(id * 2), DumpScope.TABLE, tableId, List.of()));
+      }
+    }
+
+    int threadCount = 6;
+    int requestsPerThread = 5;
+    ExecutorService executor = Executors.newFixedThreadPool(threadCount);
+    CountDownLatch ready = new CountDownLatch(threadCount);
+    CountDownLatch start = new CountDownLatch(1);
+    CountDownLatch done = new CountDownLatch(threadCount);
+    ConcurrentLinkedQueue<String> requestIds = new ConcurrentLinkedQueue<>();
+    ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
+
+    for (int threadIndex = 0; threadIndex < threadCount; threadIndex++) {
+      executor.submit(
+          () -> {
+            ready.countDown();
+            try {
+              start.await();
+              try (H2RuntimeStateStore store = new H2RuntimeStateStore(databasePath)) {
+                for (int i = 0; i < requestsPerThread; i++) {
+                  requestIds.add(
+                      store.dumpRequests()
+                          .createGenerated(DumpScope.TABLE, tableId, List.of())
+                          .requestId());
+                }
+              }
+            } catch (Throwable failure) {
+              failures.add(failure);
+            } finally {
+              done.countDown();
+            }
+          });
+    }
+
+    assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+    start.countDown();
+    assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+    executor.shutdownNow();
+
+    assertThat(failures).isEmpty();
+    assertThat(requestIds).hasSize(threadCount * requestsPerThread);
+    assertThat(new java.util.LinkedHashSet<>(requestIds)).hasSize(threadCount * requestsPerThread);
+    for (int id = 1; id <= 8; id++) {
+      assertThat(requestIds).doesNotContain(Integer.toString(id * 2));
+    }
+  }
+
+  @Test
+  void persistsWideCompositePrimaryKeySchemasBeyond255CharsOnFreshAndUpgradedStores()
+      throws Exception {
+    TableId wideTableId = new TableId("source", "appdb", "wide_pk_events");
+    List<ColumnDefinition> wideColumns = new java.util.ArrayList<>();
+    for (int i = 1; i <= 8; i++) {
+      String colName = "composite_primary_key_segment_column_number_0" + i;
+      wideColumns.add(
+          new ColumnDefinition(colName, "varchar(64)", NeutralColumnType.STRING, true, i, false));
+    }
+    wideColumns.add(
+        new ColumnDefinition("payload", "varchar(255)", NeutralColumnType.STRING, false, 0, true));
+    TableSchema wideSchema =
+        TableSchema.create(wideTableId, wideColumns, Instant.parse("2026-04-01T00:00:00Z"));
+    assertThat(String.join(",", wideSchema.primaryKeyColumns()).length()).isGreaterThan(350);
+
+    // Case A: fresh H2RuntimeStateStore saves and reloads >255-char composite PKs cleanly.
+    Path freshPath = tempDir.resolve("wide-pk-fresh");
+    try (H2RuntimeStateStore store = new H2RuntimeStateStore(freshPath)) {
+      store.schemas().saveContractSchema(wideSchema);
+      store.schemas().saveObservedSchema(wideSchema);
+    }
+    try (H2RuntimeStateStore reopened = new H2RuntimeStateStore(freshPath)) {
+      assertThat(reopened.schemas().loadContractSchema(wideTableId.displayName()))
+          .contains(wideSchema);
+      assertThat(reopened.schemas().loadObservedSchema(wideTableId.displayName()))
+          .contains(wideSchema);
+    }
+
+    // Case B: legacy H2 DB created with VARCHAR(255) PRIMARY_KEY_COLUMN upgrades automatically
+    // while preserving pre-existing schema rows and widening metadata column sizes to 4096.
+    Path legacyPath = tempDir.resolve("wide-pk-legacy");
+    String legacyUrl = H2RuntimeStateStore.h2JdbcUrl(legacyPath);
+    TableSchema legacySchema = contractSchema();
+    try (Connection conn = DriverManager.getConnection(legacyUrl);
+        Statement stmt = conn.createStatement()) {
+      stmt.executeUpdate(
+          "CREATE TABLE TABLE_SCHEMA_CURRENT ("
+              + "TABLE_DISPLAY_NAME VARCHAR(1024) PRIMARY KEY, "
+              + "DATABASE_NAME VARCHAR(255) NOT NULL, "
+              + "SCHEMA_NAME_VALUE VARCHAR(255) NOT NULL, "
+              + "TABLE_NAME_VALUE VARCHAR(255) NOT NULL, "
+              + "PRIMARY_KEY_COLUMN VARCHAR(255) NOT NULL, "
+              + "FINGERPRINT VARCHAR(255) NOT NULL, "
+              + "REFRESHED_AT VARCHAR(128) NOT NULL)");
+      stmt.executeUpdate(
+          "CREATE TABLE TABLE_SCHEMA_COLUMN ("
+              + "TABLE_DISPLAY_NAME VARCHAR(1024) NOT NULL, "
+              + "ORDINAL_POSITION INT NOT NULL, "
+              + "COLUMN_NAME VARCHAR(255) NOT NULL, "
+              + "SOURCE_TYPE VARCHAR(255) NOT NULL, "
+              + "NEUTRAL_TYPE VARCHAR(64) NOT NULL, "
+              + "PRIMARY_KEY_FLAG INT NOT NULL, "
+              + "PRIMARY_KEY_ORDINAL INT NOT NULL DEFAULT 0, "
+              + "IGNORED_FLAG INT NOT NULL DEFAULT 0, "
+              + "NULLABLE_FLAG INT NOT NULL, "
+              + "PRIMARY KEY (TABLE_DISPLAY_NAME, ORDINAL_POSITION))");
+      stmt.executeUpdate(
+          "CREATE TABLE TABLE_SCHEMA_OBSERVED ("
+              + "TABLE_DISPLAY_NAME VARCHAR(1024) PRIMARY KEY, "
+              + "DATABASE_NAME VARCHAR(255) NOT NULL, "
+              + "SCHEMA_NAME_VALUE VARCHAR(255) NOT NULL, "
+              + "TABLE_NAME_VALUE VARCHAR(255) NOT NULL, "
+              + "PRIMARY_KEY_COLUMN VARCHAR(255) NOT NULL, "
+              + "FINGERPRINT VARCHAR(255) NOT NULL, "
+              + "REFRESHED_AT VARCHAR(128) NOT NULL)");
+      stmt.executeUpdate(
+          "CREATE TABLE TABLE_SCHEMA_OBSERVED_COLUMN ("
+              + "TABLE_DISPLAY_NAME VARCHAR(1024) NOT NULL, "
+              + "ORDINAL_POSITION INT NOT NULL, "
+              + "COLUMN_NAME VARCHAR(255) NOT NULL, "
+              + "SOURCE_TYPE VARCHAR(255) NOT NULL, "
+              + "NEUTRAL_TYPE VARCHAR(64) NOT NULL, "
+              + "PRIMARY_KEY_FLAG INT NOT NULL, "
+              + "PRIMARY_KEY_ORDINAL INT NOT NULL DEFAULT 0, "
+              + "IGNORED_FLAG INT NOT NULL DEFAULT 0, "
+              + "NULLABLE_FLAG INT NOT NULL, "
+              + "PRIMARY KEY (TABLE_DISPLAY_NAME, ORDINAL_POSITION))");
+      String legacyDisplay = legacySchema.tableId().displayName();
+      String legacyFingerprint = legacySchema.fingerprint();
+      String legacyRefreshedAt = legacySchema.refreshedAt().toString();
+      for (String headerTable : List.of("TABLE_SCHEMA_CURRENT", "TABLE_SCHEMA_OBSERVED")) {
+        stmt.executeUpdate(
+            "INSERT INTO "
+                + headerTable
+                + " VALUES ('"
+                + legacyDisplay
+                + "', 'source', 'appdb', 'widgets', 'id', '"
+                + legacyFingerprint
+                + "', '"
+                + legacyRefreshedAt
+                + "')");
+      }
+      for (String colTable : List.of("TABLE_SCHEMA_COLUMN", "TABLE_SCHEMA_OBSERVED_COLUMN")) {
+        stmt.executeUpdate(
+            "INSERT INTO "
+                + colTable
+                + " VALUES ('"
+                + legacyDisplay
+                + "', 0, 'id', 'bigint', 'INTEGER', 1, 1, 0, 0)");
+        stmt.executeUpdate(
+            "INSERT INTO "
+                + colTable
+                + " VALUES ('"
+                + legacyDisplay
+                + "', 1, 'name', 'bigint', 'INTEGER', 0, 0, 0, 1)");
+      }
+    }
+    try (H2RuntimeStateStore upgraded = new H2RuntimeStateStore(legacyPath)) {
+      // Pre-existing rows must survive the ALTER COLUMN migration intact.
+      assertThat(upgraded.schemas().loadContractSchema(legacySchema.tableId().displayName()))
+          .contains(legacySchema);
+      assertThat(upgraded.schemas().loadObservedSchema(legacySchema.tableId().displayName()))
+          .contains(legacySchema);
+
+      upgraded.schemas().saveContractSchema(wideSchema);
+      upgraded.schemas().saveObservedSchema(wideSchema);
+      assertThat(upgraded.schemas().loadContractSchema(wideTableId.displayName()))
+          .contains(wideSchema);
+      assertThat(upgraded.schemas().loadObservedSchema(wideTableId.displayName()))
+          .contains(wideSchema);
+    }
+    try (Connection conn = DriverManager.getConnection(legacyUrl)) {
+      for (String headerTable : List.of("TABLE_SCHEMA_CURRENT", "TABLE_SCHEMA_OBSERVED")) {
+        try (java.sql.ResultSet cols =
+            conn.getMetaData().getColumns(null, null, headerTable, "PRIMARY_KEY_COLUMN")) {
+          assertThat(cols.next()).isTrue();
+          assertThat(cols.getInt("COLUMN_SIZE"))
+              .as(headerTable + ".PRIMARY_KEY_COLUMN must be widened to 4096")
+              .isEqualTo(4096);
+        }
+      }
+    }
+
+    // Case C: extreme composite PK exceeding 4096 joined characters still round-trips losslessly.
+    TableId extremeId = new TableId("source", "appdb", "extreme_pk_table");
+    List<ColumnDefinition> extremeColumns = new java.util.ArrayList<>();
+    for (int i = 1; i <= 25; i++) {
+      String colName = "pk_col_" + String.format("%02d_", i) + "x".repeat(190);
+      extremeColumns.add(
+          new ColumnDefinition(colName, "varchar(64)", NeutralColumnType.STRING, true, i, false));
+    }
+    TableSchema extremeSchema =
+        TableSchema.create(extremeId, extremeColumns, Instant.parse("2026-04-01T00:00:00Z"));
+    assertThat(String.join(",", extremeSchema.primaryKeyColumns()).length()).isGreaterThan(4500);
+    try (H2RuntimeStateStore store = new H2RuntimeStateStore(tempDir.resolve("wide-pk-extreme"))) {
+      store.schemas().saveContractSchema(extremeSchema);
+      store.schemas().saveObservedSchema(extremeSchema);
+      assertThat(store.schemas().loadContractSchema(extremeId.displayName()))
+          .contains(extremeSchema);
+      assertThat(store.schemas().loadObservedSchema(extremeId.displayName()))
+          .contains(extremeSchema);
+    }
+  }
+
+  @Test
+  void completingPrimaryKeysRepairDoesNotPrunePriorTableDumpHistory() {
+    Path databasePath = tempDir.resolve("prune-primary-keys-preserves-table");
+    TableSchema schema = contractSchema();
+    TableId tableId = schema.tableId();
+
+    DumpRequest failedTableDump = new DumpRequest("t-fail", DumpScope.TABLE, tableId, List.of());
+    DumpRequest completedTableDump = new DumpRequest("t-done", DumpScope.TABLE, tableId, List.of());
+    DumpRequest oldFailedRepair =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "pk-old-fail", DumpScope.PRIMARY_KEYS, tableId, schema, List.of("1"));
+    DumpRequest oldCompletedRepair =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "pk-old-done", DumpScope.PRIMARY_KEYS, tableId, schema, List.of("2"));
+    DumpRequest currentRepair =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "pk-current", DumpScope.PRIMARY_KEYS, tableId, schema, List.of("3"));
+    DumpRequest newerTableDump = new DumpRequest("t-new", DumpScope.TABLE, tableId, List.of());
+
+    try (H2RuntimeStateStore store = new H2RuntimeStateStore(databasePath)) {
+      store.dumpRequests().upsert(failedTableDump);
+      store.dumpRequests().upsert(completedTableDump);
+      store.dumpRequests().upsert(oldFailedRepair);
+      store.dumpRequests().upsert(oldCompletedRepair);
+      store.dumpRequests().upsert(currentRepair);
+
+      store
+          .dumpRequests()
+          .saveStatus(DumpRequestStatus.failed(failedTableDump, "schema drift during full dump"));
+      store
+          .dumpRequests()
+          .saveStatus(DumpRequestStatus.completed(completedTableDump, List.of()));
+      store
+          .dumpRequests()
+          .saveStatus(DumpRequestStatus.failed(oldFailedRepair, "transient repair failure"));
+      store
+          .dumpRequests()
+          .saveStatus(DumpRequestStatus.completed(oldCompletedRepair, List.of()));
+      store
+          .dumpRequests()
+          .saveStatus(DumpRequestStatus.completed(currentRepair, List.of()));
+
+      store.dumpRequests().pruneSupersededTerminalRequests(currentRepair);
+
+      // Completing a PRIMARY_KEYS repair prunes prior PRIMARY_KEYS requests for that table...
+      assertThat(store.dumpRequests().loadRequest("pk-old-fail")).isEmpty();
+      assertThat(store.dumpRequests().loadRequest("pk-old-done")).isEmpty();
+      assertThat(store.dumpRequests().loadRequest("pk-current")).isPresent();
+      // ...but MUST NOT delete prior FAILED or COMPLETED TABLE dump history!
+      assertThat(store.dumpRequests().loadRequest("t-fail")).isPresent();
+      assertThat(store.dumpRequests().loadStatus("t-fail"))
+          .map(DumpRequestStatus::failureReason)
+          .contains("schema drift during full dump");
+      assertThat(store.dumpRequests().loadRequest("t-done")).isPresent();
+
+      // A subsequent COMPLETED TABLE dump supersedes prior TABLE and PRIMARY_KEYS on that table.
+      store.dumpRequests().upsert(newerTableDump);
+      store.dumpRequests().saveStatus(DumpRequestStatus.completed(newerTableDump, List.of()));
+      store.dumpRequests().pruneSupersededTerminalRequests(newerTableDump);
+
+      assertThat(store.dumpRequests().loadRequest("t-fail")).isEmpty();
+      assertThat(store.dumpRequests().loadRequest("t-done")).isEmpty();
+      assertThat(store.dumpRequests().loadRequest("pk-current")).isEmpty();
+      assertThat(store.dumpRequests().loadRequest("t-new")).isPresent();
+    }
+  }
+
+  @Test
+  void concurrentSaveStatusIfCurrentStateInAllowMissingReturnsFalseInsteadOfCrashingWith23505()
+      throws Exception {
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("concurrent-status-allow-missing"))) {
+      TableId tableId = new TableId("source", "appdb", "widgets");
+      int threads = 8;
+      int rounds = 10;
+      java.util.concurrent.ExecutorService executor =
+          java.util.concurrent.Executors.newFixedThreadPool(threads);
+      try {
+        for (int round = 0; round < rounds; round++) {
+          DumpRequest request =
+              new DumpRequest("race-req-" + round, DumpScope.TABLE, tableId, List.of());
+          stateStore.dumpRequests().upsert(request);
+          java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(threads);
+          java.util.List<java.util.concurrent.Future<Boolean>> futures = new java.util.ArrayList<>();
+          for (int t = 0; t < threads; t++) {
+            futures.add(
+                executor.submit(
+                    () -> {
+                      barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                      return stateStore
+                          .dumpRequests()
+                          .saveStatusIfCurrentStateIn(
+                              DumpRequestStatus.active(request), true);
+                    }));
+          }
+          int wins = 0;
+          for (java.util.concurrent.Future<Boolean> future : futures) {
+            if (Boolean.TRUE.equals(future.get(10, java.util.concurrent.TimeUnit.SECONDS))) {
+              wins++;
+            }
+          }
+          assertThat(wins)
+              .as("exactly one thread must win allowMissing insert on round %d", round)
+              .isEqualTo(1);
+        }
+      } finally {
+        executor.shutdownNow();
+      }
     }
   }
 

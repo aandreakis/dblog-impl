@@ -30,7 +30,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,12 +75,27 @@ public final class ConfiguredChangeEventSinkFactory {
   }
 
   private static String canonicalSinkName(ChangeEventSink sink) {
+    if (sink instanceof RetryingTargetChangeEventSink retrying) {
+      return canonicalSinkName(retrying.delegate);
+    }
+    if (sink instanceof NdjsonChangeEventSink) {
+      return "ndjson";
+    }
+    if (sink instanceof JdbcTypedChangeEventSink) {
+      return "typed_h2";
+    }
+    if (sink instanceof JdbcApplyChangeEventSink) {
+      return "jdbc";
+    }
+    if (sink instanceof NoOpChangeEventSink) {
+      return "noop";
+    }
     String className = sink.getClass().getSimpleName();
     String lower = className.toLowerCase(Locale.ROOT);
     if (lower.contains("ndjson")) {
       return "ndjson";
     }
-    if (lower.contains("typed") && lower.contains("h2")) {
+    if (lower.contains("typed")) {
       return "typed_h2";
     }
     if (lower.contains("jdbc") || lower.contains("target")) {
@@ -222,37 +238,34 @@ public final class ConfiguredChangeEventSinkFactory {
       throw new IllegalStateException(
           "dblog.target.table-mappings require captured schemas to resolve source tables");
     }
-    Map<String, TableSchema> schemasByQualifiedName = new LinkedHashMap<>();
+    Map<String, TableSchema> schemasByExactName = new LinkedHashMap<>();
+    Map<String, List<TableSchema>> schemasByNormalizedName = new LinkedHashMap<>();
     for (TableSchema capturedSchema : capturedSchemas) {
-      schemasByQualifiedName.put(
-          sourceKey(capturedSchema.tableId().schemaName(), capturedSchema.tableId().tableName()),
-          capturedSchema);
+      String exactKey =
+          exactSourceKey(
+              capturedSchema.tableId().schemaName(), capturedSchema.tableId().tableName());
+      if (schemasByExactName.putIfAbsent(exactKey, capturedSchema) == null) {
+        schemasByNormalizedName
+            .computeIfAbsent(
+                sourceKey(
+                    capturedSchema.tableId().schemaName(), capturedSchema.tableId().tableName()),
+                ignored -> new ArrayList<>())
+            .add(capturedSchema);
+      }
     }
     LinkedHashMap<TableId, TableId> overrides = new LinkedHashMap<>();
     for (DbLogTableMappingProperties mapping : mappings) {
-      String sourceSchema = mapping.getSourceSchema().trim();
-      String sourceTable = mapping.getSourceTable().trim();
+      String sourceSchema =
+          requireNonBlank(mapping.getSourceSchema(), "dblog.target.table-mappings.source-schema")
+              .trim();
+      String sourceTable =
+          requireNonBlank(mapping.getSourceTable(), "dblog.target.table-mappings.source-table")
+              .trim();
       TableSchema capturedSchema =
-          schemasByQualifiedName.get(sourceKey(sourceSchema, sourceTable));
-      if (capturedSchema == null) {
-        throw new IllegalStateException(
-            "Target table mapping references a source table that is not captured: "
-                + sourceSchema
-                + "."
-                + sourceTable);
-      }
+          resolveCapturedEntry(
+              schemasByExactName, schemasByNormalizedName, sourceSchema, sourceTable);
       TableId sourceTableId = capturedSchema.tableId();
-      String targetSchema =
-          mapping.getTargetSchema() == null || mapping.getTargetSchema().isBlank()
-              ? sourceTableId.schemaName()
-              : mapping.getTargetSchema().trim();
-      String targetTable =
-          mapping.getTargetTable() == null || mapping.getTargetTable().isBlank()
-              ? sourceTableId.tableName()
-              : mapping.getTargetTable().trim();
-      overrides.put(
-          sourceTableId,
-          new TableId(sourceTableId.databaseName(), targetSchema, targetTable));
+      putUniqueOverride(overrides, sourceTableId, targetTableIdForMapping(sourceTableId, mapping));
     }
     return TargetTableResolver.of(overrides);
   }
@@ -267,38 +280,86 @@ public final class ConfiguredChangeEventSinkFactory {
     }
 
     String sourceDatabase = sourceDatabaseName(requiredSourceConfig);
-    Map<String, String> capturedTablesByQualifiedName = new LinkedHashMap<>();
+    Map<String, String[]> capturedTablesByExactName = new LinkedHashMap<>();
+    Map<String, List<String[]>> capturedTablesByNormalizedName = new LinkedHashMap<>();
     for (String capturedTable : requiredSourceConfig.capturedTables()) {
       String[] parts = parseCapturedTable(capturedTable);
-      capturedTablesByQualifiedName.put(sourceKey(parts[0], parts[1]), capturedTable);
+      String exactKey = exactSourceKey(parts[0], parts[1]);
+      if (capturedTablesByExactName.putIfAbsent(exactKey, parts) == null) {
+        capturedTablesByNormalizedName
+            .computeIfAbsent(sourceKey(parts[0], parts[1]), ignored -> new ArrayList<>())
+            .add(parts);
+      }
     }
 
     LinkedHashMap<TableId, TableId> overrides = new LinkedHashMap<>();
     for (DbLogTableMappingProperties mapping : mappings) {
-      String sourceSchema = requireNonBlank(mapping.getSourceSchema(), "dblog.target.table-mappings.source-schema");
-      String sourceTable = requireNonBlank(mapping.getSourceTable(), "dblog.target.table-mappings.source-table");
-      if (!capturedTablesByQualifiedName.containsKey(sourceKey(sourceSchema, sourceTable))) {
-        throw new IllegalStateException(
-            "Target table mapping references a source table that is not captured: "
-                + sourceSchema
-                + "."
-                + sourceTable);
-      }
+      String sourceSchema =
+          requireNonBlank(mapping.getSourceSchema(), "dblog.target.table-mappings.source-schema")
+              .trim();
+      String sourceTable =
+          requireNonBlank(mapping.getSourceTable(), "dblog.target.table-mappings.source-table")
+              .trim();
+      String[] capturedParts =
+          resolveCapturedEntry(
+              capturedTablesByExactName, capturedTablesByNormalizedName, sourceSchema, sourceTable);
       TableId sourceTableId =
-          sourceTableIdForMapping(requiredSourceConfig, sourceDatabase, sourceSchema, sourceTable);
-      String targetSchema =
-          mapping.getTargetSchema() == null || mapping.getTargetSchema().isBlank()
-              ? sourceTableId.schemaName()
-              : mapping.getTargetSchema().trim();
-      String targetTable =
-          mapping.getTargetTable() == null || mapping.getTargetTable().isBlank()
-              ? sourceTableId.tableName()
-              : mapping.getTargetTable().trim();
-      overrides.put(
-          sourceTableId,
-          new TableId(sourceTableId.databaseName(), targetSchema, targetTable));
+          sourceTableIdForMapping(
+              requiredSourceConfig, sourceDatabase, capturedParts[0], capturedParts[1]);
+      putUniqueOverride(overrides, sourceTableId, targetTableIdForMapping(sourceTableId, mapping));
     }
     return TargetTableResolver.of(overrides);
+  }
+
+  private static TableId targetTableIdForMapping(
+      TableId sourceTableId, DbLogTableMappingProperties mapping) {
+    String targetSchema =
+        mapping.getTargetSchema() == null || mapping.getTargetSchema().isBlank()
+            ? sourceTableId.schemaName()
+            : mapping.getTargetSchema().trim();
+    String targetTable =
+        mapping.getTargetTable() == null || mapping.getTargetTable().isBlank()
+            ? sourceTableId.tableName()
+            : mapping.getTargetTable().trim();
+    return new TableId(sourceTableId.databaseName(), targetSchema, targetTable);
+  }
+
+  private static void putUniqueOverride(
+      Map<TableId, TableId> overrides, TableId sourceTableId, TableId targetTableId) {
+    if (overrides.putIfAbsent(sourceTableId, targetTableId) != null) {
+      throw new IllegalStateException(
+          "Duplicate target table mapping for captured source table: "
+              + sourceTableId.schemaName()
+              + "."
+              + sourceTableId.tableName());
+    }
+  }
+
+  private static <T> T resolveCapturedEntry(
+      Map<String, T> byExact,
+      Map<String, List<T>> byNormalized,
+      String sourceSchema,
+      String sourceTable) {
+    T exact = byExact.get(exactSourceKey(sourceSchema, sourceTable));
+    if (exact != null) {
+      return exact;
+    }
+    List<T> candidates = byNormalized.get(sourceKey(sourceSchema, sourceTable));
+    if (candidates == null || candidates.isEmpty()) {
+      throw new IllegalStateException(
+          "Target table mapping references a source table that is not captured: "
+              + sourceSchema
+              + "."
+              + sourceTable);
+    }
+    if (candidates.size() > 1) {
+      throw new IllegalStateException(
+          "Target table mapping is ambiguous across captured tables differing only by case: "
+              + sourceSchema
+              + "."
+              + sourceTable);
+    }
+    return candidates.get(0);
   }
 
   private static ChangeEventSink compositeOf(List<ChangeEventSink> delegates) {
@@ -333,6 +394,10 @@ public final class ConfiguredChangeEventSinkFactory {
       throw new IllegalArgumentException("Required target property is missing: " + key);
     }
     return value;
+  }
+
+  private static String exactSourceKey(String schemaName, String tableName) {
+    return schemaName.trim() + "." + tableName.trim();
   }
 
   private static String sourceKey(String schemaName, String tableName) {
@@ -453,6 +518,16 @@ public final class ConfiguredChangeEventSinkFactory {
     }
   }
 
+  public static boolean isStopRequestedFailure(Throwable failure) {
+    return failure instanceof SinkRetryStoppedException;
+  }
+
+  public static final class SinkRetryStoppedException extends IllegalStateException {
+    private SinkRetryStoppedException(String message) {
+      super(message);
+    }
+  }
+
   private static final class RetryingTargetChangeEventSink
       implements ContextualChangeEventSink, SinkSchemaValidator {
     private static final Logger log = LoggerFactory.getLogger(RetryingTargetChangeEventSink.class);
@@ -462,7 +537,8 @@ public final class ConfiguredChangeEventSinkFactory {
     private final String targetDialect;
     private final DbLogRuntimeObservability observability;
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
-    private final AtomicReference<Thread> activeAppenderThread = new AtomicReference<>();
+    private final ReentrantLock stopLock = new ReentrantLock();
+    private final Condition stopSignal = stopLock.newCondition();
 
     private RetryingTargetChangeEventSink(
         DbLogRuntimeObservability observability,
@@ -494,47 +570,43 @@ public final class ConfiguredChangeEventSinkFactory {
       Objects.requireNonNull(context, "context");
       Objects.requireNonNull(events, "events");
       throwIfStopRequested(null);
-      Thread currentThread = Thread.currentThread();
-      activeAppenderThread.set(currentThread);
-      try {
-        while (true) {
-          throwIfStopRequested(null);
-          try {
-            if (delegate instanceof ContextualChangeEventSink contextual) {
-              contextual.appendEvents(context, events);
-            } else {
-              delegate.appendEvents(events);
-            }
-            observability.sinkUp();
-            observability.sinkApplySucceeded(lastSourcePosition(events), Instant.now().toString());
-            return;
-          } catch (RuntimeException | Error failure) {
-            throwIfStopRequested(failure);
-            RuntimeFailureDisposition disposition = RuntimeFailureClassifier.classifySink(failure);
-            if (disposition == RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH) {
-              observability.sinkFailed(failure);
-              throw failure;
-            }
-            observability.sinkRetrying(failure);
-            log.warn(
-                "Sink apply failed for {}; retrying every {} until the sink becomes reachable again",
-                targetDialect,
-                retryBackoff,
-                failure);
-            sleepBeforeRetry(failure);
+      while (true) {
+        throwIfStopRequested(null);
+        try {
+          if (delegate instanceof ContextualChangeEventSink contextual) {
+            contextual.appendEvents(context, events);
+          } else {
+            delegate.appendEvents(events);
           }
+          observability.sinkUp();
+          observability.sinkApplySucceeded(lastSourcePosition(events), Instant.now().toString());
+          return;
+        } catch (RuntimeException | Error failure) {
+          throwIfStopRequested(failure);
+          RuntimeFailureDisposition disposition = RuntimeFailureClassifier.classifySink(failure);
+          if (disposition == RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH) {
+            observability.sinkFailed(failure);
+            throw failure;
+          }
+          observability.sinkRetrying(failure);
+          log.warn(
+              "Sink apply failed for {}, retrying every {} until the sink becomes reachable again",
+              targetDialect,
+              retryBackoff,
+              failure);
+          sleepBeforeRetry(failure);
         }
-      } finally {
-        activeAppenderThread.compareAndSet(currentThread, null);
       }
     }
 
     @Override
     public void requestStop() {
-      stopRequested.set(true);
-      Thread thread = activeAppenderThread.get();
-      if (thread != null) {
-        thread.interrupt();
+      stopLock.lock();
+      try {
+        stopRequested.set(true);
+        stopSignal.signalAll();
+      } finally {
+        stopLock.unlock();
       }
       delegate.requestStop();
       observability.sinkInactive();
@@ -547,15 +619,22 @@ public final class ConfiguredChangeEventSinkFactory {
     }
 
     private void sleepBeforeRetry(Throwable originalFailure) {
+      long remainingNanos = retryBackoff.toNanos();
+      stopLock.lock();
       try {
-        Thread.sleep(retryBackoff.toMillis());
+        while (!stopRequested.get() && remainingNanos > 0L) {
+          remainingNanos = stopSignal.awaitNanos(remainingNanos);
+        }
       } catch (InterruptedException interrupted) {
         Thread.currentThread().interrupt();
         throw stoppedFailure(
             originalFailure,
             new IllegalStateException(
                 "Sink retry loop was interrupted while waiting to retry", interrupted));
+      } finally {
+        stopLock.unlock();
       }
+      throwIfStopRequested(originalFailure);
     }
 
     private void throwIfStopRequested(Throwable originalFailure) {
@@ -564,11 +643,11 @@ public final class ConfiguredChangeEventSinkFactory {
       }
     }
 
-    private IllegalStateException stoppedFailure(
+    private SinkRetryStoppedException stoppedFailure(
         Throwable originalFailure, RuntimeException interruptionFailure) {
       String message =
           "Sink retry loop was stopped before the target became reachable again";
-      IllegalStateException failure = new IllegalStateException(message);
+      SinkRetryStoppedException failure = new SinkRetryStoppedException(message);
       if (originalFailure != null) {
         failure.addSuppressed(originalFailure);
       }

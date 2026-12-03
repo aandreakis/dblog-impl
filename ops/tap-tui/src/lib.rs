@@ -52,7 +52,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{backend::CrosstermBackend, Frame, Terminal};
+use ratatui::{backend::Backend, backend::CrosstermBackend, Frame, Terminal};
 use std::collections::VecDeque;
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -194,10 +194,55 @@ impl AppContext {
 struct TermGuard;
 
 impl TermGuard {
-    fn enter() -> Result<()> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        Ok(())
+    fn enter() -> Result<Self> {
+        Self::enter_with(
+            || enable_raw_mode().map_err(anyhow::Error::from),
+            || disable_raw_mode().map_err(anyhow::Error::from),
+            || execute!(io::stdout(), EnterAlternateScreen).map_err(anyhow::Error::from),
+        )
+    }
+
+    fn enter_with<E1, D1, E2>(enable_raw: E1, disable_raw: D1, enter_alt: E2) -> Result<Self>
+    where
+        E1: FnOnce() -> Result<()>,
+        D1: FnOnce() -> Result<()>,
+        E2: FnOnce() -> Result<()>,
+    {
+        enable_raw()?;
+        if let Err(err) = enter_alt() {
+            let _ = disable_raw();
+            return Err(err);
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(unix)]
+struct SignalGuard {
+    ids: Vec<signal_hook::SigId>,
+}
+
+#[cfg(unix)]
+impl SignalGuard {
+    fn install(shutdown: &Arc<AtomicBool>) -> Result<Self> {
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+        let mut guard = Self {
+            ids: Vec::with_capacity(3),
+        };
+        for sig in [SIGINT, SIGTERM, SIGHUP] {
+            let id = signal_hook::flag::register(sig, Arc::clone(shutdown))?;
+            guard.ids.push(id);
+        }
+        Ok(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
     }
 }
 
@@ -225,8 +270,11 @@ where
         default_hook(info);
     }));
 
-    TermGuard::enter()?;
-    let _guard = TermGuard; // Drop restores on any early return / panic.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let _signal_guard = SignalGuard::install(&shutdown)?;
+
+    let _guard = TermGuard::enter()?; // Drop restores on any early return / panic.
 
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
@@ -239,7 +287,6 @@ where
     // take effect on the next frame instead of after the backlog drains.
     const SOURCE_CHANNEL_CAP: usize = 16;
     let (tx, rx) = sync_channel::<SourceMessage>(SOURCE_CHANNEL_CAP);
-    let shutdown = Arc::new(AtomicBool::new(false));
 
     let scenario = args.resolved_scenario();
     let source_label: String = match scenario {
@@ -295,7 +342,7 @@ where
         started_at: Instant::now(),
     };
 
-    let res = main_loop(&mut terminal, &mut ctx, &rx, &render);
+    let res = main_loop(&mut terminal, &mut ctx, &rx, &shutdown, &render);
 
     shutdown.store(true, Ordering::Release);
     // Wake a step-blocked reader so it can see `shutdown` and unwind.
@@ -310,10 +357,40 @@ fn main_loop<R>(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     ctx: &mut AppContext,
     rx: &Receiver<SourceMessage>,
+    shutdown: &Arc<AtomicBool>,
     render: &R,
 ) -> Result<()>
 where
     R: Fn(&mut Frame, &AppContext),
+{
+    main_loop_with(
+        terminal,
+        ctx,
+        rx,
+        shutdown,
+        |timeout| {
+            if ct_event::poll(timeout)? {
+                Ok(Some(ct_event::read()?))
+            } else {
+                Ok(None)
+            }
+        },
+        render,
+    )
+}
+
+fn main_loop_with<B, R, P>(
+    terminal: &mut Terminal<B>,
+    ctx: &mut AppContext,
+    rx: &Receiver<SourceMessage>,
+    shutdown: &Arc<AtomicBool>,
+    mut poll_event: P,
+    render: &R,
+) -> Result<()>
+where
+    B: Backend,
+    R: Fn(&mut Frame, &AppContext),
+    P: FnMut(Duration) -> io::Result<Option<CtEvent>>,
 {
     const REDRAW_MIN: Duration = Duration::from_millis(50);
     // Force a redraw at this cadence even when no events or keys arrive,
@@ -324,6 +401,10 @@ where
     let mut dirty = true;
 
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
         // Drain any pending source messages
         let mut drained = 0;
         while let Ok(msg) = rx.try_recv() {
@@ -336,8 +417,8 @@ where
         }
 
         // Poll keyboard briefly (even in event-dense streams, we want snappy keys)
-        if ct_event::poll(Duration::from_millis(20))? {
-            match ct_event::read()? {
+        match poll_event(Duration::from_millis(20)) {
+            Ok(Some(ev)) => match ev {
                 CtEvent::Key(k) => {
                     if handle_key(ctx, k) {
                         return Ok(());
@@ -348,7 +429,14 @@ where
                     dirty = true;
                 }
                 _ => {}
-            }
+            },
+            Ok(None) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
         }
 
         // Tick-driven repaint: if nothing touched `dirty` this cycle but
@@ -386,7 +474,7 @@ fn apply_message(ctx: &mut AppContext, msg: SourceMessage) {
             ctx.connection = ConnectionStatus::Finished;
         }
         SourceMessage::Event(ev) => {
-            let outcome = ctx.state.apply(ev);
+            let outcome = ctx.state.apply(*ev);
             ctx.last_outcome = Some(outcome);
         }
         SourceMessage::ParseError {
@@ -466,6 +554,85 @@ mod tests {
         assert_eq!(
             ctx.last_disconnect.as_deref(),
             Some("server closed connection")
+        );
+    }
+
+    #[test]
+    fn term_guard_enter_disables_raw_mode_when_alt_screen_fails() {
+        let raw_disabled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&raw_disabled);
+        let res = TermGuard::enter_with(
+            || Ok(()),
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || Err(anyhow::anyhow!("alternate screen unsupported")),
+        );
+        assert!(res.is_err(), "enter_with must propagate alt-screen failure");
+        assert!(
+            raw_disabled.load(Ordering::SeqCst),
+            "partial TermGuard::enter failure must disable raw mode before returning Err"
+        );
+    }
+
+    #[test]
+    fn main_loop_exits_cleanly_when_shutdown_signal_interrupts_poll() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut ctx = test_context();
+        let (_tx, rx) = sync_channel::<SourceMessage>(4);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_trigger = Arc::clone(&shutdown);
+        let mut polls = 0usize;
+
+        let res = main_loop_with(
+            &mut terminal,
+            &mut ctx,
+            &rx,
+            &shutdown,
+            move |_timeout| {
+                polls += 1;
+                shutdown_trigger.store(true, Ordering::Release);
+                if polls == 1 {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"))
+                } else {
+                    Ok(Some(CtEvent::Key(KeyEvent::new(
+                        KeyCode::Char('q'),
+                        KeyModifiers::NONE,
+                    ))))
+                }
+            },
+            &|_f, _ctx| {},
+        );
+        assert!(
+            res.is_ok(),
+            "main_loop must exit cleanly on EINTR + shutdown flag; got {:?}",
+            res
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_guard_registers_termination_signals() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let guard = SignalGuard::install(&shutdown).expect("install signals");
+        assert_eq!(
+            guard.ids.len(),
+            3,
+            "must register SIGINT, SIGTERM, and SIGHUP handlers"
+        );
+        // Deliver SIGTERM and SIGHUP to this process while our handler is installed.
+        signal_hook::low_level::raise(signal_hook::consts::signal::SIGTERM).expect("raise SIGTERM");
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "SIGTERM must set shutdown flag"
+        );
+        shutdown.store(false, Ordering::Release);
+        signal_hook::low_level::raise(signal_hook::consts::signal::SIGHUP).expect("raise SIGHUP");
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "SIGHUP must set shutdown flag"
         );
     }
 }

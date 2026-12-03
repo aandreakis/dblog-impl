@@ -131,9 +131,9 @@ class JdbcApplyChangeEventSinkTests {
     verify(connection, times(2)).prepareStatement(sqlCaptor.capture());
     assertThat(sqlCaptor.getAllValues().get(0))
         .contains("INSERT INTO `app`.`sample_orders`")
-        .contains("VALUES (?, ?, ?, ?) AS new_row ON DUPLICATE KEY UPDATE")
-        .contains("`customer_name` = new_row.`customer_name`")
-        .contains("`status` = new_row.`status`");
+        .contains("VALUES (?, ?, ?, ?) AS __dblog_new_row ON DUPLICATE KEY UPDATE")
+        .contains("`customer_name` = __dblog_new_row.`customer_name`")
+        .contains("`status` = __dblog_new_row.`status`");
     assertThat(sqlCaptor.getAllValues().get(1))
         .isEqualTo("DELETE FROM `app`.`sample_orders` WHERE `id` = ?");
   }
@@ -171,12 +171,14 @@ class JdbcApplyChangeEventSinkTests {
   }
 
   @Test
-  void collapsesDuplicatePrimaryKeysWithinOneBatchKeepingTheLastEvent() throws Exception {
+  void splitsInterleavedDuplicatePrimaryKeysAcrossSequentialBatchesInSourceOrder()
+      throws Exception {
     // During a watermark window the same PK can legitimately appear in one sink batch as
-    // a LOG-origin binlog event and as a SELECT-origin refresh row. Postgres 15+ rejects
-    // an INSERT...ON CONFLICT DO UPDATE where the same conflict target row would be
-    // affected twice ("ON CONFLICT DO UPDATE command cannot affect row a second time").
-    // The sink collapses duplicates and keeps the last event (spec §14 last-write-wins).
+    // a LOG-origin event and a later SELECT-origin refresh row. Postgres 15+ rejects an
+    // INSERT...ON CONFLICT DO UPDATE where the same conflict target row would be affected
+    // twice in a single batch ("ON CONFLICT DO UPDATE command cannot affect row a second
+    // time"). Splitting into sequential batches whenever an already-seen PK reoccurs keeps
+    // every batch duplicate-free without reordering intervening keys.
     Connection connection = mockBatchCapableConnection();
     PreparedStatement preparedStatement = mock(PreparedStatement.class);
     when(connection.getAutoCommit()).thenReturn(true);
@@ -204,15 +206,24 @@ class JdbcApplyChangeEventSinkTests {
               upsertEvent(tableId, CaptureOrigin.SELECT, 2L, "bob", "DONE", later)));
     }
 
-    // Two unique PKs survive the collapse: PK=1 and PK=2, each with the later values.
-    verify(preparedStatement, times(2)).addBatch();
-    verify(preparedStatement, times(1)).executeBatch();
-    // The last event's status values are what get bound.
-    verify(preparedStatement).setString(3, "SHIPPED");
-    verify(preparedStatement).setString(3, "DONE");
-    // The earlier "NEW" status values from the LOG events must not appear in this batch.
-    org.mockito.Mockito.verify(preparedStatement, org.mockito.Mockito.never())
-        .setString(3, "NEW");
+    // Batch 1 applies [PK=1(NEW), PK=2(NEW)], and Batch 2 applies [PK=1(SHIPPED), PK=2(DONE)].
+    verify(preparedStatement, times(4)).addBatch();
+    verify(preparedStatement, times(2)).executeBatch();
+    org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(preparedStatement);
+    inOrder.verify(preparedStatement).setLong(1, 1L);
+    inOrder.verify(preparedStatement).setString(3, "NEW");
+    inOrder.verify(preparedStatement).addBatch();
+    inOrder.verify(preparedStatement).setLong(1, 2L);
+    inOrder.verify(preparedStatement).setString(3, "NEW");
+    inOrder.verify(preparedStatement).addBatch();
+    inOrder.verify(preparedStatement).executeBatch();
+    inOrder.verify(preparedStatement).setLong(1, 1L);
+    inOrder.verify(preparedStatement).setString(3, "SHIPPED");
+    inOrder.verify(preparedStatement).addBatch();
+    inOrder.verify(preparedStatement).setLong(1, 2L);
+    inOrder.verify(preparedStatement).setString(3, "DONE");
+    inOrder.verify(preparedStatement).addBatch();
+    inOrder.verify(preparedStatement).executeBatch();
   }
 
   @Test
@@ -847,6 +858,494 @@ class JdbcApplyChangeEventSinkTests {
     verify(statement).setString(1, "acct-3");
     verify(statement).setString(2, "APAC");
     verify(statement).setString(3, "carol");
+  }
+
+  @Test
+  void collapsesScaleEquivalentBigDecimalPrimaryKeysWithinOneBatch() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(statement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenReturn(new int[] {1, 1});
+
+    TableId tableId = new TableId("app", "demo", "decimal_orders");
+    JdbcApplyTargetSchemaInspector.TargetTableMetadata metadata =
+        new JdbcApplyTargetSchemaInspector.TargetTableMetadata(
+            tableId,
+            List.of(
+                targetColumn("id", "numeric(10,2)", NeutralColumnType.DECIMAL, true, 1),
+                targetColumn("status", "varchar(64)", NeutralColumnType.STRING, false, 0)));
+
+    ChangeEvent first =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", new BigDecimal("1.0")),
+            null,
+            orderedMap("id", new BigDecimal("1.0"), "status", "FIRST"),
+            new OpaqueSourcePosition("pos:1"),
+            "tx-1",
+            null);
+    ChangeEvent second =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.SELECT,
+            Map.of("id", new BigDecimal("1.00")),
+            null,
+            orderedMap("id", new BigDecimal("1.00"), "status", "SECOND"),
+            new OpaqueSourcePosition("pos:2"),
+            "tx-2",
+            "dump-1");
+    ChangeEvent zeroFirst =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", new BigDecimal("0.0")),
+            null,
+            orderedMap("id", new BigDecimal("0.0"), "status", "ZERO_OLD"),
+            new OpaqueSourcePosition("pos:3"),
+            "tx-3",
+            null);
+    ChangeEvent zeroSecond =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", new BigDecimal("-0.00")),
+            null,
+            orderedMap("id", new BigDecimal("-0.00"), "status", "ZERO_NEW"),
+            new OpaqueSourcePosition("pos:4"),
+            "tx-4",
+            null);
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:decimal-pk-dedup",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(metadata))) {
+      sink.appendEvents(List.of(first, second, zeroFirst, zeroSecond));
+    }
+
+    verify(statement, times(2)).addBatch();
+    verify(statement, times(1)).executeBatch();
+    verify(statement).setString(2, "SECOND");
+    verify(statement).setString(2, "ZERO_NEW");
+    org.mockito.Mockito.verify(statement, org.mockito.Mockito.never()).setString(2, "FIRST");
+    org.mockito.Mockito.verify(statement, org.mockito.Mockito.never()).setString(2, "ZERO_OLD");
+  }
+
+  @Test
+  void collapsesIntegerAndLongPrimaryKeysWithinOneBatch() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(statement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenReturn(new int[] {1});
+
+    TableId tableId = new TableId("app", "demo", "sample_orders");
+    ChangeEvent intEvent =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", 42),
+            null,
+            orderedMap(
+                "id", 42,
+                "customer_name", "alice-int",
+                "status", "OLD",
+                "updated_at", Instant.parse("2026-03-28T12:00:00Z")),
+            new OpaqueSourcePosition("pos:42-int"),
+            "tx-1",
+            null);
+    ChangeEvent longEvent =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.SELECT,
+            Map.of("id", 42L),
+            null,
+            orderedMap(
+                "id", 42L,
+                "customer_name", "alice-long",
+                "status", "NEW",
+                "updated_at", Instant.parse("2026-03-28T12:00:01Z")),
+            new OpaqueSourcePosition("pos:42-long"),
+            "tx-2",
+            "dump-1");
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:int-long-pk-dedup",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(sampleOrdersTargetMetadata("app", "demo", "sample_orders")))) {
+      sink.appendEvents(List.of(intEvent, longEvent));
+    }
+
+    verify(statement, times(1)).addBatch();
+    verify(statement, times(1)).executeBatch();
+    verify(statement).setString(2, "alice-long");
+    verify(statement).setString(3, "NEW");
+    org.mockito.Mockito.verify(statement, org.mockito.Mockito.never()).setString(2, "alice-int");
+  }
+
+  @Test
+  void preservesLastSeenOrderWhenCollapsingDuplicatePrimaryKeys() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(statement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenReturn(new int[] {1, 1});
+
+    TableId tableId = new TableId("app", "demo", "nodes");
+    JdbcApplyTargetSchemaInspector.TargetTableMetadata metadata =
+        new JdbcApplyTargetSchemaInspector.TargetTableMetadata(
+            tableId,
+            List.of(
+                targetColumn("id", "bigint", NeutralColumnType.INTEGER, true, 1),
+                targetColumn("parent_id", "bigint", NeutralColumnType.INTEGER, false, 0)));
+
+    ChangeEvent e1 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", 1L),
+            null,
+            orderedMap("id", 1L, "parent_id", null),
+            new OpaqueSourcePosition("pos:1"),
+            "tx-1",
+            null);
+    ChangeEvent e2 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", 2L),
+            null,
+            orderedMap("id", 2L, "parent_id", 1L),
+            new OpaqueSourcePosition("pos:2"),
+            "tx-2",
+            null);
+    ChangeEvent e3 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", 1L),
+            null,
+            orderedMap("id", 1L, "parent_id", 2L),
+            new OpaqueSourcePosition("pos:3"),
+            "tx-3",
+            null);
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:last-seen-order",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(metadata))) {
+      sink.appendEvents(List.of(e1, e2, e3));
+    }
+
+    org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(statement);
+    // Batch 1 preserves e1 (id=1, parent=null) before e2 (id=2, parent=1), then Batch 2 runs e3 (id=1, parent=2).
+    inOrder.verify(statement).setLong(1, 1L);
+    inOrder.verify(statement).addBatch();
+    inOrder.verify(statement).setLong(1, 2L);
+    inOrder.verify(statement).setLong(2, 1L);
+    inOrder.verify(statement).addBatch();
+    inOrder.verify(statement).executeBatch();
+    inOrder.verify(statement).setLong(1, 1L);
+    inOrder.verify(statement).setLong(2, 2L);
+    inOrder.verify(statement).addBatch();
+    inOrder.verify(statement).executeBatch();
+  }
+
+  @Test
+  void castsPostgresEnumPrimaryKeyPredicatesOnDelete() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement deleteStatement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(deleteStatement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(deleteStatement);
+    when(deleteStatement.executeBatch()).thenReturn(new int[] {1});
+
+    TableId tableId = new TableId("app", "demo", "enum_pk_orders");
+    JdbcApplyTargetSchemaInspector.TargetTableMetadata metadata =
+        new JdbcApplyTargetSchemaInspector.TargetTableMetadata(
+            tableId,
+            List.of(
+                targetColumn("id", "bigint", NeutralColumnType.INTEGER, true, 1),
+                new JdbcApplyTargetSchemaInspector.TargetColumnMetadata(
+                    "status",
+                    "demo.order_status",
+                    NeutralColumnType.ENUM_STRING,
+                    true,
+                    2,
+                    false,
+                    "demo",
+                    "order_status",
+                    "e"),
+                targetColumn("label", "text", NeutralColumnType.STRING, false, 0)),
+            true);
+
+    ChangeEvent deleteEvent =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.DELETE,
+            CaptureOrigin.LOG,
+            orderedMap("id", 7L, "status", "OPEN"),
+            orderedMap("id", 7L, "status", "OPEN", "label", "old"),
+            null,
+            new OpaqueSourcePosition("pos:del-enum"),
+            "tx-del-enum",
+            null);
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:pg-enum-pk-delete",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(metadata))) {
+      sink.appendEvents(List.of(deleteEvent));
+    }
+
+    org.mockito.ArgumentCaptor<String> sqlCaptor = org.mockito.ArgumentCaptor.forClass(String.class);
+    verify(connection).prepareStatement(sqlCaptor.capture());
+    assertThat(sqlCaptor.getValue())
+        .isEqualTo(
+            "DELETE FROM \"demo\".\"enum_pk_orders\" "
+                + "WHERE \"id\" = ? AND \"status\" = CAST(? AS \"demo\".\"order_status\")");
+    verify(deleteStatement).setLong(1, 7L);
+    verify(deleteStatement).setString(2, "OPEN");
+  }
+
+  @Test
+  void splitsBatchesInSourceOrderWhenPrimaryKeyRepeatsAcrossInterveningKeys() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(statement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenReturn(new int[] {1, 1}, new int[] {1});
+
+    TableId tableId = new TableId("app", "demo", "employees");
+    JdbcApplyTargetSchemaInspector.TargetTableMetadata metadata =
+        new JdbcApplyTargetSchemaInspector.TargetTableMetadata(
+            tableId,
+            List.of(
+                targetColumn("id", "bigint", NeutralColumnType.INTEGER, true, 1),
+                targetColumn("manager_id", "bigint", NeutralColumnType.INTEGER, false, 0),
+                targetColumn("name", "text", NeutralColumnType.STRING, false, 0)));
+
+    ChangeEvent e1 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", 1L),
+            null,
+            orderedMap("id", 1L, "manager_id", null, "name", "Boss"),
+            new OpaqueSourcePosition("pos:1"),
+            "tx-1",
+            null);
+    ChangeEvent e2 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", 2L),
+            null,
+            orderedMap("id", 2L, "manager_id", 1L, "name", "Worker"),
+            new OpaqueSourcePosition("pos:2"),
+            "tx-1",
+            null);
+    ChangeEvent e3 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", 1L),
+            null,
+            orderedMap("id", 1L, "manager_id", 2L, "name", "Boss Renamed"),
+            new OpaqueSourcePosition("pos:3"),
+            "tx-1",
+            null);
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:order-preserving-split",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(metadata))) {
+      sink.appendEvents(List.of(e1, e2, e3));
+    }
+
+    org.mockito.InOrder inOrder = org.mockito.Mockito.inOrder(statement);
+    // Batch 1: parent id=1 precedes child id=2.
+    inOrder.verify(statement).setLong(1, 1L);
+    inOrder.verify(statement).setString(3, "Boss");
+    inOrder.verify(statement).addBatch();
+    inOrder.verify(statement).setLong(1, 2L);
+    inOrder.verify(statement).setLong(2, 1L);
+    inOrder.verify(statement).setString(3, "Worker");
+    inOrder.verify(statement).addBatch();
+    inOrder.verify(statement).executeBatch();
+    // Batch 2: reoccurring id=1 runs in its own subsequent batch after id=2 exists.
+    inOrder.verify(statement).setLong(1, 1L);
+    inOrder.verify(statement).setLong(2, 2L);
+    inOrder.verify(statement).setString(3, "Boss Renamed");
+    inOrder.verify(statement).addBatch();
+    inOrder.verify(statement).executeBatch();
+  }
+
+  @Test
+  void acceptsScaleEquivalentDecimalAfterRowPrimaryKeyAndRejectsMismatchedKey() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(statement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenReturn(new int[] {1});
+
+    TableId tableId = new TableId("app", "demo", "prices");
+    JdbcApplyTargetSchemaInspector.TargetTableMetadata metadata =
+        new JdbcApplyTargetSchemaInspector.TargetTableMetadata(
+            tableId,
+            List.of(
+                targetColumn("id", "numeric", NeutralColumnType.DECIMAL, true, 1),
+                targetColumn("status", "text", NeutralColumnType.STRING, false, 0)));
+
+    ChangeEvent scaleOnlyEvent =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", new BigDecimal("1.0")),
+            null,
+            orderedMap("id", new BigDecimal("1.00"), "status", "UPDATED"),
+            new OpaqueSourcePosition("pos:scale"),
+            "tx-scale",
+            null);
+    ChangeEvent mismatchedEvent =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            Map.of("id", new BigDecimal("1.0")),
+            null,
+            orderedMap("id", new BigDecimal("2.0"), "status", "BAD"),
+            new OpaqueSourcePosition("pos:bad"),
+            "tx-bad",
+            null);
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:scale-pk-match",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(metadata))) {
+      sink.appendEvents(List.of(scaleOnlyEvent));
+      verify(statement, times(1)).addBatch();
+      verify(statement, times(1)).executeBatch();
+
+      assertThatThrownBy(() -> sink.appendEvents(List.of(mismatchedEvent)))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("afterRow primary key does not match event.primaryKey");
+    }
+  }
+
+  @Test
+  void doesNotCollideDistinctLargeLongPrimaryKeysWhenCoercedToDecimalTarget() throws Exception {
+    Connection connection = mockBatchCapableConnection();
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(connection.getAutoCommit()).thenReturn(true);
+    when(statement.getConnection()).thenReturn(connection);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+    when(statement.executeBatch()).thenReturn(new int[] {1, 1, 1});
+
+    TableId tableId = new TableId("app", "demo", "big_ids");
+    JdbcApplyTargetSchemaInspector.TargetTableMetadata metadata =
+        new JdbcApplyTargetSchemaInspector.TargetTableMetadata(
+            tableId,
+            List.of(
+                targetColumn("id", "numeric(20,0)", NeutralColumnType.DECIMAL, true, 1),
+                targetColumn("label", "text", NeutralColumnType.STRING, false, 0)));
+
+    long k1 = 9_007_199_254_740_992L;
+    long k2 = 9_007_199_254_740_993L;
+    long k3 = Long.MAX_VALUE;
+    ChangeEvent e1 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", k1),
+            null,
+            orderedMap("id", k1, "label", "two-to-53"),
+            new OpaqueSourcePosition("pos:1"),
+            "tx-1",
+            null);
+    ChangeEvent e2 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", k2),
+            null,
+            orderedMap("id", k2, "label", "two-to-53-plus-1"),
+            new OpaqueSourcePosition("pos:2"),
+            "tx-2",
+            null);
+    ChangeEvent e3 =
+        ChangeEventTestFixtures.fromRowMaps(
+            tableId,
+            OperationType.INSERT,
+            CaptureOrigin.LOG,
+            Map.of("id", k3),
+            null,
+            orderedMap("id", k3, "label", "long-max"),
+            new OpaqueSourcePosition("pos:3"),
+            "tx-3",
+            null);
+
+    try (JdbcApplyChangeEventSink sink =
+        new JdbcApplyChangeEventSink(
+            JdbcApplyTargetDialect.POSTGRES,
+            "org.h2.Driver",
+            "jdbc:h2:mem:bigint-to-decimal-pk",
+            () -> connection,
+            TargetTableResolver.identity(),
+            staticTargetSchema(metadata))) {
+      sink.appendEvents(List.of(e1, e2, e3));
+    }
+
+    verify(statement, times(3)).addBatch();
+    verify(statement, times(1)).executeBatch();
+    verify(statement).setBigDecimal(1, new BigDecimal("9007199254740992"));
+    verify(statement).setBigDecimal(1, new BigDecimal("9007199254740993"));
+    verify(statement).setBigDecimal(1, new BigDecimal("9223372036854775807"));
   }
 
   private static JdbcApplyTargetSchemaInspector.TargetTableMetadata compositePkAccountsTargetMetadata(

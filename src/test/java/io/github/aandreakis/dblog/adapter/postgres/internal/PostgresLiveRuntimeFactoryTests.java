@@ -361,6 +361,255 @@ class PostgresLiveRuntimeFactoryTests {
     }
   }
 
+  @Test
+  void autoDerivedPublicationAndSlotNamesRespect63ByteLimitAvoidCollisionsAndStayConsistent()
+      throws Exception {
+    String prefix = "company_region_prod_analytics_cluster_primary_orders_shard_";
+    String longSourceA = prefix + "001_alpha_suffix";
+    String longSourceB = prefix + "002_beta_suffix";
+    String boundary59 = "a".repeat(59);
+    String boundary60 = "b".repeat(60);
+    String shortSource = "sourceA";
+
+    TableSchema schema =
+        TableSchema.create(
+            new io.github.aandreakis.dblog.core.model.TableId("appdb", "public", "customers"),
+            List.of(new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false)),
+            Instant.parse("2026-04-11T00:00:00Z"));
+
+    RelationalSourceConfig shortConfig =
+        new RelationalSourceConfig(
+            shortSource,
+            "jdbc:postgresql://127.0.0.1:5432/appdb",
+            "postgres",
+            "secret",
+            "appdb",
+            List.of("public.customers"),
+            Map.of(),
+            false);
+    PostgresReplicationResourcesRequest shortPreflight =
+        PostgresReplicationResourcesRequestFactory.build(shortConfig, List.of(schema));
+    assertThat(shortPreflight.publication().publicationName()).isEqualTo("pub_sourcea");
+    assertThat(shortPreflight.slot().slotName()).isEqualTo("slot_sourcea");
+
+    for (String sourceId : List.of(boundary59, boundary60, longSourceA, longSourceB)) {
+      RelationalSourceConfig config =
+          new RelationalSourceConfig(
+              sourceId,
+              "jdbc:postgresql://127.0.0.1:5432/appdb",
+              "postgres",
+              "secret",
+              "appdb",
+              List.of("public.customers"),
+              Map.of(),
+              false);
+      PostgresReplicationResourcesRequest preflightRequest =
+          PostgresReplicationResourcesRequestFactory.build(config, List.of(schema));
+      String pubName = preflightRequest.publication().publicationName();
+      String slotName = preflightRequest.slot().slotName();
+
+      assertThat(pubName)
+          .startsWith("pub_")
+          .matches("[a-z0-9_]+");
+      assertThat(pubName.getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+          .isLessThanOrEqualTo(63);
+      assertThat(slotName)
+          .startsWith("slot_")
+          .matches("[a-z0-9_]+");
+      assertThat(slotName.getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+          .isLessThanOrEqualTo(63);
+
+      // Runtime factory must derive the exact same publication and slot names as preflight.
+      AtomicReference<PostgresPgoutputStreamRequest> capturedStreamRequest = new AtomicReference<>();
+      PostgresLiveRuntimeFactory factory =
+          factoryCapturingStreamRequest(capturedStreamRequest, new FakePostgresVisibilityProbe());
+      try (H2RuntimeStateStore stateStore =
+              new H2RuntimeStateStore(tempDir.resolve("pg-name-" + sourceId.hashCode()));
+          Connection sqlConnection =
+              DriverManager.getConnection(
+                  "jdbc:h2:mem:pg_name_" + Math.abs(sourceId.hashCode()) + ";DB_CLOSE_DELAY=-1")) {
+        var opened =
+            factory.open(
+                config,
+                sqlConnection,
+                mock(Connection.class),
+                List.of(schema),
+                new JdbcPostgresChunkReader(),
+                new JdbcPostgresWatermarkTableHelper(),
+                new JdbcPostgresHeartbeatTableHelper(),
+                new PostgresSourceCheckpointStore(stateStore),
+                NoopTap.INSTANCE);
+        assertThat(capturedStreamRequest.get().publicationName()).isEqualTo(pubName);
+        assertThat(capturedStreamRequest.get().slotName()).isEqualTo(slotName);
+        opened.runtime().close();
+      }
+    }
+
+    // Distinct long sourceIds sharing a 59-char prefix must produce distinct truncated names.
+    PostgresReplicationResourcesRequest reqA =
+        PostgresReplicationResourcesRequestFactory.build(
+            new RelationalSourceConfig(
+                longSourceA,
+                "jdbc:postgresql://127.0.0.1:5432/appdb",
+                "postgres",
+                "secret",
+                "appdb",
+                List.of("public.customers"),
+                Map.of(),
+                false),
+            List.of(schema));
+    PostgresReplicationResourcesRequest reqB =
+        PostgresReplicationResourcesRequestFactory.build(
+            new RelationalSourceConfig(
+                longSourceB,
+                "jdbc:postgresql://127.0.0.1:5432/appdb",
+                "postgres",
+                "secret",
+                "appdb",
+                List.of("public.customers"),
+                Map.of(),
+                false),
+            List.of(schema));
+    assertThat(reqA.publication().publicationName())
+        .isNotEqualTo(reqB.publication().publicationName());
+    assertThat(reqA.slot().slotName()).isNotEqualTo(reqB.slot().slotName());
+  }
+
+  @Test
+  void autoDerivedPublicationAndSlotNamesAvoidCollisionsForShortPunctuatedAndUnicodeSourceIds() {
+    TableSchema schema =
+        TableSchema.create(
+            new io.github.aandreakis.dblog.core.model.TableId("appdb", "public", "customers"),
+            List.of(new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false)),
+            Instant.parse("2026-04-11T00:00:00Z"));
+
+    List<String> distinctSources =
+        List.of("prod-east", "prod.east", "prod_east", "\u03b1\u03b2\u03b3", "\u65e5\u672c\u8a9e", "a-".repeat(40));
+    java.util.Set<String> derivedPubs = new java.util.HashSet<>();
+    java.util.Set<String> derivedSlots = new java.util.HashSet<>();
+    for (String sourceId : distinctSources) {
+      PostgresReplicationResourcesRequest req =
+          PostgresReplicationResourcesRequestFactory.build(
+              new RelationalSourceConfig(
+                  sourceId,
+                  "jdbc:postgresql://127.0.0.1:5432/appdb",
+                  "postgres",
+                  "secret",
+                  "appdb",
+                  List.of("public.customers"),
+                  Map.of(),
+                  false),
+              List.of(schema));
+      String pubName = req.publication().publicationName();
+      String slotName = req.slot().slotName();
+      assertThat(pubName).startsWith("pub_").matches("[a-z0-9_]+");
+      assertThat(pubName.getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+          .isLessThanOrEqualTo(63);
+      assertThat(slotName).startsWith("slot_").matches("[a-z0-9_]+");
+      assertThat(slotName.getBytes(java.nio.charset.StandardCharsets.UTF_8).length)
+          .isLessThanOrEqualTo(63);
+      assertThat(derivedPubs.add(pubName))
+          .as("publication name must not collide for sourceId=%s (%s)", sourceId, pubName)
+          .isTrue();
+      assertThat(derivedSlots.add(slotName))
+          .as("slot name must not collide for sourceId=%s (%s)", sourceId, slotName)
+          .isTrue();
+    }
+  }
+
+  private static PostgresLiveRuntimeFactory factoryCapturingStreamRequest(
+      AtomicReference<PostgresPgoutputStreamRequest> capturedRequest,
+      FakePostgresVisibilityProbe probe) {
+    return new PostgresLiveRuntimeFactory(
+        (connection, request) -> {
+          capturedRequest.set(request);
+          return new PostgresPgoutputStream() {
+            @Override
+            public java.util.Optional<java.nio.ByteBuffer> readPending() {
+              return java.util.Optional.empty();
+            }
+
+            @Override
+            public java.util.Optional<PostgresLsn> lastReceiveLsn() {
+              return java.util.Optional.empty();
+            }
+
+            @Override
+            public void setAppliedLsn(PostgresLsn lsn) {}
+
+            @Override
+            public void setFlushedLsn(PostgresLsn lsn) {}
+
+            @Override
+            public void forceUpdateStatus() {}
+
+            @Override
+            public void close() {}
+          };
+        },
+        new PostgresReplicationResourcesPreflight(
+            new PostgresPublicationManager() {
+              @Override
+              public java.util.Optional<PostgresPublicationState> readPublication(
+                  java.sql.Connection c, String d, String p) {
+                return java.util.Optional.empty();
+              }
+
+              @Override
+              public PostgresPublicationState ensurePublication(
+                  java.sql.Connection c, PostgresPublicationConfig cfg) {
+                return new PostgresPublicationState(
+                    cfg.databaseName(),
+                    cfg.publicationName(),
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
+                    false,
+                    false,
+                    cfg.capturedTables().stream()
+                        .map(t -> new PostgresPublicationTableState(t, false, false))
+                        .toList());
+              }
+            },
+            new PostgresReplicationSlotManager() {
+              @Override
+              public java.util.Optional<PostgresReplicationSlotState> readSlot(
+                  java.sql.Connection c, String s) {
+                return java.util.Optional.empty();
+              }
+
+              @Override
+              public PostgresReplicationSlotState ensureLogicalSlot(
+                  java.sql.Connection c, PostgresReplicationSlotConfig cfg) {
+                return new PostgresReplicationSlotState(
+                    cfg.slotName(),
+                    "logical",
+                    cfg.databaseName(),
+                    cfg.pluginName(),
+                    cfg.temporary(),
+                    false,
+                    cfg.twoPhase(),
+                    cfg.failover(),
+                    java.util.Optional.of(PostgresLsn.parse("0/10")),
+                    java.util.Optional.empty(),
+                    "",
+                    "");
+              }
+            }),
+        new JdbcPostgresReplicaIdentityInspector() {
+          @Override
+          public java.util.Optional<PostgresReplicaIdentityState> readReplicaIdentity(
+              java.sql.Connection c, io.github.aandreakis.dblog.core.model.TableId t) {
+            return java.util.Optional.of(
+                new PostgresReplicaIdentityState(t, PostgresReplicaIdentity.FULL));
+          }
+        },
+        new PostgresReplicaIdentityPolicy(),
+        probe);
+  }
+
   private static io.github.aandreakis.dblog.adapter.api.OpenedSourceRuntime<?> open(
       PostgresLiveRuntimeFactory factory,
       Connection sqlConnection,

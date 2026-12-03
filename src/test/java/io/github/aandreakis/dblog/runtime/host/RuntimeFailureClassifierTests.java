@@ -2,14 +2,18 @@ package io.github.aandreakis.dblog.runtime.host;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.aandreakis.dblog.adapter.api.ProtocolDriftException;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.sink.jdbc.TargetApplyContractException;
 import io.github.aandreakis.dblog.sink.jdbc.TargetApplyFailure;
 import io.github.aandreakis.dblog.sink.jdbc.TargetApplyFailureType;
 import java.net.ConnectException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientConnectionException;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -154,6 +158,81 @@ class RuntimeFailureClassifierTests {
 
     assertThat(RuntimeFailureClassifier.classifySink(failure))
         .isEqualTo(RuntimeFailureDisposition.RETRYABLE_AVAILABILITY);
+  }
+
+  @Test
+  void classifiesPostgresRestartShutdownConnectionLimitAndDeadlockSqlStatesAsRetryable() {
+    List<SQLException> transientFailures =
+        List.of(
+            new SQLException("FATAL: terminating connection due to administrator command", "57P01"),
+            new SQLException("FATAL: terminating connection due to crash shutdown", "57P02"),
+            new SQLException("FATAL: the database system is starting up", "57P03"),
+            new SQLException("FATAL: sorry, too many clients already", "53300"),
+            new SQLException("ERROR: deadlock detected", "40P01"),
+            new SQLException("ERROR: could not serialize access due to concurrent update", "40001"),
+            new SQLTransactionRollbackException("Deadlock found when trying to get lock"));
+
+    for (SQLException failure : transientFailures) {
+      assertThat(RuntimeFailureClassifier.classifySource(failure))
+          .as("source disposition for SQLState=%s msg=%s", failure.getSQLState(), failure.getMessage())
+          .isEqualTo(RuntimeFailureDisposition.RETRYABLE_AVAILABILITY);
+      assertThat(RuntimeFailureClassifier.classifySink(failure))
+          .as("sink disposition for SQLState=%s msg=%s", failure.getSQLState(), failure.getMessage())
+          .isEqualTo(RuntimeFailureDisposition.RETRYABLE_AVAILABILITY);
+    }
+  }
+
+  @Test
+  void hardContractSqlStateStillWinsWhenChainedWithTransientRestartSqlState() {
+    SQLException outer =
+        new SQLException(
+            "FATAL: terminating connection due to administrator command",
+            "57P01",
+            new SQLException("permission denied for relation widgets", "42501"));
+
+    assertThat(RuntimeFailureClassifier.classifySource(outer))
+        .isEqualTo(RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH);
+  }
+
+  @Test
+  void traversesNonSqlIntermediariesInsideSqlExceptionCauseChains() {
+    SQLException wrappedUnknownHost =
+        new SQLException(
+            "reopen failed",
+            new RuntimeException("connect failed", new UnknownHostException("db.internal")));
+    assertThat(RuntimeFailureClassifier.classifySource(wrappedUnknownHost))
+        .as("SQLException -> RuntimeException -> UnknownHostException must be retryable")
+        .isEqualTo(RuntimeFailureDisposition.RETRYABLE_AVAILABILITY);
+
+    SQLException wrappedSocketTimeout =
+        new SQLException("reopen failed", new SocketTimeoutException("read timed out"));
+    assertThat(RuntimeFailureClassifier.classifySource(wrappedSocketTimeout))
+        .as("SQLException -> SocketTimeoutException must be retryable")
+        .isEqualTo(RuntimeFailureDisposition.RETRYABLE_AVAILABILITY);
+
+    SQLException wrappedHardSqlStateThroughRuntime =
+        new SQLException(
+            "restart",
+            "57P01",
+            new IllegalStateException("wrapper", new SQLException("forbidden", "42501")));
+    assertThat(RuntimeFailureClassifier.classifySource(wrappedHardSqlStateThroughRuntime))
+        .as("hard SQLState behind non-SQL intermediary must still win over retryable outer SQLState")
+        .isEqualTo(RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH);
+
+    SQLException wrappedProtocolDrift =
+        new SQLException(
+            "connection reset", "08006", new ProtocolDriftException("unexpected wire frame"));
+    assertThat(RuntimeFailureClassifier.classifySource(wrappedProtocolDrift))
+        .as("ProtocolDriftException inside retryable SQLException must fail hard")
+        .isEqualTo(RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH);
+
+    SQLException interruptedWithSuppressedRetryable =
+        new SQLException("interrupted while waiting to retry", new InterruptedException());
+    interruptedWithSuppressedRetryable.addSuppressed(
+        new SQLException("connection reset", "08006"));
+    assertThat(RuntimeFailureClassifier.classifySource(interruptedWithSuppressedRetryable))
+        .as("suppressed retryable exception on interrupt must not override hard classification")
+        .isEqualTo(RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH);
   }
 
   private static TargetApplyFailure targetApplyFailure() {

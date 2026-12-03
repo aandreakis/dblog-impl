@@ -103,6 +103,77 @@ class JdbcPostgresSourceSchemaInspectorTests {
         .hasMessageContaining("public.timed_widgets");
   }
 
+  @Test
+  void capturedTableColumnsSqlReadsPrimaryKeyOrdinalsFromPgIndexForSelectOnlyRoles() {
+    String sql = PostgresSql.capturedTableColumnsSql();
+
+    assertThat(sql)
+        .contains("pg_catalog.pg_index")
+        .contains("indisprimary")
+        .contains("indnkeyatts")
+        .doesNotContain("information_schema.table_constraints")
+        .doesNotContain("information_schema.key_column_usage");
+  }
+
+  @Test
+  void capturedTableColumnsSqlProjectsGeneratedColumnFlagForInspectorEnforcement() {
+    String sql = PostgresSql.capturedTableColumnsSql();
+
+    assertThat(sql)
+        .contains("a.attnum > 0")
+        .contains("NOT a.attisdropped")
+        .contains("a.attgenerated <> '' AS generated_column")
+        .doesNotContain("a.attgenerated = ''");
+  }
+
+  @Test
+  void rejectsGeneratedColumnInsideCompositePrimaryKeyWhileSkippingNonPrimaryKeyGeneratedColumns()
+      throws Exception {
+    ResultSet pkGeneratedResultSet = mock(ResultSet.class);
+    when(pkGeneratedResultSet.next()).thenReturn(true, true, true, false);
+    when(pkGeneratedResultSet.getString("column_name"))
+        .thenReturn("tenant", "generated_id", "label");
+    when(pkGeneratedResultSet.getString("source_type")).thenReturn("bigint", "bigint", "text");
+    when(pkGeneratedResultSet.getString("type_name")).thenReturn("int8", "int8", "text");
+    when(pkGeneratedResultSet.getString("type_kind")).thenReturn("b", "b", "b");
+    when(pkGeneratedResultSet.getInt("primary_key_ordinal")).thenReturn(1, 2, 0);
+    when(pkGeneratedResultSet.getBoolean("nullable")).thenReturn(false, false, true);
+    when(pkGeneratedResultSet.getBoolean("generated_column")).thenReturn(false, true, false);
+
+    JdbcPostgresSourceSchemaInspector inspector = new JdbcPostgresSourceSchemaInspector();
+
+    assertThatThrownBy(
+            () ->
+                inspector.readTableSchema(
+                    connectionReturning(pkGeneratedResultSet),
+                    new TableId("appdb", "public", "composite_gen")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("generated")
+        .hasMessageContaining("generated_id")
+        .hasMessageContaining("primary key");
+
+    ResultSet nonPkGeneratedResultSet = mock(ResultSet.class);
+    when(nonPkGeneratedResultSet.next()).thenReturn(true, true, true, false);
+    when(nonPkGeneratedResultSet.getString("column_name"))
+        .thenReturn("id", "computed_total", "label");
+    when(nonPkGeneratedResultSet.getString("source_type")).thenReturn("bigint", "bigint", "text");
+    when(nonPkGeneratedResultSet.getString("type_name")).thenReturn("int8", "int8", "text");
+    when(nonPkGeneratedResultSet.getString("type_kind")).thenReturn("b", "b", "b");
+    when(nonPkGeneratedResultSet.getInt("primary_key_ordinal")).thenReturn(1, 0, 0);
+    when(nonPkGeneratedResultSet.getBoolean("nullable")).thenReturn(false, true, true);
+    when(nonPkGeneratedResultSet.getBoolean("generated_column")).thenReturn(false, true, false);
+
+    var schema =
+        inspector.readTableSchema(
+            connectionReturning(nonPkGeneratedResultSet),
+            new TableId("appdb", "public", "non_pk_gen"));
+    assertThat(schema).isNotNull();
+    assertThat(schema.columns())
+        .extracting(io.github.aandreakis.dblog.core.schema.ColumnDefinition::name)
+        .containsExactly("id", "label");
+    assertThat(schema.primaryKeyColumns()).containsExactly("id");
+  }
+
   private static Connection connectionReturning(ResultSet resultSet) throws Exception {
     PreparedStatement statement = mock(PreparedStatement.class);
     when(statement.executeQuery()).thenReturn(resultSet);

@@ -20,6 +20,7 @@ import io.github.aandreakis.dblog.core.request.DumpRequest;
 import io.github.aandreakis.dblog.core.request.DumpScope;
 import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
+import io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability;
 import io.github.aandreakis.dblog.runtime.observer.RuntimeLoopObserver;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
@@ -55,6 +56,7 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
   private final ControlPlaneEventStore eventStore;
   private final MeterRegistry meterRegistry;
   private final String measurementAdapterTag;
+  private final DbLogRuntimeObservability observability;
   private final AtomicBoolean closed = new AtomicBoolean(false);
 
   public DbLogApplication(
@@ -67,6 +69,30 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
       ControlPlaneEventStore eventStore,
       MeterRegistry meterRegistry,
       String measurementAdapterTag) {
+    this(
+        bootMode,
+        adapterLabel,
+        sourceId,
+        stateStore,
+        stack,
+        stateStoreCloseable,
+        eventStore,
+        meterRegistry,
+        measurementAdapterTag,
+        null);
+  }
+
+  public DbLogApplication(
+      String bootMode,
+      String adapterLabel,
+      String sourceId,
+      RuntimeStateStore stateStore,
+      RelationalRuntimeStack<TX> stack,
+      AutoCloseable stateStoreCloseable,
+      ControlPlaneEventStore eventStore,
+      MeterRegistry meterRegistry,
+      String measurementAdapterTag,
+      DbLogRuntimeObservability observability) {
     this.bootMode = requireNonBlank(bootMode, "bootMode");
     this.adapterLabel = requireNonBlank(adapterLabel, "adapterLabel");
     this.sourceId = requireNonBlank(sourceId, "sourceId");
@@ -76,6 +102,7 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
     this.eventStore = Objects.requireNonNull(eventStore, "eventStore");
     this.meterRegistry = meterRegistry;
     this.measurementAdapterTag = measurementAdapterTag;
+    this.observability = observability;
   }
 
   public static DbLogApplication<?> open(
@@ -174,51 +201,258 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
       MeterRegistry meterRegistry,
       ControlPlaneEventCaptureOptions eventCaptureOptions,
       Tap tap) throws Exception {
+    return open(
+        bootMode,
+        adapter,
+        config,
+        stateStore,
+        stateStoreCloseable,
+        sink,
+        chunkSize,
+        RuntimeTuningSupport.DEFAULT_TRANSACTION_WAIT_TIMEOUT,
+        meterRegistry,
+        eventCaptureOptions,
+        tap);
+  }
+
+  public static DbLogApplication<?> open(
+      String bootMode,
+      SourceAdapter adapter,
+      RelationalSourceConfig config,
+      RuntimeStateStore stateStore,
+      AutoCloseable stateStoreCloseable,
+      ChangeEventSink sink,
+      int chunkSize,
+      Duration transactionWaitTimeout,
+      MeterRegistry meterRegistry,
+      ControlPlaneEventCaptureOptions eventCaptureOptions,
+      Tap tap) throws Exception {
+    return open(
+        bootMode,
+        adapter,
+        config,
+        stateStore,
+        stateStoreCloseable,
+        sink,
+        chunkSize,
+        transactionWaitTimeout,
+        CheckpointFlushPolicy.defaults(),
+        Duration.ofSeconds(5),
+        meterRegistry,
+        null,
+        eventCaptureOptions,
+        tap);
+  }
+
+  public static DbLogApplication<?> open(
+      String bootMode,
+      SourceAdapter adapter,
+      RelationalSourceConfig config,
+      RuntimeStateStore stateStore,
+      AutoCloseable stateStoreCloseable,
+      ChangeEventSink sink,
+      int chunkSize,
+      Duration transactionWaitTimeout,
+      CheckpointFlushPolicy checkpointFlushPolicy,
+      Duration heartbeatInterval,
+      MeterRegistry meterRegistry,
+      DbLogRuntimeObservability observability,
+      ControlPlaneEventCaptureOptions eventCaptureOptions,
+      Tap tap) throws Exception {
+    Duration effectiveTransactionWaitTimeout =
+        transactionWaitTimeout == null
+            ? RuntimeTuningSupport.DEFAULT_TRANSACTION_WAIT_TIMEOUT
+            : transactionWaitTimeout;
+    return open(
+        bootMode,
+        adapter,
+        config,
+        stateStore,
+        stateStoreCloseable,
+        sink,
+        chunkSize,
+        effectiveTransactionWaitTimeout,
+        RuntimeTuningSupport.defaultMaxWindowDurationFor(effectiveTransactionWaitTimeout),
+        RuntimeTuningSupport.DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS,
+        checkpointFlushPolicy,
+        heartbeatInterval,
+        meterRegistry,
+        observability,
+        eventCaptureOptions,
+        tap);
+  }
+
+  public static DbLogApplication<?> open(
+      String bootMode,
+      SourceAdapter adapter,
+      RelationalSourceConfig config,
+      RuntimeStateStore stateStore,
+      AutoCloseable stateStoreCloseable,
+      ChangeEventSink sink,
+      int chunkSize,
+      Duration transactionWaitTimeout,
+      Duration maxWindowDuration,
+      int maxConsecutiveWindowTimeouts,
+      CheckpointFlushPolicy checkpointFlushPolicy,
+      Duration heartbeatInterval,
+      MeterRegistry meterRegistry,
+      DbLogRuntimeObservability observability,
+      ControlPlaneEventCaptureOptions eventCaptureOptions,
+      Tap tap) throws Exception {
     Objects.requireNonNull(adapter, "adapter");
     Objects.requireNonNull(config, "config");
     Objects.requireNonNull(stateStore, "stateStore");
     Objects.requireNonNull(sink, "sink");
     Objects.requireNonNull(tap, "tap");
+    Duration effectiveTransactionWaitTimeout =
+        transactionWaitTimeout == null
+            ? RuntimeTuningSupport.DEFAULT_TRANSACTION_WAIT_TIMEOUT
+            : transactionWaitTimeout;
+    Duration effectiveMaxWindowDuration =
+        maxWindowDuration == null
+            ? RuntimeTuningSupport.defaultMaxWindowDurationFor(effectiveTransactionWaitTimeout)
+            : maxWindowDuration;
+    CheckpointFlushPolicy effectiveCheckpointPolicy =
+        checkpointFlushPolicy == null ? CheckpointFlushPolicy.defaults() : checkpointFlushPolicy;
+    Duration effectiveHeartbeatInterval =
+        heartbeatInterval == null ? Duration.ofSeconds(5) : heartbeatInterval;
     ControlPlaneEventCaptureOptions options =
         eventCaptureOptions == null
             ? ControlPlaneEventCaptureOptions.defaults()
             : eventCaptureOptions;
     ControlPlaneEventStore eventStore = controlPlaneEventStore(options);
-    RelationalRuntimeBootstrap bootstrap = new RelationalRuntimeBootstrap();
-    RelationalRuntimeBootstrap.BootstrappedSession bootstrapped =
-        bootstrap.open(
-            new RelationalRuntimeBootstrap.BootstrapRequest(
-                adapter,
-                config,
-                stateStore,
-                options.enabled() ? new RecordingChangeEventSink(sink, eventStore) : sink,
-                meterRegistry,
-                tap));
-    @SuppressWarnings("unchecked")
-    RelationalRuntimeStack<SourceTransaction<?>> stack =
-        (RelationalRuntimeStack<SourceTransaction<?>>)
-            RelationalRuntimeAssembly.forBootstrappedSession(
-                bootstrapped,
-                stateStore,
-                adapter.key(),
-                config.sourceId(),
-                chunkSize,
-                java.time.Duration.ofSeconds(1),
-                java.time.Duration.ofMillis(1),
-                CheckpointFlushPolicy.defaults(),
-                RuntimeLoopObserver.noop(),
-                meterRegistry,
-                tap);
-    return new DbLogApplication<>(
-        bootMode,
-        adapter.displayName(),
-        config.sourceId(),
-        stateStore,
-        stack,
-        stateStoreCloseable,
-        eventStore,
-        meterRegistry,
-        adapter.key());
+    RelationalRuntimeBootstrap.BootstrappedSession bootstrapped = null;
+    try {
+      if (observability != null) {
+        observability.runtimeStarted(bootMode, adapter.key());
+        observability.sourceStarting();
+      }
+      RelationalRuntimeBootstrap bootstrap = new RelationalRuntimeBootstrap();
+      bootstrapped =
+          bootstrap.open(
+              new RelationalRuntimeBootstrap.BootstrapRequest(
+                  adapter,
+                  config,
+                  stateStore,
+                  options.enabled() ? new RecordingChangeEventSink(sink, eventStore) : sink,
+                  meterRegistry,
+                  observability,
+                  tap));
+      RuntimeLoopObserver<SourceTransaction<?>> loopObserver =
+          runtimeLoopObserver(observability, adapter.key(), meterRegistry);
+      @SuppressWarnings("unchecked")
+      RelationalRuntimeStack<SourceTransaction<?>> stack =
+          (RelationalRuntimeStack<SourceTransaction<?>>)
+              RelationalRuntimeAssembly.forBootstrappedSession(
+                  bootstrapped,
+                  stateStore,
+                  adapter.key(),
+                  config.sourceId(),
+                  chunkSize,
+                  effectiveTransactionWaitTimeout,
+                  effectiveMaxWindowDuration,
+                  java.time.Duration.ofMillis(1),
+                  effectiveCheckpointPolicy,
+                  effectiveHeartbeatInterval,
+                  maxConsecutiveWindowTimeouts,
+                  loopObserver,
+                  meterRegistry,
+                  tap);
+      if (observability != null) {
+        if (bootstrapped.loadedCheckpointDisplayValue() != null) {
+          observability.sourceCheckpointLoaded(bootstrapped.loadedCheckpointDisplayValue());
+        }
+        if (stack.session().runtime() instanceof RuntimeStatusInspectable inspectable) {
+          observability.sourceFlowControlProvider(inspectable::sourceFlowControlSnapshot);
+        }
+        observability.sourceUp();
+        observability.requestSubmissionAvailable();
+      }
+      return new DbLogApplication<>(
+          bootMode,
+          adapter.displayName(),
+          config.sourceId(),
+          stateStore,
+          stack,
+          stateStoreCloseable,
+          eventStore,
+          meterRegistry,
+          adapter.key(),
+          observability);
+    } catch (Throwable failure) {
+      if (bootstrapped != null && bootstrapped.session() != null) {
+        try {
+          bootstrapped.session().close();
+        } catch (Throwable closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      if (eventStore instanceof AutoCloseable closeable) {
+        try {
+          closeable.close();
+        } catch (Throwable closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      throw failure;
+    }
+  }
+
+  private static RuntimeLoopObserver<SourceTransaction<?>> runtimeLoopObserver(
+      DbLogRuntimeObservability observability, String adapterKey, MeterRegistry meterRegistry) {
+    if (observability == null) {
+      return RuntimeLoopObserver.noop();
+    }
+    if (meterRegistry != null) {
+      return observability.observerCurrent(adapterKey, meterRegistry);
+    }
+    return new RuntimeLoopObserver<>() {
+      @Override
+      public void onCheckpointAdvanced(
+          String stageLabel, String reason, SourceTransaction<?> transaction) {
+        observability.sourceCheckpointAdvanced(
+            transaction.checkpointPosition().displayValue(), java.time.Instant.now().toString());
+      }
+
+      @Override
+      public void onEventSinkAppendSucceeded(
+          String stageLabel,
+          java.time.Instant sourceCommitTimestamp,
+          int eventCount,
+          long appendNanos) {
+        onEventSinkAppendSucceeded(
+            stageLabel, sourceCommitTimestamp, eventCount, appendNanos, null);
+      }
+
+      @Override
+      public void onEventSinkAppendSucceeded(
+          String stageLabel,
+          java.time.Instant sourceCommitTimestamp,
+          int eventCount,
+          long appendNanos,
+          String lastSourcePosition) {
+        if (eventCount > 0) {
+          observability.sinkUp();
+          observability.sinkApplySucceeded(
+              lastSourcePosition, java.time.Instant.now().toString());
+        }
+      }
+
+      @Override
+      public void onEventSinkAppendFailed(
+          String stageLabel,
+          java.time.Instant sourceCommitTimestamp,
+          int eventCount,
+          long appendNanos,
+          Throwable failure) {
+        if (io.github.aandreakis.dblog.sink.api.ConfiguredChangeEventSinkFactory
+            .isStopRequestedFailure(failure)) {
+          observability.sinkInactive();
+        } else {
+          observability.sinkFailed(failure);
+        }
+      }
+    };
   }
 
   public RuntimeStateStore stateStore() {
@@ -318,12 +552,16 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
   @Override
   public RuntimeStatusSnapshot snapshot() {
     if (closed.get()) {
+      String closedMessage =
+          observability != null && observability.isFailedClosed()
+              ? failedClosedSubmissionMessage(observability)
+              : "Request submission is unavailable because the DBLog application is closed.";
       return new RuntimeStatusSnapshot(
           bootMode,
           adapterLabel,
           "DOWN",
           false,
-          "Request submission is unavailable because the DBLog application is closed.",
+          closedMessage,
           sourceId,
           null,
           -1,
@@ -332,12 +570,34 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
     }
     RuntimeStatusInspectable inspectable =
         stack.session().runtime() instanceof RuntimeStatusInspectable value ? value : null;
+    String healthStatus = "UP";
+    boolean submissionAvailable = true;
+    String submissionMessage = null;
+    if (observability != null) {
+      String sourceState = observability.sourceStatus().state();
+      String sinkState = observability.sinkStatus().state();
+      DbLogRuntimeObservability.RequestSubmissionAvailability availability =
+          observability.requestSubmissionAvailability();
+      if (observability.isFailedClosed()) {
+        healthStatus = "DOWN";
+        submissionAvailable = false;
+        submissionMessage = failedClosedSubmissionMessage(observability);
+      } else {
+        if (!availability.available()) {
+          submissionAvailable = false;
+          submissionMessage = availability.message();
+        }
+        if ("RETRYING".equals(sourceState) || "RETRYING".equals(sinkState)) {
+          healthStatus = "DOWN";
+        }
+      }
+    }
     return new RuntimeStatusSnapshot(
         bootMode,
         adapterLabel,
-        "UP",
-        true,
-        null,
+        healthStatus,
+        submissionAvailable,
+        submissionMessage,
         sourceId,
         inspectable == null ? null : inspectable.lastAcknowledgedCheckpointDisplayValue(),
         inspectable == null ? -1 : inspectable.pendingTransactionCount(),
@@ -347,37 +607,70 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
             : inspectable.sourceFlowControlSnapshot());
   }
 
+  private static String failedClosedSubmissionMessage(DbLogRuntimeObservability observability) {
+    DbLogRuntimeObservability.RequestSubmissionAvailability availability =
+        observability.requestSubmissionAvailability();
+    String base =
+        availability.message() != null && !availability.message().isBlank()
+            ? availability.message()
+            : "Request submission is unavailable because the runtime failed closed.";
+    String detail = observability.lastFailureMessage();
+    if (detail == null || detail.isBlank()) {
+      detail = observability.sourceStatus().failureMessage();
+    }
+    if (detail == null || detail.isBlank()) {
+      detail = observability.sinkStatus().failureMessage();
+    }
+    if (detail != null && !detail.isBlank() && !base.contains(detail)) {
+      return base + " (" + detail + ")";
+    }
+    return base;
+  }
+
   @Override
   public void close() throws Exception {
     if (!closed.compareAndSet(false, true)) {
       return;
     }
+    // Clear interrupt status around shutdown cleanup so H2 MVStore flushes and
+    // AsyncControlPlaneEventStore.awaitIdle() complete cleanly, then restore it.
+    boolean interrupted = Thread.interrupted();
     Exception firstFailure = null;
     try {
-      stack.session().close();
-    } catch (Exception failure) {
-      firstFailure = failure;
-    }
-    if (stateStoreCloseable != null) {
       try {
-        stateStoreCloseable.close();
+        stack.session().close();
       } catch (Exception failure) {
-        if (firstFailure != null) {
-          firstFailure.addSuppressed(failure);
-        } else {
-          firstFailure = failure;
+        firstFailure = failure;
+      }
+      if (stateStoreCloseable != null) {
+        try {
+          stateStoreCloseable.close();
+        } catch (Exception failure) {
+          if (firstFailure != null) {
+            firstFailure.addSuppressed(failure);
+          } else {
+            firstFailure = failure;
+          }
         }
       }
-    }
-    if (eventStore instanceof AutoCloseable closeable) {
-      try {
-        closeable.close();
-      } catch (Exception failure) {
-        if (firstFailure != null) {
-          firstFailure.addSuppressed(failure);
-        } else {
-          firstFailure = failure;
+      if (eventStore instanceof AutoCloseable closeable) {
+        try {
+          closeable.close();
+        } catch (Exception failure) {
+          if (firstFailure != null) {
+            firstFailure.addSuppressed(failure);
+          } else {
+            firstFailure = failure;
+          }
         }
+      }
+      if (observability != null) {
+        observability.runtimeStopped(
+            bootMode, measurementAdapterTag == null ? adapterLabel : measurementAdapterTag);
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
       }
     }
     if (firstFailure != null) {

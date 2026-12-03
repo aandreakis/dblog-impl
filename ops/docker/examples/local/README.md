@@ -22,7 +22,7 @@ Windows PowerShell / CMD:
 .\gradlew.bat bootRun --args="--spring.config.additional-location=file:./PATH/TO/application.properties"
 ```
 
-Current shipped local example configs:
+Bundled local example configs:
 
 - `mysql-to-ndjson/application.properties`
 - `mysql-to-postgres/application.properties`
@@ -38,7 +38,7 @@ These host-run configs bind the control plane directly to `127.0.0.1`. The
 separate packaged Docker example still keeps host access local by publishing
 `127.0.0.1:8085` from Docker.
 
-These are intentionally example-sized and biased toward observability:
+These configs keep chunks small and enable the local control plane so runs are easy to inspect:
 
 - local control plane enabled,
 - small chunk size to make request lifecycle easier to observe,
@@ -47,7 +47,7 @@ These are intentionally example-sized and biased toward observability:
 
 The source reconnect retry covers availability failures such as short-lived
 database connection loss. Contract and correctness boundaries, including
-unsupported DDL and schema incompatibility, still fail closed by design.
+unsupported DDL and schema incompatibility, still fail closed.
 
 If you recreate the disposable Docker database fixtures from scratch, clear the
 matching `build/example-state/...` files before restarting DBLog. H2 state files

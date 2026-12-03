@@ -9,6 +9,7 @@ import io.github.aandreakis.dblog.core.model.CaptureOrigin;
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
 import io.github.aandreakis.dblog.core.model.OperationType;
+import io.github.aandreakis.dblog.core.model.PrimaryKeyHash;
 import io.github.aandreakis.dblog.core.model.RowLayout;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.reconcile.HeartbeatMetadata;
@@ -70,6 +71,7 @@ public final class PostgresTransactionStreamingSession
   private final AtomicBoolean slotFeedbackHealthy = new AtomicBoolean(true);
 
   private TransactionBuffer currentTransaction;
+  private RuntimeException invalidatedFailure;
   private boolean ownHeartbeatObserved;
 
   /**
@@ -96,6 +98,13 @@ public final class PostgresTransactionStreamingSession
 
   @Override
   public Optional<PostgresPgoutputTransaction> readPendingTransaction() throws SQLException {
+    if (invalidatedFailure != null) {
+      throw new IllegalStateException(
+          "PostgreSQL pgoutput streaming session was invalidated after an in-transaction decode"
+              + " failure and cannot continue reading without reopening from the last durable"
+              + " checkpoint",
+          invalidatedFailure);
+    }
     try {
       while (true) {
         Optional<java.nio.ByteBuffer> nextMessage = stream.readPending();
@@ -108,21 +117,29 @@ public final class PostgresTransactionStreamingSession
           return transaction;
         }
       }
-    } catch (SourceRequiresFullDumpException ex) {
-      persistSignalFailureAsSuppressed(
-          ex,
-          () -> checkpointStore.saveFullDumpRequiredSignal(sourceId, ex.tableId(), ex.getMessage()));
-      throw ex;
-    } catch (SourceSchemaUncertaintyException ex) {
-      persistSignalFailureAsSuppressed(
-          ex,
-          () -> checkpointStore.saveSchemaUncertaintySignal(sourceId, ex.tableId(), ex.getMessage()));
+    } catch (RuntimeException ex) {
+      if (currentTransaction != null) {
+        currentTransaction = null;
+        invalidatedFailure = ex;
+      }
+      if (ex instanceof SourceRequiresFullDumpException fullDumpEx) {
+        persistSignalFailureAsSuppressed(
+            fullDumpEx,
+            () ->
+                checkpointStore.saveFullDumpRequiredSignal(
+                    sourceId, fullDumpEx.tableId(), fullDumpEx.getMessage()));
+      } else if (ex instanceof SourceSchemaUncertaintyException uncertaintyEx) {
+        persistSignalFailureAsSuppressed(
+            uncertaintyEx,
+            () ->
+                checkpointStore.saveSchemaUncertaintySignal(
+                    sourceId, uncertaintyEx.tableId(), uncertaintyEx.getMessage()));
+      }
       throw ex;
     }
   }
 
-  @Override
-  public void acknowledge(PostgresPgoutputTransaction transaction) {
+  public PostgresLsn persistDurableCheckpoint(PostgresPgoutputTransaction transaction) {
     Objects.requireNonNull(transaction, "transaction");
     Optional<PostgresLsn> currentCheckpoint = checkpointStore.load(sourceId);
     boolean advancesCheckpoint =
@@ -133,6 +150,11 @@ public final class PostgresTransactionStreamingSession
     if (advancesCheckpoint) {
       checkpointStore.save(sourceId, durableCheckpoint);
     }
+    return durableCheckpoint;
+  }
+
+  public void sendSlotFeedback(PostgresLsn durableCheckpoint) {
+    Objects.requireNonNull(durableCheckpoint, "durableCheckpoint");
     try {
       stream.setAppliedLsn(durableCheckpoint);
       stream.setFlushedLsn(durableCheckpoint);
@@ -145,18 +167,23 @@ public final class PostgresTransactionStreamingSession
     } catch (SQLException feedbackFailure) {
       // Local durable checkpoint is already persisted, so crash recovery will resume correctly.
       // Persistent feedback failure is still dangerous because the server cannot release WAL
-      // segments until it hears from us; log on transition so operators see the first signal
+      // segments until it hears from us. Log on transition so operators see the first signal
       // without spamming per transaction.
       if (slotFeedbackHealthy.compareAndSet(true, false)) {
         log.warn(
-            "PostgreSQL replication slot feedback failed sourceId={} lsn={}; "
-                + "durable checkpoint is persisted but slot WAL may accumulate on the server "
+            "PostgreSQL replication slot feedback failed sourceId={} lsn={}. "
+                + "Durable checkpoint is persisted, but slot WAL may accumulate on the server "
                 + "until feedback recovers",
             sourceId,
             durableCheckpoint.displayValue(),
             feedbackFailure);
       }
     }
+  }
+
+  @Override
+  public void acknowledge(PostgresPgoutputTransaction transaction) {
+    sendSlotFeedback(persistDurableCheckpoint(transaction));
   }
 
   @Override
@@ -174,6 +201,32 @@ public final class PostgresTransactionStreamingSession
   @Override
   public SourceFlowControlSnapshot sourceFlowControlSnapshot() {
     return SourceFlowControlSnapshot.directPoll();
+  }
+
+  /**
+   * Sends a best-effort replication StandbyStatusUpdate keepalive re-confirming only the already
+   * acknowledged applied and flush LSNs. Never advances confirmed flush LSN ahead of uncommitted
+   * events and never reads from the replication stream.
+   *
+   * @return {@code true} if the status update succeeded, {@code false} if sending failed
+   */
+  public boolean sendKeepaliveStatus() {
+    try {
+      stream.forceUpdateStatus();
+      if (slotFeedbackHealthy.compareAndSet(false, true)) {
+        log.info("PostgreSQL replication slot keepalive recovered sourceId={}", sourceId);
+      }
+      return true;
+    } catch (SQLException keepaliveFailure) {
+      if (slotFeedbackHealthy.compareAndSet(true, false)) {
+        log.warn(
+            "PostgreSQL replication slot keepalive failed sourceId={}; "
+                + "walsender connection may time out until feedback recovers",
+            sourceId,
+            keepaliveFailure);
+      }
+      return false;
+    }
   }
 
   @Override
@@ -266,15 +319,15 @@ public final class PostgresTransactionStreamingSession
   private Optional<ChangeEvent> decodeInsert(PostgresPgoutputDecoder.InsertMessage insertMessage) {
     RelationContext context = requireRelation(insertMessage.relationId());
     if (context.kind() == RelationKind.WATERMARK) {
-      return decodeWatermark(context, insertMessage.newTuple(), null);
+      return decodeWatermark(context, insertMessage.newTuple(), null, true);
     }
     if (context.kind() == RelationKind.HEARTBEAT) {
-      return decodeHeartbeat(context, insertMessage.newTuple(), null);
+      return decodeHeartbeat(context, insertMessage.newTuple(), null, true);
     }
     if (context.kind() == RelationKind.IGNORED) {
       return Optional.empty();
     }
-    ImmutableRowImage afterRow = decodeUserTuple(context, insertMessage.newTuple());
+    ImmutableRowImage afterRow = decodeUserTuple(context, insertMessage.newTuple(), null);
     ImmutableRowImage primaryKey = context.schema().primaryKeyRow(afterRow);
     return Optional.of(
         new ChangeEvent(
@@ -293,10 +346,10 @@ public final class PostgresTransactionStreamingSession
   private Optional<ChangeEvent> decodeUpdate(PostgresPgoutputDecoder.UpdateMessage updateMessage) {
     RelationContext context = requireRelation(updateMessage.relationId());
     if (context.kind() == RelationKind.WATERMARK) {
-      return decodeWatermark(context, updateMessage.newTuple(), updateMessage.oldTuple());
+      return decodeWatermark(context, updateMessage.newTuple(), updateMessage.oldTuple(), false);
     }
     if (context.kind() == RelationKind.HEARTBEAT) {
-      return decodeHeartbeat(context, updateMessage.newTuple(), updateMessage.oldTuple());
+      return decodeHeartbeat(context, updateMessage.newTuple(), updateMessage.oldTuple(), false);
     }
     if (context.kind() == RelationKind.IGNORED) {
       return Optional.empty();
@@ -305,11 +358,17 @@ public final class PostgresTransactionStreamingSession
       throw SourceRequiresFullDumpException.forTable(
           context.tableId(), oldTupleRequiresFullDumpReason(context.tableId(), "UPDATE"));
     }
-    ImmutableRowImage beforeRow = decodeUserTuple(context, updateMessage.oldTuple());
-    ImmutableRowImage afterRow = decodeUserTuple(context, updateMessage.newTuple());
+    ImmutableRowImage beforeRow = decodeUserTuple(context, updateMessage.oldTuple(), null);
+    ImmutableRowImage afterRow = decodeUserTuple(context, updateMessage.newTuple(), beforeRow);
     ImmutableRowImage beforePrimaryKey = context.schema().primaryKeyRow(beforeRow);
     ImmutableRowImage afterPrimaryKey = context.schema().primaryKeyRow(afterRow);
-    if (!beforePrimaryKey.equals(afterPrimaryKey)) {
+    PrimaryKeyHash beforePrimaryKeyHash = context.schema().primaryKeyHashFor(beforePrimaryKey);
+    PrimaryKeyHash afterPrimaryKeyHash = context.schema().primaryKeyHashFor(afterPrimaryKey);
+    boolean samePrimaryKey =
+        beforePrimaryKeyHash != null && afterPrimaryKeyHash != null
+            ? beforePrimaryKeyHash.equals(afterPrimaryKeyHash)
+            : beforePrimaryKey.equals(afterPrimaryKey);
+    if (!samePrimaryKey) {
       throw SourceRequiresFullDumpException.forTable(
           context.tableId(), primaryKeyUpdateRequiresFullDumpReason(context.tableId()));
     }
@@ -318,13 +377,13 @@ public final class PostgresTransactionStreamingSession
             context.tableId(),
             OperationType.UPDATE,
             CaptureOrigin.LOG,
-            beforePrimaryKey,
+            afterPrimaryKey,
             beforeRow,
             afterRow,
             currentCheckpointPosition(),
             requireActiveTransaction().transactionId(),
             null,
-            context.schema().primaryKeyHashFor(beforePrimaryKey)));
+            afterPrimaryKeyHash));
   }
 
   private Optional<ChangeEvent> decodeDelete(PostgresPgoutputDecoder.DeleteMessage deleteMessage) {
@@ -342,7 +401,7 @@ public final class PostgresTransactionStreamingSession
       throw SourceRequiresFullDumpException.forTable(
           context.tableId(), oldTupleRequiresFullDumpReason(context.tableId(), "DELETE"));
     }
-    ImmutableRowImage beforeRow = decodeUserTuple(context, deleteMessage.oldTuple());
+    ImmutableRowImage beforeRow = decodeUserTuple(context, deleteMessage.oldTuple(), null);
     ImmutableRowImage primaryKey = context.schema().primaryKeyRow(beforeRow);
     return Optional.of(
         new ChangeEvent(
@@ -361,15 +420,22 @@ public final class PostgresTransactionStreamingSession
   private Optional<ChangeEvent> decodeWatermark(
       RelationContext context,
       PostgresPgoutputDecoder.TupleData newTuple,
-      PostgresPgoutputDecoder.TupleData oldTuple) {
-    ImmutableRowImage afterRow = decodeMetadataTuple(context, newTuple, RelationKind.WATERMARK, true);
+      PostgresPgoutputDecoder.TupleData oldTuple,
+      boolean allowBootstrapNullRow) {
+    Optional<ImmutableRowImage> afterRowOptional =
+        decodeMetadataTuple(context, newTuple, RelationKind.WATERMARK, true, allowBootstrapNullRow);
+    if (afterRowOptional.isEmpty()) {
+      return Optional.empty();
+    }
+    ImmutableRowImage afterRow = afterRowOptional.orElseThrow();
     if (!currentRunId.equals(afterRow.get(WatermarkMetadata.RUN_ID_COLUMN))) {
       return Optional.empty();
     }
     ImmutableRowImage beforeRow =
         oldTuple == null
             ? null
-            : decodeMetadataTuple(context, oldTuple, RelationKind.WATERMARK, false);
+            : decodeMetadataTuple(context, oldTuple, RelationKind.WATERMARK, false, false)
+                .orElseThrow();
     return Optional.of(
         new ChangeEvent(
             WatermarkMetadata.tableIdFor(databaseName),
@@ -386,15 +452,22 @@ public final class PostgresTransactionStreamingSession
   private Optional<ChangeEvent> decodeHeartbeat(
       RelationContext context,
       PostgresPgoutputDecoder.TupleData newTuple,
-      PostgresPgoutputDecoder.TupleData oldTuple) {
-    ImmutableRowImage afterRow = decodeMetadataTuple(context, newTuple, RelationKind.HEARTBEAT, true);
+      PostgresPgoutputDecoder.TupleData oldTuple,
+      boolean allowBootstrapNullRow) {
+    Optional<ImmutableRowImage> afterRowOptional =
+        decodeMetadataTuple(context, newTuple, RelationKind.HEARTBEAT, true, allowBootstrapNullRow);
+    if (afterRowOptional.isEmpty()) {
+      return Optional.empty();
+    }
+    ImmutableRowImage afterRow = afterRowOptional.orElseThrow();
     if (!shouldSurfaceHeartbeat(afterRow)) {
       return Optional.empty();
     }
     ImmutableRowImage beforeRow =
         oldTuple == null
             ? null
-            : decodeMetadataTuple(context, oldTuple, RelationKind.HEARTBEAT, false);
+            : decodeMetadataTuple(context, oldTuple, RelationKind.HEARTBEAT, false, false)
+                .orElseThrow();
     return Optional.of(
         new ChangeEvent(
             HeartbeatMetadata.tableIdFor(databaseName),
@@ -408,17 +481,24 @@ public final class PostgresTransactionStreamingSession
             null));
   }
 
-  private ImmutableRowImage decodeMetadataTuple(
+  private Optional<ImmutableRowImage> decodeMetadataTuple(
       RelationContext context,
       PostgresPgoutputDecoder.TupleData tuple,
       RelationKind kind,
-      boolean requireNonBlankMetadataValue) {
+      boolean requireNonBlankMetadataValue,
+      boolean ignoreBootstrapRow) {
     MetadataTuplePlan metadataPlan = context.metadataTuplePlan();
     List<String> tupleValues;
     try {
       tupleValues = requireTupleValues(tuple, context);
     } catch (IllegalStateException ex) {
       throw SourceSchemaUncertaintyException.forTable(context.tableId(), ex.getMessage(), ex);
+    }
+    if (tuple.hasUnchangedToast()) {
+      throw SourceSchemaUncertaintyException.forTable(
+          context.tableId(),
+          "PostgreSQL metadata tuple contained an unchanged TOAST marker for "
+              + context.tableId().displayName());
     }
     String idValue = metadataPlan.valueAt(tupleValues, metadataPlan.idIndex());
     if (!"1".equals(idValue)) {
@@ -427,28 +507,31 @@ public final class PostgresTransactionStreamingSession
           "PostgreSQL metadata tuple targeted a non-singleton primary key: " + idValue);
     }
     if (kind == RelationKind.WATERMARK) {
+      String runId = metadataPlan.valueAt(tupleValues, metadataPlan.runIdIndex());
       String token = metadataPlan.valueAt(tupleValues, metadataPlan.tokenIndex());
+      if (ignoreBootstrapRow && runId == null && token == null) {
+        return Optional.empty();
+      }
       if (requireNonBlankMetadataValue && (token == null || token.isBlank())) {
         throw SourceSchemaUncertaintyException.forTable(
             context.tableId(),
             "PostgreSQL watermark metadata changes must carry a non-blank token value");
       }
-      return ImmutableRowImage.ofLayout(
-          MetadataTuplePlan.WATERMARK_OUTPUT_LAYOUT,
-          new Object[] {
-            metadataPlan.valueAt(tupleValues, metadataPlan.runIdIndex()),
-            token
-          });
+      return Optional.of(
+          ImmutableRowImage.ofLayout(
+              MetadataTuplePlan.WATERMARK_OUTPUT_LAYOUT, new Object[] {runId, token}));
     }
+    String runId = metadataPlan.valueAt(tupleValues, metadataPlan.runIdIndex());
+    String sourceStreamId = metadataPlan.valueAt(tupleValues, metadataPlan.sourceStreamIdIndex());
     String timestamp = metadataPlan.valueAt(tupleValues, metadataPlan.timestampIndex());
+    if (ignoreBootstrapRow && runId == null && sourceStreamId == null && timestamp == null) {
+      return Optional.empty();
+    }
     if (!requireNonBlankMetadataValue && (timestamp == null || timestamp.isBlank())) {
-      return ImmutableRowImage.ofLayout(
-          MetadataTuplePlan.HEARTBEAT_OUTPUT_LAYOUT,
-          new Object[] {
-            metadataPlan.valueAt(tupleValues, metadataPlan.runIdIndex()),
-            metadataPlan.valueAt(tupleValues, metadataPlan.sourceStreamIdIndex()),
-            null
-          });
+      return Optional.of(
+          ImmutableRowImage.ofLayout(
+              MetadataTuplePlan.HEARTBEAT_OUTPUT_LAYOUT,
+              new Object[] {runId, sourceStreamId, null}));
     }
     if (timestamp == null || timestamp.isBlank()) {
       throw SourceSchemaUncertaintyException.forTable(
@@ -465,13 +548,10 @@ public final class PostgresTransactionStreamingSession
               + timestamp,
           ex);
     }
-    return ImmutableRowImage.ofLayout(
-        MetadataTuplePlan.HEARTBEAT_OUTPUT_LAYOUT,
-        new Object[] {
-          metadataPlan.valueAt(tupleValues, metadataPlan.runIdIndex()),
-          metadataPlan.valueAt(tupleValues, metadataPlan.sourceStreamIdIndex()),
-          normalizedTimestamp
-        });
+    return Optional.of(
+        ImmutableRowImage.ofLayout(
+            MetadataTuplePlan.HEARTBEAT_OUTPUT_LAYOUT,
+            new Object[] {runId, sourceStreamId, normalizedTimestamp}));
   }
 
   private Instant parseHeartbeatTimestamp(String value) {
@@ -526,14 +606,37 @@ public final class PostgresTransactionStreamingSession
   }
 
   private ImmutableRowImage decodeUserTuple(
-      RelationContext context, PostgresPgoutputDecoder.TupleData tuple) {
+      RelationContext context,
+      PostgresPgoutputDecoder.TupleData tuple,
+      ImmutableRowImage fallbackRow) {
     List<String> tupleValues = requireTupleValues(tuple, context);
     Object[] values = new Object[context.userColumnPlans().size()];
     for (int index = 0; index < context.userColumnPlans().size(); index++) {
       UserColumnPlan plan = context.userColumnPlans().get(index);
-      values[index] = plan.decoder().decode(tupleValues.get(plan.tupleIndex()));
+      if (tuple.isUnchangedToast(plan.tupleIndex())) {
+        if (fallbackRow == null) {
+          throw SourceRequiresFullDumpException.forTable(
+              context.tableId(),
+              unchangedToastRequiresFullDumpReason(context.tableId(), plan.columnName()));
+        }
+        values[index] = fallbackRow.get(plan.columnName());
+      } else {
+        values[index] = plan.decoder().decode(tupleValues.get(plan.tupleIndex()));
+      }
     }
     return ImmutableRowImage.ofLayout(context.userRowLayout(), values);
+  }
+
+  private static String unchangedToastRequiresFullDumpReason(TableId tableId, String columnName) {
+    return "PostgreSQL pgoutput received an unchanged TOAST marker without a prior value for "
+        + tableId.displayName()
+        + "."
+        + columnName
+        + "; full dump required. DBLog cannot reconstruct the omitted TOAST column safely without"
+        + " a full old tuple. To recover: verify the table uses REPLICA IDENTITY FULL, verify the"
+        + " target matches the current source state or bootstrap the target, "
+        + resetPersistedStateRecoveryStep("this unchanged TOAST update")
+        + ".";
   }
 
   private List<String> requireTupleValues(
@@ -871,7 +974,7 @@ public final class PostgresTransactionStreamingSession
       case BOOLEAN -> value -> value == null ? null : NeutralValueNormalizer.normalizeBooleanValue(value);
       case INTEGER -> value -> value == null ? null : NeutralValueNormalizer.normalizeIntegerValue(value);
       case FLOAT, DECIMAL ->
-          value -> value == null ? null : NeutralValueNormalizer.normalizeDecimalValue(value);
+          value -> value == null ? null : NeutralValueNormalizer.normalizeNumericValue(value);
       case STRING, ENUM_STRING, XML ->
           value -> value == null ? null : NeutralValueNormalizer.normalizeStringLikeValue(value);
       case JSON -> value -> value == null ? null : NeutralValueNormalizer.normalizeJsonValue(value);
@@ -879,7 +982,10 @@ public final class PostgresTransactionStreamingSession
       case DATE -> value -> value == null ? null : NeutralValueNormalizer.normalizeDateValue(value);
       case TIME -> value -> value == null ? null : NeutralValueNormalizer.normalizeTimeValue(value);
       case TIMESTAMP ->
-          value -> value == null ? null : NeutralValueNormalizer.normalizeTimestampValue(value);
+          value ->
+              value == null
+                  ? null
+                  : NeutralValueNormalizer.normalizeTimestampValue(definition, value);
       case UUID -> value -> value == null ? null : NeutralValueNormalizer.normalizeUuidValue(value);
       case UNSUPPORTED -> definition.primaryKey() ? RAW_TUPLE_DECODER : value -> null;
     };

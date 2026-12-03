@@ -25,6 +25,9 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Cell, Padding, Paragraph, Row, Table},
     Frame,
 };
+use std::collections::HashSet;
+use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
 
 // ---- Palette (Steel Navy) --------------------------------------------------
 
@@ -54,23 +57,23 @@ fn lane(title: String, subtitle: String, badge: Option<(String, Color)>, area_wi
     // room. In practice all current titles are ≤ 13 chars (short enough
     // to fit any sensible terminal), but a wider future title would
     // otherwise be silently clipped by ratatui without an indicator.
-    let title = if title.chars().count() > room && room >= 4 {
+    let title = if display_width(&title) > room && room >= 4 {
         clip_right(&title, room)
     } else {
         title
     };
-    let title_len = title.chars().count();
+    let title_len = display_width(&title);
     let separator_len = 5; // "  ·  "
     let subtitle_room = room.saturating_sub(title_len + separator_len);
     let subtitle_spans = if subtitle.is_empty() {
         Vec::new()
-    } else if subtitle.chars().count() <= subtitle_room {
+    } else if display_width(&subtitle) <= subtitle_room {
         vec![Span::styled(subtitle, body().fg(BDIM))]
     } else if subtitle_room >= 8 {
-        // Tight but still useful — clip with ellipsis.
+        // Tight but still useful -- clip with ellipsis.
         vec![Span::styled(clip_right(&subtitle, subtitle_room), body().fg(BDIM))]
     } else {
-        // No usable room — drop the subtitle entirely so the title
+        // No usable room -- drop the subtitle entirely so the title
         // bar isn't a hard-cut fragment of an English sentence.
         Vec::new()
     };
@@ -156,99 +159,148 @@ fn title_bar(f: &mut Frame, area: Rect, ctx: &AppContext) {
     // strobed the title bar red on every chunk transition. The reconciler
     // sidebar already shows the same information via the LW/HW triangles
     // (`▽`/`▼` and `△`/`▲`), so the title bar no longer carries it.
-    let l = Line::from(vec![
-        Span::styled(" ", body()),
-        Span::styled("DBLOG · HYDROSCOPE", head()),
-        Span::styled("   · ", body().fg(BDIM)),
-        Span::styled("run ", gray_s()), Span::styled(run_display, body().fg(WHITE)),
-        Span::styled(" · source ", gray_s()), Span::styled(source_id, body().fg(WHITE)),
-    ]);
+    let l = clip_line_spans(
+        vec![
+            Span::styled(" ", body()),
+            Span::styled("DBLOG · HYDROSCOPE", head()),
+            Span::styled("   · ", body().fg(BDIM)),
+            Span::styled("run ", gray_s()),
+            Span::styled(run_display, body().fg(WHITE)),
+            Span::styled(" · source ", gray_s()),
+            Span::styled(source_id.to_string(), body().fg(WHITE)),
+        ],
+        area.width as usize,
+    );
     f.render_widget(Paragraph::new(l).style(body()), area);
 }
 
 fn banner(f: &mut Frame, area: Rect, ctx: &AppContext) {
+    const ERROR_BANNER_TTL: Duration = Duration::from_secs(30);
+    let max_width = area.width as usize;
+
     // Priority: standby > error > parse error > disconnect > connection status
     if let Some(s) = &ctx.state.standby {
         // queue_full_ms is a snapshot from the moment the tap emitted
-        // the stream.standby event — not a live counter. Label it as
+        // the stream.standby event -- not a live counter. Label it as
         // such so the value doesn't read like a ticking stopwatch.
-        let l = Line::from(vec![
-            Span::styled(" ⚠ STANDBY ", body().fg(Color::Black).bg(YEL).add_modifier(Modifier::BOLD)),
-            Span::styled(" DBLog pump blocked on full queue ", body().fg(YEL).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("· queue_full_ms@onset {} · capacity {} ", s.queue_full_ms, s.queue_capacity), body().fg(YEL)),
-            Span::styled(format!("· {}", s.message), dim_s()),
-        ]);
+        let l = clip_line_spans(
+            vec![
+                Span::styled(
+                    " ⚠ STANDBY ",
+                    body().fg(Color::Black).bg(YEL).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    " DBLog pump blocked on full queue ",
+                    body().fg(YEL).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        "· queue_full_ms@onset {} · capacity {} ",
+                        s.queue_full_ms, s.queue_capacity
+                    ),
+                    body().fg(YEL),
+                ),
+                Span::styled(format!("· {}", s.message), dim_s()),
+            ],
+            max_width,
+        );
         f.render_widget(Paragraph::new(l).style(body()), area);
         return;
     }
     if let Some(err) = &ctx.state.latest_error {
-        // Keep the red ERROR banner on-screen for ~30s of stream time after
-        // the error arrived; after that, fall back to the regular connection
-        // banner so a single transient fault doesn't pin the top line forever.
-        // The error stays in state — only its banner takeover is time-boxed.
-        let fresh = match ctx.state.last_ts {
-            Some(last_ts) => (last_ts - err.ts).num_seconds() < 30,
+        // Keep the red ERROR banner on-screen for 30s of monotonic wall-clock
+        // time so errors that halt the stream still clear cleanly.
+        let fresh = match ctx.state.latest_error_received_at {
+            Some(received_at) => received_at.elapsed() < ERROR_BANNER_TTL,
             None => true,
         };
         if fresh {
-            let l = Line::from(vec![
-                Span::styled(" ✗ ERROR ", body().fg(WHITE).bg(RED).add_modifier(Modifier::BOLD)),
-                Span::styled(format!(" {} ", err.class), body().fg(RED).add_modifier(Modifier::BOLD)),
-                Span::styled(err.message.chars().take(120).collect::<String>(), body().fg(WHITE)),
-            ]);
+            let l = clip_line_spans(
+                vec![
+                    Span::styled(
+                        " ✗ ERROR ",
+                        body().fg(WHITE).bg(RED).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {} ", err.class),
+                        body().fg(RED).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(err.message.clone(), body().fg(WHITE)),
+                ],
+                max_width,
+            );
             f.render_widget(Paragraph::new(l).style(body()), area);
             return;
         }
     }
     if let Some((line_preview, error)) = ctx.parse_errors.back() {
-        let l = Line::from(vec![
-            Span::styled(
-                " ⚠ PARSE ERROR ",
-                body().fg(Color::Black).bg(YEL).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" {} ", error.chars().take(72).collect::<String>()),
-                body().fg(YEL).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                line_preview.chars().take(96).collect::<String>(),
-                body().fg(WHITE),
-            ),
-        ]);
+        let l = clip_line_spans(
+            vec![
+                Span::styled(
+                    " ⚠ PARSE ERROR ",
+                    body().fg(Color::Black).bg(YEL).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {} ", error),
+                    body().fg(YEL).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(line_preview.clone(), body().fg(WHITE)),
+            ],
+            max_width,
+        );
         f.render_widget(Paragraph::new(l).style(body()), area);
         return;
     }
     match ctx.connection {
         ConnectionStatus::Pending => {
-            let l = Line::from(vec![
-                Span::styled(" ◌ connecting  ", body().fg(BDIM)),
-                Span::styled(&ctx.source_label, body().fg(WHITE)),
-            ]);
+            let l = clip_line_spans(
+                vec![
+                    Span::styled(" ◌ connecting  ", body().fg(BDIM)),
+                    Span::styled(ctx.source_label.clone(), body().fg(WHITE)),
+                ],
+                max_width,
+            );
             f.render_widget(Paragraph::new(l).style(body()), area);
         }
         ConnectionStatus::Disconnected => {
-            let l = Line::from(vec![
-                Span::styled(" ⚠ DISCONNECTED ", body().fg(Color::Black).bg(RED).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!(" retrying · {} ", ctx.last_disconnect.as_deref().unwrap_or("")),
-                    body().fg(RED),
-                ),
-            ]);
+            let l = clip_line_spans(
+                vec![
+                    Span::styled(
+                        " ⚠ DISCONNECTED ",
+                        body().fg(Color::Black).bg(RED).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            " retrying · {} ",
+                            ctx.last_disconnect.as_deref().unwrap_or("")
+                        ),
+                        body().fg(RED),
+                    ),
+                ],
+                max_width,
+            );
             f.render_widget(Paragraph::new(l).style(body()), area);
         }
         ConnectionStatus::Closed => {
-            // Clean server close: the TUI does NOT auto-reconnect here (that
-            // path only fires on transient transport errors). Tell the
-            // operator to restart hydroscope rather than suggesting the
-            // binary will pick the stream back up on its own.
-            let l = Line::from(vec![
-                Span::styled(" ◌ STREAM CLOSED ", body().fg(BDIM).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    format!(" {} ", ctx.last_disconnect.as_deref().unwrap_or("remote closed stream")),
-                    body().fg(BDIM),
-                ),
-                Span::styled("   press q to exit; re-run hydroscope to attach again", dim_s()),
-            ]);
+            let l = clip_line_spans(
+                vec![
+                    Span::styled(" ◌ STREAM CLOSED ", body().fg(BDIM).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!(
+                            " {} ",
+                            ctx.last_disconnect
+                                .as_deref()
+                                .unwrap_or("remote closed stream")
+                        ),
+                        body().fg(BDIM),
+                    ),
+                    Span::styled(
+                        "   press q to exit; re-run hydroscope to attach again",
+                        dim_s(),
+                    ),
+                ],
+                max_width,
+            );
             f.render_widget(Paragraph::new(l).style(body()), area);
         }
         ConnectionStatus::Connected => {
@@ -261,27 +313,33 @@ fn banner(f: &mut Frame, area: Rect, ctx: &AppContext) {
             // label first.
             let dot = " ● ";
             let pace_prefix = "   pace ";
-            let reserved = dot.chars().count()
-                + pace_prefix.chars().count()
-                + pace_label.chars().count();
-            let middle_budget = (area.width as usize).saturating_sub(reserved);
-            let source_full = format!("connected · {}   ", &ctx.source_label);
+            let reserved = display_width(dot)
+                + display_width(pace_prefix)
+                + display_width(&pace_label);
+            let middle_budget = max_width.saturating_sub(reserved);
+            let source_full = format!("connected · {}   ", ctx.source_label);
             let (source_part, req_part) = clip_two_part(&source_full, &req, middle_budget);
-            let l = Line::from(vec![
-                Span::styled(dot.to_string(), body().fg(BLUE).add_modifier(Modifier::BOLD)),
-                Span::styled(source_part, body().fg(BDIM)),
-                Span::styled(req_part, body().fg(CYAN)),
-                Span::styled(pace_prefix.to_string(), gray_s()),
-                Span::styled(pace_label, body().fg(pace_color).add_modifier(Modifier::BOLD)),
-            ]);
+            let l = clip_line_spans(
+                vec![
+                    Span::styled(dot.to_string(), body().fg(BLUE).add_modifier(Modifier::BOLD)),
+                    Span::styled(source_part, body().fg(BDIM)),
+                    Span::styled(req_part, body().fg(CYAN)),
+                    Span::styled(pace_prefix.to_string(), gray_s()),
+                    Span::styled(pace_label, body().fg(pace_color).add_modifier(Modifier::BOLD)),
+                ],
+                max_width,
+            );
             f.render_widget(Paragraph::new(l).style(body()), area);
         }
         ConnectionStatus::Finished => {
-            let l = Line::from(vec![
-                Span::styled(" ■ finished ", body().fg(BDIM)),
-                Span::styled(&ctx.source_label, body().fg(WHITE)),
-                Span::styled("   press q to exit", dim_s()),
-            ]);
+            let l = clip_line_spans(
+                vec![
+                    Span::styled(" ■ finished ", body().fg(BDIM)),
+                    Span::styled(ctx.source_label.clone(), body().fg(WHITE)),
+                    Span::styled("   press q to exit", dim_s()),
+                ],
+                max_width,
+            );
             f.render_widget(Paragraph::new(l).style(body()), area);
         }
     }
@@ -435,7 +493,7 @@ fn source_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
     // budget-aware (yields cells back when both data columns need their
     // floors). Fixed-overhead minus LSN: seq(5) + op(4) + kind(12) + 5
     // gaps = 26.
-    let max_lsn = parts.iter().map(|p| p.lsn.chars().count()).max().unwrap_or(0);
+    let max_lsn = parts.iter().map(|p| display_width(&p.lsn)).max().unwrap_or(0);
     let lsn_w = compute_lsn_w(max_lsn, inner.width, 5 + 4 + 12 + 5);
 
     // Fixed columns: seq(5) + LSN(lsn_w) + op(4) + kind(12);
@@ -445,7 +503,7 @@ fn source_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
     let (tpk_w, note_w) = compute_lane_widths(
         &parts,
         |p| table_pk_full_len(&p.table, &p.pk),
-        |p| p.note.chars().count(),
+        |p| display_width(&p.note),
         available,
     );
 
@@ -489,7 +547,7 @@ fn source_row_parts(
             // in any trackable window tint YELLOW and carry a "collision
             // in chunk N" note; the paired `chunk.collision` row is
             // filtered out. Non-collision CDCs stay BLUE with no note.
-            let (color, note) = match state.collision_chunk_for_lsn(&b.lsn) {
+            let (color, note) = match state.collision_chunk_for_row(&b.lsn, &b.table, &b.pk) {
                 Some(chunk_id) => (YEL, format!("collision in chunk {}", chunk_id)),
                 None => (BLUE, String::new()),
             };
@@ -723,41 +781,120 @@ fn reconciler_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
     lines.extend(render_buffer_lines(chunk, inner.width as usize));
     lines.push(Line::from(""));
 
-    // In-window CDC activity — collisions listed, passthroughs summarised.
-    // "In-window" means ts is inside [lw_received_ts, hw_received_ts_or_now].
-    // Gating by ts keeps previous-chunk CDCs and pre-window heartbeat traffic
-    // out of the passthrough count. If LW hasn't been received yet, there is
-    // no window to report — skip the CDC summary entirely.
+    // In-window CDC activity: collisions listed, passthroughs summarised.
+    // Match collisions by (lsn, pk) and chunk table when known so multi-row
+    // same-LSN collisions are never dropped and non-colliding rows sharing a
+    // transaction LSN are counted as passthroughs instead of collisions.
+    // Fall back to LSN-only matching only when excluded_pk is absent or
+    // excluded_pks reached its cap.
     lines.push(Line::from(Span::styled(" in-window cdc", gray_s())));
     let mut collision_listed = 0usize;
     let mut passthrough = 0usize;
     const COLLISION_ROWS: usize = 3;
-    if let Some(lw_rx) = chunk.lw_received_ts {
-        for entry in &state.source_log {
-            if let SourceEntry::Cdc(b) = entry {
-                if b.ts < lw_rx {
-                    continue;
+    let lw_opened = chunk.lw_received_seq.is_some() || chunk.lw_received_ts.is_some();
+
+    let mut chunk_collision_pairs: HashSet<(&str, &str)> = chunk
+        .collision_pairs
+        .iter()
+        .map(|(lsn, pk)| (lsn.as_str(), pk.as_str()))
+        .collect();
+    let mut schemaless_collision_lsns: HashSet<&str> = chunk
+        .schemaless_cause_lsns
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for entry in &state.source_log {
+        if let SourceEntry::ChunkCollision(c) = entry {
+            if c.chunk_id == chunk.chunk_id {
+                match c.excluded_pk.as_deref() {
+                    Some(pk) => {
+                        chunk_collision_pairs.insert((c.cause_lsn.as_str(), pk));
+                    }
+                    None => {
+                        schemaless_collision_lsns.insert(c.cause_lsn.as_str());
+                    }
                 }
-                if let Some(hw_rx) = chunk.hw_received_ts {
-                    if b.ts > hw_rx {
+            }
+        }
+    }
+    let excluded_pks_capped = chunk.excluded > chunk.excluded_pks.len() as u64;
+    let allow_lsn_only_fallback =
+        excluded_pks_capped || (chunk_collision_pairs.is_empty() && chunk.excluded_pks.is_empty());
+
+    let mut matched_cdc_pairs: HashSet<(&str, &str)> = HashSet::new();
+    let mut matched_cdc_lsns: HashSet<&str> = HashSet::new();
+
+    for entry in &state.source_log {
+        if let SourceEntry::Cdc(b) = entry {
+            let table_matches = match chunk.table.as_deref() {
+                Some(chunk_table) => chunk_table == b.table.as_str(),
+                None => true,
+            };
+            let is_collision = table_matches
+                && chunk.cause_lsns.contains(&b.lsn)
+                && (chunk_collision_pairs.contains(&(b.lsn.as_str(), b.pk.as_str()))
+                    || schemaless_collision_lsns.contains(b.lsn.as_str())
+                    || allow_lsn_only_fallback);
+            if is_collision {
+                matched_cdc_pairs.insert((b.lsn.as_str(), b.pk.as_str()));
+                matched_cdc_lsns.insert(b.lsn.as_str());
+                collision_listed += 1;
+                if collision_listed <= COLLISION_ROWS {
+                    lines.push(Line::from(vec![
+                        Span::styled("  ✗ ", body().fg(YEL).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            clip_sidebar_pk(b.op.short(), &b.pk, sidebar_width),
+                            body().fg(YEL),
+                        ),
+                    ]));
+                }
+                continue;
+            }
+            if !lw_opened {
+                continue;
+            }
+            let after_lw = match (b.seq, chunk.lw_received_seq) {
+                (Some(s), Some(lw_s)) => s > lw_s,
+                _ => chunk.lw_received_ts.is_some_and(|lw_rx| b.ts >= lw_rx),
+            };
+            if after_lw {
+                passthrough += 1;
+            }
+        }
+    }
+    // If a live `chunk.collision` arrived before its paired `cdc` event,
+    // surface it from `ChunkCollision` keyed by (lsn, pk) so same-LSN
+    // multi-row collisions are preserved and never double-counted once `cdc` lands.
+    let mut seen_fallback_pairs: HashSet<(&str, &str)> = HashSet::new();
+    for entry in &state.source_log {
+        if let SourceEntry::ChunkCollision(c) = entry {
+            if c.chunk_id != chunk.chunk_id {
+                continue;
+            }
+            let pk_label = match c.excluded_pk.as_deref() {
+                Some(pk) => {
+                    let key = (c.cause_lsn.as_str(), pk);
+                    if matched_cdc_pairs.contains(&key) || !seen_fallback_pairs.insert(key) {
                         continue;
                     }
+                    pk
                 }
-                let is_hit = chunk.cause_lsns.contains(&b.lsn);
-                if is_hit {
-                    collision_listed += 1;
-                    if collision_listed <= COLLISION_ROWS {
-                        lines.push(Line::from(vec![
-                            Span::styled("  ✗ ", body().fg(YEL).add_modifier(Modifier::BOLD)),
-                            Span::styled(
-                                clip_sidebar_pk(b.op.short(), &b.pk, sidebar_width),
-                                body().fg(YEL),
-                            ),
-                        ]));
+                None => {
+                    if matched_cdc_lsns.contains(c.cause_lsn.as_str()) {
+                        continue;
                     }
-                } else {
-                    passthrough += 1;
+                    "—"
                 }
+            };
+            collision_listed += 1;
+            if collision_listed <= COLLISION_ROWS {
+                lines.push(Line::from(vec![
+                    Span::styled("  ✗ ", body().fg(YEL).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        clip_sidebar_pk(c.cause_op.short(), pk_label, sidebar_width),
+                        body().fg(YEL),
+                    ),
+                ]));
             }
         }
     }
@@ -839,7 +976,7 @@ fn reconciler_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
     let total = lines.len();
     let capacity = inner.height as usize;
     if capacity > 0 && total > capacity {
-        let visible = capacity.saturating_sub(1).max(1);
+        let visible = capacity - 1;
         lines.truncate(visible);
         let hidden = total - visible;
         let full = format!(" … {} more line(s) hidden", hidden);
@@ -847,9 +984,9 @@ fn reconciler_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
         // than a hard-cut fragment mid-word.
         let short = format!(" … +{} hidden", hidden);
         let inner_w = inner.width as usize;
-        let line_text = if full.chars().count() <= inner_w {
+        let line_text = if display_width(&full) <= inner_w {
             full
-        } else if short.chars().count() <= inner_w {
+        } else if display_width(&short) <= inner_w {
             short
         } else {
             clip_right(&short, inner_w)
@@ -874,9 +1011,9 @@ fn short_table(name: &str) -> String {
 fn table_pk_full_len(table: &str, pk: &str) -> usize {
     match (table.is_empty(), pk.is_empty()) {
         (true, true) => 0,
-        (false, true) => table.chars().count(),
-        (true, false) => pk.chars().count(),
-        (false, false) => table.chars().count() + 3 + pk.chars().count(),
+        (false, true) => display_width(table),
+        (true, false) => display_width(pk),
+        (false, false) => display_width(table) + 3 + display_width(pk),
     }
 }
 
@@ -917,7 +1054,7 @@ const LSN_MIN: usize = 4;
 /// badge) columns first, so a 80-col terminal trims the LSN with
 /// ellipsis instead of pushing the rightmost data column off-frame.
 fn compute_lsn_w(max_lsn: usize, inner_w: u16, fixed_minus_lsn: usize) -> usize {
-    let max_lsn = max_lsn.max(3).min(LSN_CEIL);
+    let max_lsn = max_lsn.clamp(3, LSN_CEIL);
     let after_fixed = (inner_w as usize).saturating_sub(fixed_minus_lsn);
     let lsn_budget = after_fixed.saturating_sub(LANE_FLOORS_SUM);
     max_lsn.min(lsn_budget.max(LSN_MIN))
@@ -998,27 +1135,34 @@ fn join_table_pk(table: &str, pk: &str, cell_width: usize) -> String {
         (false, true) => clip_right(table, cell_width),
         (true, false) => clip_right(pk, cell_width),
         (false, false) => {
-            // Tier 1 — the full form fits.
+            // Tier 1 -- the full form fits.
             let full = format!("{} / {}", table, pk);
-            if full.chars().count() <= cell_width {
+            if display_width(&full) <= cell_width {
                 return full;
             }
-            // Tier 2 — strip schema and retry.
+            // Tier 2 -- strip schema and retry.
             let bare = table.rsplit_once('.').map(|(_, t)| t).unwrap_or(table);
             if bare != table {
                 let attempt = format!("{} / {}", bare, pk);
-                if attempt.chars().count() <= cell_width {
+                if display_width(&attempt) <= cell_width {
                     return attempt;
                 }
             }
-            // Tier 3 — ellipsize both halves.
+            // Tier 3 -- ellipsize both halves within `cell_width`.
             let sep_chars = 3; // " / "
-            let usable = cell_width.saturating_sub(sep_chars).max(6);
+            if cell_width < sep_chars + 2 {
+                return clip_right(&format!("{}/{}", bare, pk), cell_width);
+            }
+            let usable = cell_width - sep_chars;
             // Table prefix is slightly higher-signal than the tail of
-            // a composite PK literal, so give it a bit more of the
-            // budget — 55/45.
-            let table_budget = (usable * 55 / 100).max(4);
-            let pk_budget = usable.saturating_sub(table_budget).max(3);
+            // a composite PK literal, so give it a 55/45 split while
+            // never exceeding `usable`.
+            let table_budget = if usable >= 7 {
+                (usable * 55 / 100).max(4).min(usable - 3)
+            } else {
+                (usable * 55 / 100).clamp(1, usable - 1)
+            };
+            let pk_budget = usable - table_budget;
             let t = clip_right(bare, table_budget);
             let p = clip_right(pk, pk_budget);
             format!("{} / {}", t, p)
@@ -1026,13 +1170,59 @@ fn join_table_pk(table: &str, pk: &str, cell_width: usize) -> String {
     }
 }
 
-/// Truncate `s` to at most `max` characters, appending `…` when any
-/// chars are dropped. `max` is a char budget, not a byte budget — the
-/// composite keys and unicode arrows the TUI carries make char-wise
-/// the only safe measure.
+fn display_width(s: &str) -> usize {
+    UnicodeWidthStr::width(s)
+}
+
+/// Fit styled spans into `max_width` terminal columns. When the spans
+/// exceed `max_width`, clip the overflowing span with an ellipsis and
+/// drop trailing spans so the banner never overflows `area.width`.
+fn clip_line_spans(spans: Vec<Span<'static>>, max_width: usize) -> Line<'static> {
+    let total_w: usize = spans.iter().map(|s| display_width(s.content.as_ref())).sum();
+    if total_w <= max_width {
+        return Line::from(spans);
+    }
+    if max_width == 0 {
+        return Line::from(Vec::<Span<'static>>::new());
+    }
+    let non_empty: Vec<Span<'static>> = spans
+        .into_iter()
+        .filter(|s| !s.content.is_empty())
+        .collect();
+    let mut out: Vec<Span<'static>> = Vec::with_capacity(non_empty.len());
+    let mut remaining = max_width;
+    let total_spans = non_empty.len();
+    for (idx, span) in non_empty.into_iter().enumerate() {
+        if remaining == 0 {
+            break;
+        }
+        let w = display_width(span.content.as_ref());
+        let has_more = idx + 1 < total_spans;
+        if w < remaining || (w == remaining && !has_more) {
+            remaining -= w;
+            out.push(span);
+        } else {
+            let clipped = if w > remaining {
+                clip_right(span.content.as_ref(), remaining)
+            } else {
+                // Exact fit on this span, but trailing spans were dropped:
+                // force an ellipsis into the final column.
+                clip_right(&format!("{}x", span.content), remaining)
+            };
+            if !clipped.is_empty() {
+                out.push(Span::styled(clipped, span.style));
+            }
+            break;
+        }
+    }
+    Line::from(out)
+}
+
+/// Truncate `s` to at most `max` terminal display columns, appending `…`
+/// when any content is dropped. Uses Unicode display width so CJK and
+/// wide emoji never overflow their cell budget.
 fn clip_right(s: &str, max: usize) -> String {
-    let count = s.chars().count();
-    if count <= max {
+    if display_width(s) <= max {
         return s.to_string();
     }
     if max == 0 {
@@ -1040,8 +1230,26 @@ fn clip_right(s: &str, max: usize) -> String {
         // budget rely on the result fitting `max` exactly.
         return String::new();
     }
-    let keep = max - 1;
-    let mut out: String = s.chars().take(keep).collect();
+    let budget = max - 1;
+    if budget == 0 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let prev_len = out.len();
+        out.push(ch);
+        if display_width(&out) > budget {
+            out.truncate(prev_len);
+            break;
+        }
+    }
+    // Never leave a dangling zero-width joiner before the ellipsis.
+    while out.ends_with('\u{200D}') {
+        out.pop();
+    }
+    while !out.is_empty() && display_width(&out) + 1 > max {
+        out.pop();
+    }
     out.push('…');
     out
 }
@@ -1054,13 +1262,13 @@ fn clip_right(s: &str, max: usize) -> String {
 /// string when the remaining budget is too tight to hold even a
 /// 4-char fragment.
 fn clip_two_part(left: &str, right: &str, budget: usize) -> (String, String) {
-    let left_len = left.chars().count();
-    let right_len = right.chars().count();
+    let left_len = display_width(left);
+    let right_len = display_width(right);
     if left_len + right_len <= budget {
         return (left.to_string(), right.to_string());
     }
     // Give `right` up to 60% of the budget (clamped to its actual
-    // length and a hard 8-char minimum so we don't end up with just
+    // length and a hard 8-col minimum so we don't end up with just
     // an ellipsis); `left` takes whatever's left.
     let right_take = (budget * 60 / 100).max(8).min(right_len);
     let left_take = budget.saturating_sub(right_take);
@@ -1069,7 +1277,7 @@ fn clip_two_part(left: &str, right: &str, budget: usize) -> (String, String) {
     } else {
         String::new()
     };
-    let right_budget = budget.saturating_sub(left_clipped.chars().count());
+    let right_budget = budget.saturating_sub(display_width(&left_clipped));
     let right_clipped = clip_right(right, right_budget);
     (left_clipped, right_clipped)
 }
@@ -1081,12 +1289,16 @@ fn clip_two_part(left: &str, right: &str, budget: usize) -> (String, String) {
 /// got — on a wide terminal composite keys get to breathe, on a narrow
 /// one they still never overflow.
 fn clip_sidebar_pk(op: &str, pk: &str, width: usize) -> String {
-    // Prefix: "  ✗ " (4) + op (≈3) + " pk=" (4) = 11.
-    const PREFIX_RESERVE: usize = 11;
-    let budget = width
-        .saturating_sub(PREFIX_RESERVE)
-        .max(12);
-    let clipped = clip_right(pk, budget);
+    // Prefix: "  ✗ " (4) + op + " pk=" (4).
+    const LEADER_WIDTH: usize = 4;
+    let label_prefix_width = display_width(op) + 4;
+    let total_prefix = LEADER_WIDTH + label_prefix_width;
+    let content_budget = width.saturating_sub(LEADER_WIDTH);
+    if width < total_prefix {
+        return clip_right(&format!("{} pk={}", op, pk), content_budget);
+    }
+    let pk_budget = width.saturating_sub(total_prefix);
+    let clipped = clip_right(pk, pk_budget);
     format!("{} pk={}", op, clipped)
 }
 
@@ -1095,28 +1307,49 @@ fn clip_sidebar_pk(op: &str, pk: &str, width: usize) -> String {
 /// width so fully-qualified identifiers stay visible instead of being
 /// silently clipped at the paragraph edge.
 fn render_table_line(name: &str, width: usize) -> Vec<Line<'static>> {
-    let label_chars = " table ".chars().count();
-    let available = width.saturating_sub(label_chars);
-    let name_chars = name.chars().count();
-    if name_chars <= available {
-        return vec![Line::from(vec![
-            Span::styled(" table ", gray_s()),
-            Span::styled(name.to_string(), body().fg(WHITE)),
-        ])];
+    if width == 0 {
+        return Vec::new();
     }
-    // Split the name across lines at the inner width. Chunks land on
-    // indented continuation lines so they visually read as part of
-    // the same field. Prefer to break at a `.` when one falls in the
-    // first available slice — this keeps `schema.table` readable as
-    // schema-then-bare-table instead of a mid-word cut.
-    let mut out = vec![Line::from(Span::styled(" table", gray_s()))];
+    let label_chars = display_width(" table ");
+    let available = width.saturating_sub(label_chars);
+    if display_width(name) <= available {
+        return vec![clip_line_spans(
+            vec![
+                Span::styled(" table ", gray_s()),
+                Span::styled(name.to_string(), body().fg(WHITE)),
+            ],
+            width,
+        )];
+    }
+    let mut out = vec![clip_line_spans(
+        vec![Span::styled(" table", gray_s())],
+        width,
+    )];
     let chars: Vec<char> = name.chars().collect();
     let indent = "   ";
-    let indent_chars = indent.chars().count();
-    let slice = width.saturating_sub(indent_chars).max(8);
+    let indent_width = display_width(indent);
+    let slice_width = width.saturating_sub(indent_width);
+    if slice_width == 0 {
+        return out;
+    }
     let mut i = 0;
     while i < chars.len() {
-        let end = (i + slice).min(chars.len());
+        let mut end = i;
+        let mut used_width = 0usize;
+        while end < chars.len() {
+            let cw = unicode_width::UnicodeWidthChar::width(chars[end]).unwrap_or(0);
+            if end > i && used_width + cw > slice_width {
+                break;
+            }
+            used_width += cw;
+            end += 1;
+            if used_width >= slice_width {
+                break;
+            }
+        }
+        if end == i {
+            end = i + 1;
+        }
         // Prefer a trailing `.` boundary for the first slice of an FQN.
         let end = if out.len() == 1 {
             chars[i..end]
@@ -1127,11 +1360,15 @@ fn render_table_line(name: &str, width: usize) -> Vec<Line<'static>> {
         } else {
             end
         };
-        let piece: String = chars[i..end].iter().collect();
-        out.push(Line::from(vec![
-            Span::styled(indent.to_string(), body()),
-            Span::styled(piece, body().fg(WHITE)),
-        ]));
+        let raw_piece: String = chars[i..end].iter().collect();
+        let piece = clip_right(&raw_piece, slice_width);
+        out.push(clip_line_spans(
+            vec![
+                Span::styled(indent.to_string(), body()),
+                Span::styled(piece, body().fg(WHITE)),
+            ],
+            width,
+        ));
         i = end;
     }
     out
@@ -1139,11 +1376,14 @@ fn render_table_line(name: &str, width: usize) -> Vec<Line<'static>> {
 
 /// Render the reconciler `pk [min … max]` line. Short bounds stay on
 /// a single line (current form); long composite-key bounds split
-/// across three lines so each bound is visible in full, or clipped
-/// with a trailing `…` if even a single bound exceeds the column.
+/// across lines so each bound is visible in full, or clipped with a
+/// trailing `…` if even a single bound exceeds the column.
 fn render_pk_range(pk_min: &str, pk_max: &str, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
     let inline = format!(" pk    [{} … {}]", pk_min, pk_max);
-    if inline.chars().count() <= width {
+    if display_width(&inline) <= width {
         return vec![Line::from(vec![
             Span::styled(" pk    [", gray_s()),
             Span::styled(pk_min.to_string(), body().fg(CYAN)),
@@ -1152,39 +1392,58 @@ fn render_pk_range(pk_min: &str, pk_max: &str, width: usize) -> Vec<Line<'static
             Span::styled("]", gray_s()),
         ])];
     }
-    // Leave 4-char indent plus a `[…]` bracket pair for each bound.
+    // Leave 5-char indent plus a `[`/`]` bracket pair for each bound.
     let indent = "     ";
-    let indent_chars = indent.chars().count();
-    let bound_budget = width.saturating_sub(indent_chars + 2).max(8);
+    let indent_width = display_width(indent);
+    let bound_budget = width.saturating_sub(indent_width + 2);
     vec![
-        Line::from(Span::styled(" pk", gray_s())),
-        Line::from(vec![
-            Span::styled(format!("{}[", indent), gray_s()),
-            Span::styled(clip_right(pk_min, bound_budget), body().fg(CYAN)),
-        ]),
-        Line::from(Span::styled(format!("{}  …", indent), gray_s())),
-        Line::from(vec![
-            Span::styled(indent.to_string(), body()),
-            Span::styled(clip_right(pk_max, bound_budget), body().fg(CYAN)),
-            Span::styled("]", gray_s()),
-        ]),
+        clip_line_spans(vec![Span::styled(" pk", gray_s())], width),
+        clip_line_spans(
+            vec![
+                Span::styled(format!("{}[", indent), gray_s()),
+                Span::styled(clip_right(pk_min, bound_budget), body().fg(CYAN)),
+            ],
+            width,
+        ),
+        clip_line_spans(vec![Span::styled(format!("{}  …", indent), gray_s())], width),
+        clip_line_spans(
+            vec![
+                Span::styled(indent.to_string(), body()),
+                Span::styled(clip_right(pk_max, bound_budget), body().fg(CYAN)),
+                Span::styled("]", gray_s()),
+            ],
+            width,
+        ),
     ]
 }
 
 fn render_buffer_lines(chunk: &ActiveChunk, width: usize) -> Vec<Line<'static>> {
+    if chunk.row_count == Some(0) {
+        return render_buffer_list_mode(chunk, width);
+    }
+
     let (lo, hi) = match (
         chunk.pk_min.as_deref().and_then(|s| s.parse::<u64>().ok()),
         chunk.pk_max.as_deref().and_then(|s| s.parse::<u64>().ok()),
     ) {
         (Some(lo), Some(hi)) if hi >= lo => (lo, hi),
-        // Non-numeric (composite) or non-parseable bounds — switch to
+        // Non-numeric (composite) or non-parseable bounds -- switch to
         // list mode: show bounds on separate lines so the literals stay
         // legible, then enumerate any excluded pks so the eye can still
-        // see what the log evicted from the chunk. Without this, a
-        // single `[min .. max]` line exceeds the sidebar width and the
-        // paragraph silently clips the tail.
+        // see what the log evicted from the chunk.
         _ => return render_buffer_list_mode(chunk, width),
     };
+
+    // Use u128 so [0..=u64::MAX] never overflows or wraps to 0.
+    let total: u128 = u128::from(hi) - u128::from(lo) + 1;
+    // When row_count explicitly shows a sparse range (fewer rows than the
+    // integer span [lo..=hi]), use list mode so we never fabricate phantom
+    // intermediate keys. Dense and unknown-count ranges keep grid rendering.
+    if let Some(row_count) = chunk.row_count {
+        if u128::from(row_count) < total {
+            return render_buffer_list_mode(chunk, width);
+        }
+    }
 
     let excluded_set: std::collections::HashSet<u64> = chunk
         .excluded_pks
@@ -1192,7 +1451,7 @@ fn render_buffer_lines(chunk: &ActiveChunk, width: usize) -> Vec<Line<'static>> 
         .filter_map(|s| s.parse::<u64>().ok())
         .collect();
 
-    // Surviving buffer entries use CYAN — same hue as `chunk-sel` rows
+    // Surviving buffer entries use CYAN -- same hue as `chunk-sel` rows
     // in the source pane, so the eye links the chunk's SELECT origin to
     // its in-memory buffer representation. Excluded PKs stay YEL with a
     // CROSSED_OUT modifier (the "log won" eviction).
@@ -1222,9 +1481,12 @@ fn render_buffer_lines(chunk: &ActiveChunk, width: usize) -> Vec<Line<'static>> 
     let usable = width.saturating_sub(5);
     let per_line = (usable / pk_cell.max(1)).clamp(3, 40);
 
-    let total = hi - lo + 1;
-    let show_tail = total > HEAD_COUNT + TAIL_COUNT;
-    let head_end = if show_tail { lo + HEAD_COUNT - 1 } else { hi };
+    let show_tail = total > u128::from(HEAD_COUNT) + u128::from(TAIL_COUNT);
+    let head_end = if show_tail {
+        lo.saturating_add(HEAD_COUNT - 1)
+    } else {
+        hi
+    };
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut cur: Vec<Span<'static>> = vec![Span::styled("   [", body().fg(WHITE))];
@@ -1247,7 +1509,7 @@ fn render_buffer_lines(chunk: &ActiveChunk, width: usize) -> Vec<Line<'static>> 
         lines.push(Line::from(std::mem::take(&mut cur)));
         cur.push(Span::styled("    …  ", body().fg(BDIM)));
         pks_on_line = 0;
-        let tail_lo = hi - TAIL_COUNT + 1;
+        let tail_lo = hi.saturating_sub(TAIL_COUNT - 1);
         for pk in tail_lo..=hi {
             if pks_on_line >= per_line {
                 lines.push(Line::from(std::mem::take(&mut cur)));
@@ -1267,55 +1529,79 @@ fn render_buffer_lines(chunk: &ActiveChunk, width: usize) -> Vec<Line<'static>> 
     lines
 }
 
-/// List-mode buffer rendering — used when the chunk's pks aren't
-/// parseable as numeric (e.g. UUIDs or composite-key literals). The
-/// grid packing the numeric path uses assumes compact pks; with
-/// 50-char composite literals the grid degenerates to a clipped
-/// smear. List mode prints the range bounds on their own indented
-/// lines and enumerates any excluded pks with a strikethrough so the
-/// "log won" eviction is still visible. Each line is clipped to the
-/// sidebar width so long literals don't silently overflow.
+/// List-mode buffer rendering -- used when the chunk's pks aren't
+/// parseable as numeric (e.g. UUIDs or composite-key literals), or when
+/// the numeric range is sparse or empty. Prints the range bounds on
+/// separate indented lines and enumerates excluded pks with strikethrough.
 fn render_buffer_list_mode(chunk: &ActiveChunk, width: usize) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
     let indent = "   ";
-    let indent_chars = indent.chars().count();
-    let budget = width.saturating_sub(indent_chars + 2).max(8);
-    let pk_min = chunk.pk_min.as_deref().unwrap_or("—");
-    let pk_max = chunk.pk_max.as_deref().unwrap_or("—");
-    let mut out = vec![
-        Line::from(vec![
-            Span::styled(format!("{}[", indent), body().fg(WHITE)),
-            Span::styled(clip_right(pk_min, budget), body().fg(CYAN)),
-        ]),
-        Line::from(Span::styled(format!("{}  …", indent), body().fg(BDIM))),
-        Line::from(vec![
-            Span::styled(indent.to_string(), body()),
-            Span::styled(clip_right(pk_max, budget), body().fg(CYAN)),
-            Span::styled("]", body().fg(WHITE)),
-        ]),
-    ];
-    // Surface the excluded pks one-per-line so the "log won" evictions
-    // are visible even when the whole buffer can't be enumerated. Cap
-    // at the usual collision head count — the tail is summarised.
+    let indent_width = display_width(indent);
+    let budget = width.saturating_sub(indent_width + 2);
+    let mut out = if chunk.row_count == Some(0) {
+        vec![clip_line_spans(
+            vec![Span::styled(format!("{}[]", indent), body().fg(BDIM))],
+            width,
+        )]
+    } else {
+        let pk_min = chunk.pk_min.as_deref().unwrap_or("—");
+        let pk_max = chunk.pk_max.as_deref().unwrap_or("—");
+        vec![
+            clip_line_spans(
+                vec![
+                    Span::styled(format!("{}[", indent), body().fg(WHITE)),
+                    Span::styled(clip_right(pk_min, budget), body().fg(CYAN)),
+                ],
+                width,
+            ),
+            clip_line_spans(
+                vec![Span::styled(format!("{}  …", indent), body().fg(BDIM))],
+                width,
+            ),
+            clip_line_spans(
+                vec![
+                    Span::styled(indent.to_string(), body()),
+                    Span::styled(clip_right(pk_max, budget), body().fg(CYAN)),
+                    Span::styled("]", body().fg(WHITE)),
+                ],
+                width,
+            ),
+        ]
+    };
     const EXCLUDED_HEAD: usize = 3;
-    if !chunk.excluded_pks.is_empty() {
-        out.push(Line::from(Span::styled(
-            format!("{}excluded ({}):", indent, chunk.excluded_pks.len()),
-            body().fg(ORANGE),
-        )));
-        for pk in chunk.excluded_pks.iter().take(EXCLUDED_HEAD) {
-            out.push(Line::from(vec![
-                Span::styled(format!("{}  ✗ ", indent), body().fg(YEL)),
-                Span::styled(
-                    clip_right(pk, budget.saturating_sub(4)),
-                    body().fg(YEL).add_modifier(Modifier::CROSSED_OUT),
-                ),
-            ]));
+    let excluded_total = chunk.excluded.max(chunk.excluded_pks.len() as u64);
+    if excluded_total > 0 {
+        out.push(clip_line_spans(
+            vec![Span::styled(
+                format!("{}excluded ({}):", indent, excluded_total),
+                body().fg(ORANGE),
+            )],
+            width,
+        ));
+        let shown = chunk.excluded_pks.len().min(EXCLUDED_HEAD);
+        for pk in chunk.excluded_pks.iter().take(shown) {
+            out.push(clip_line_spans(
+                vec![
+                    Span::styled(format!("{}  ✗ ", indent), body().fg(YEL)),
+                    Span::styled(
+                        clip_right(pk, budget.saturating_sub(4)),
+                        body().fg(YEL).add_modifier(Modifier::CROSSED_OUT),
+                    ),
+                ],
+                width,
+            ));
         }
-        if chunk.excluded_pks.len() > EXCLUDED_HEAD {
-            out.push(Line::from(Span::styled(
-                format!("{}  ✗ +{} more", indent, chunk.excluded_pks.len() - EXCLUDED_HEAD),
-                body().fg(YEL),
-            )));
+        let remaining = excluded_total.saturating_sub(shown as u64);
+        if remaining > 0 {
+            out.push(clip_line_spans(
+                vec![Span::styled(
+                    format!("{}  ✗ +{} more", indent, remaining),
+                    body().fg(YEL),
+                )],
+                width,
+            ));
         }
     }
     out
@@ -1383,7 +1669,7 @@ fn sink_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
 
     // LSN column is content- and budget-aware (see [`compute_lsn_w`]).
     // Fixed-overhead minus LSN: seq(5) + op(4) + origin(8) + 5 gaps = 22.
-    let max_lsn = parts.iter().map(|p| p.lsn.chars().count()).max().unwrap_or(0);
+    let max_lsn = parts.iter().map(|p| display_width(&p.lsn)).max().unwrap_or(0);
     let lsn_w = compute_lsn_w(max_lsn, inner.width, 5 + 4 + 8 + 5);
 
     // Fixed columns: seq(5) + LSN(lsn_w) + op(4) + origin(8);
@@ -1393,7 +1679,7 @@ fn sink_lane(f: &mut Frame, area: Rect, ctx: &AppContext) {
     let (tpk_w, badge_w) = compute_lane_widths(
         &parts,
         |p| table_pk_full_len(&p.table, &p.pk),
-        |p| p.badge.chars().count(),
+        |p| display_width(&p.badge),
         available,
     );
 
@@ -1420,7 +1706,10 @@ fn sink_row_parts(b: &SinkEventBody, state: &State) -> SinkRowParts {
     // PK — i.e. this LOG row is what the sink saw in place of the
     // evicted SELECT. Mark them so the replacement is visible on the
     // sink pane, not only implied by the chunk-drop row on the source.
-    let is_log_won = matches!(b.origin, Origin::Log) && state.is_collision_cause_lsn(&b.lsn);
+    let is_log_won = matches!(b.origin, Origin::Log)
+        && state
+            .collision_chunk_for_row(&b.lsn, &b.table, &b.pk)
+            .is_some();
     let (origin, origin_color) = match (b.origin, is_log_won) {
         (Origin::Log, true)  => ("LOG", YEL),
         (Origin::Log, false) => ("LOG", BLUE),
@@ -1493,6 +1782,37 @@ fn sink_row_render(p: SinkRowParts, lsn_w: usize, tpk_w: usize, badge_w: usize) 
     ])
 }
 
+// ---------------------------------------------------------------------------
+// Footer
+// ---------------------------------------------------------------------------
+
+fn footer(f: &mut Frame, area: Rect, _ctx: &AppContext) {
+    let key_style = body().fg(BLUE).reversed();
+    // Build both forms; pick whichever fits `area.width`. Measuring the
+    // full form rather than hardcoding a threshold keeps the choice in
+    // sync with future edits to either span list.
+    let full_spans = vec![
+        Span::styled(" q ",     key_style), Span::styled(" quit   ",         gray_s()),
+        Span::styled(" space ", key_style), Span::styled(" step / advance ", gray_s()),
+        Span::styled(" s ",     key_style), Span::styled(" toggle step ",    gray_s()),
+        Span::styled(" n/m ",   key_style), Span::styled(" slower / faster ", gray_s()),
+        Span::styled(" f ",     key_style), Span::styled(" full speed ",     gray_s()),
+    ];
+    let full_len: usize = full_spans.iter().map(|s| display_width(s.content.as_ref())).sum();
+    let l = if (area.width as usize) >= full_len {
+        Line::from(full_spans)
+    } else {
+        Line::from(vec![
+            Span::styled(" q ",     key_style), Span::styled(" quit ",  gray_s()),
+            Span::styled(" space ", key_style), Span::styled(" step ",  gray_s()),
+            Span::styled(" s ",     key_style), Span::styled(" stop ",  gray_s()),
+            Span::styled(" n/m ",   key_style), Span::styled(" pace ",  gray_s()),
+            Span::styled(" f ",     key_style), Span::styled(" fast ",  gray_s()),
+        ])
+    };
+    f.render_widget(Paragraph::new(l).style(body()), area);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1549,7 +1869,7 @@ mod tests {
         // into the final rendered line.
         assert_eq!(clip_right("anything", 0), "");
         assert_eq!(clip_right("", 0), "");
-        assert!(clip_right("foo", 0).chars().count() <= 0);
+        assert_eq!(clip_right("foo", 0).chars().count(), 0);
     }
 
     #[test]
@@ -1873,11 +2193,691 @@ mod tests {
     #[test]
     fn snap_empty_state_no_chunk_active() {
         // Exercises the "no chunk active" branch of the reconciler and
-        // the connection banner with no request info — the blank-canvas
+        // the connection banner with no request info -- the blank-canvas
         // state a freshly-launched hydroscope shows before any events.
         let ctx = test_context();
         let text = render_to_text(160, 30, &ctx);
         insta::assert_snapshot!(text);
+    }
+
+    // ---- Batch 3A regression tests (P0-8a, P0-8b, P2-4, P2-7) --------------
+
+    fn lines_to_plain_text(lines: &[ratatui::text::Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn render_buffer_lines_u64_max_range_does_not_overflow_or_hang() {
+        let chunk = ActiveChunk {
+            chunk_id: 1,
+            pk_min: Some("0".into()),
+            pk_max: Some(u64::MAX.to_string()),
+            row_count: None,
+            ..ActiveChunk::default()
+        };
+        let lines = super::render_buffer_lines(&chunk, 40);
+        let rendered = lines_to_plain_text(&lines);
+        assert!(rendered.contains("0"), "must include lo bound: {}", rendered);
+        assert!(
+            rendered.contains(&u64::MAX.to_string()),
+            "must include hi bound: {}",
+            rendered
+        );
+        assert!(lines.len() <= 20, "must not expand full u64 range");
+
+        // Boundary cases: u64::MAX..=u64::MAX, (u64::MAX - 2)..=u64::MAX, and pk_min > pk_max.
+        let single_max = ActiveChunk {
+            chunk_id: 2,
+            pk_min: Some(u64::MAX.to_string()),
+            pk_max: Some(u64::MAX.to_string()),
+            row_count: Some(1),
+            ..ActiveChunk::default()
+        };
+        let single_rendered = lines_to_plain_text(&super::render_buffer_lines(&single_max, 40));
+        assert!(single_rendered.contains(&u64::MAX.to_string()));
+
+        let near_max = ActiveChunk {
+            chunk_id: 3,
+            pk_min: Some((u64::MAX - 2).to_string()),
+            pk_max: Some(u64::MAX.to_string()),
+            row_count: Some(3),
+            ..ActiveChunk::default()
+        };
+        let near_rendered = lines_to_plain_text(&super::render_buffer_lines(&near_max, 60));
+        assert!(near_rendered.contains(&(u64::MAX - 2).to_string()));
+        assert!(near_rendered.contains(&(u64::MAX - 1).to_string()));
+        assert!(near_rendered.contains(&u64::MAX.to_string()));
+
+        let inverted = ActiveChunk {
+            chunk_id: 4,
+            pk_min: Some("200".into()),
+            pk_max: Some("100".into()),
+            row_count: Some(2),
+            ..ActiveChunk::default()
+        };
+        let inv_rendered = lines_to_plain_text(&super::render_buffer_lines(&inverted, 40));
+        assert!(inv_rendered.contains("200") && inv_rendered.contains("100"));
+    }
+
+    #[test]
+    fn render_buffer_list_mode_counts_remaining_excluded_accurately_when_capped() {
+        // Case 1: excluded_pks capped below EXCLUDED_HEAD (2 shown out of 10 => +8 more).
+        let capped_two = ActiveChunk {
+            chunk_id: 10,
+            pk_min: Some("a".into()),
+            pk_max: Some("z".into()),
+            row_count: Some(20),
+            excluded: 10,
+            excluded_pks: vec!["1".into(), "2".into()],
+            ..ActiveChunk::default()
+        };
+        let rendered = lines_to_plain_text(&super::render_buffer_lines(&capped_two, 40));
+        assert!(
+            rendered.contains("excluded (10):"),
+            "must show total excluded count: {}",
+            rendered
+        );
+        assert!(
+            rendered.contains("+8 more"),
+            "2 shown out of 10 excluded must report +8 more: {}",
+            rendered
+        );
+
+        // Case 2: excluded > 0 with empty excluded_pks (cap_chunk_collisions == 0).
+        let capped_zero = ActiveChunk {
+            chunk_id: 11,
+            pk_min: Some("a".into()),
+            pk_max: Some("z".into()),
+            row_count: Some(20),
+            excluded: 5,
+            excluded_pks: Vec::new(),
+            ..ActiveChunk::default()
+        };
+        let zero_rendered = lines_to_plain_text(&super::render_buffer_lines(&capped_zero, 40));
+        assert!(
+            zero_rendered.contains("excluded (5):"),
+            "excluded > 0 with empty excluded_pks must still render excluded count: {}",
+            zero_rendered
+        );
+        assert!(
+            zero_rendered.contains("+5 more"),
+            "0 shown out of 5 excluded must report +5 more: {}",
+            zero_rendered
+        );
+    }
+
+    #[test]
+    fn render_buffer_lines_empty_chunk_and_sparse_numeric_range() {
+        // Empty chunk (row_count == Some(0)) must not render fake placeholder bounds.
+        let empty_chunk = ActiveChunk {
+            chunk_id: 2,
+            pk_min: None,
+            pk_max: None,
+            row_count: Some(0),
+            ..ActiveChunk::default()
+        };
+        let empty_rendered = lines_to_plain_text(&super::render_buffer_lines(&empty_chunk, 40));
+        assert!(
+            !empty_rendered.contains('—'),
+            "empty chunk must not render fake placeholder bounds: {}",
+            empty_rendered
+        );
+        assert!(
+            empty_rendered.contains("[]"),
+            "empty chunk should render []: {}",
+            empty_rendered
+        );
+
+        // Sparse numeric range (2 rows across [1..100]) must not fabricate
+        // nonexistent intermediate keys 2..25 or 98..99.
+        let sparse_chunk = ActiveChunk {
+            chunk_id: 3,
+            pk_min: Some("1".into()),
+            pk_max: Some("100".into()),
+            row_count: Some(2),
+            ..ActiveChunk::default()
+        };
+        let sparse_rendered = lines_to_plain_text(&super::render_buffer_lines(&sparse_chunk, 40));
+        assert!(
+            !sparse_rendered.contains(" 2 "),
+            "sparse range must not fabricate phantom intermediate key 2: {}",
+            sparse_rendered
+        );
+        assert!(
+            !sparse_rendered.contains("99"),
+            "sparse range must not fabricate phantom intermediate key 99: {}",
+            sparse_rendered
+        );
+        assert!(sparse_rendered.contains('1') && sparse_rendered.contains("100"));
+    }
+
+    #[test]
+    fn reconciler_lane_shows_live_post_hw_and_pre_lw_collisions_and_in_window_cdcs() {
+        use hydroscope::event::{
+            CdcBody, ChunkCollisionBody, ChunkMode, ChunkSelectedBody, Op, WatermarkLevel,
+            WatermarkReceivedBody, WatermarkWrittenBody,
+        };
+
+        let t0 = Utc::now();
+        let at = |ms: i64| t0 + chrono::Duration::milliseconds(ms);
+        let mut s = State::new();
+
+        // Pre-chunk CDC (must NOT be counted as an in-window passthrough).
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(1),
+            ts: at(0),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            lsn: "0/0100".into(),
+            op: Op::Update,
+            table: "app.orders".into(),
+            pk: "999".into(),
+            tx_id: None,
+        }));
+        // Pre-LW PostgreSQL collision CDC (ts < lw_rx, seq < lw_rx_seq).
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(2),
+            ts: at(5),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            lsn: "0/0900".into(),
+            op: Op::Update,
+            table: "app.orders".into(),
+            pk: "3".into(),
+            tx_id: None,
+        }));
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1,
+            seq: Some(3),
+            ts: at(10),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            level: WatermarkLevel::Low,
+            token: "lw-tok".into(),
+            chunk_id: 1,
+        }));
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1,
+            seq: Some(4),
+            ts: at(11),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            chunk_id: 1,
+            request_id: "req-1".into(),
+            dump_id: "d-1".into(),
+            table: "app.orders".into(),
+            mode: ChunkMode::Range,
+            pk_min: Some("1".into()),
+            pk_max: Some("10".into()),
+            start_after_pk: None,
+            row_count: 10,
+            final_chunk: false,
+            fingerprint: "fp".into(),
+        }));
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1,
+            seq: Some(5),
+            ts: at(12),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            level: WatermarkLevel::High,
+            token: "hw-tok".into(),
+            chunk_id: 1,
+        }));
+        s.apply(TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1,
+            seq: Some(6),
+            ts: at(20),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            level: WatermarkLevel::Low,
+            token: "lw-tok".into(),
+            chunk_id: 1,
+            lsn: "0/1000".into(),
+            latency_ms: Some(10),
+        }));
+        // Collisions emitted inside WindowReconciler BEFORE onCdcBatch runs.
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1,
+            seq: Some(7),
+            ts: at(25),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            chunk_id: 1,
+            excluded_pk: Some("3".into()),
+            cause_lsn: "0/0900".into(),
+            cause_op: Op::Update,
+            cause_tx_id: None,
+        }));
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1,
+            seq: Some(8),
+            ts: at(26),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            chunk_id: 1,
+            excluded_pk: Some("5".into()),
+            cause_lsn: "0/1005".into(),
+            cause_op: Op::Update,
+            cause_tx_id: None,
+        }));
+        s.apply(TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1,
+            seq: Some(9),
+            ts: at(30),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            level: WatermarkLevel::High,
+            token: "hw-tok".into(),
+            chunk_id: 1,
+            lsn: "0/1010".into(),
+            latency_ms: Some(18),
+        }));
+        // Live DBLog emits CDC batch AFTER WatermarkReceived(HIGH), so ts > hw_rx.
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(10),
+            ts: at(45),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            lsn: "0/1004".into(),
+            op: Op::Insert,
+            table: "app.orders".into(),
+            pk: "88".into(),
+            tx_id: None,
+        }));
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(11),
+            ts: at(46),
+            run_id: "live-run".into(),
+            source_id: "pg".into(),
+            lsn: "0/1005".into(),
+            op: Op::Update,
+            table: "app.orders".into(),
+            pk: "5".into(),
+            tx_id: None,
+        }));
+
+        let mut ctx = test_context();
+        ctx.state = s;
+        let text = render_to_text(160, 40, &ctx);
+
+        assert!(
+            text.contains("✗ UPD pk=3"),
+            "pre-LW collision must be visible in reconciler:\n{}",
+            text
+        );
+        assert!(
+            text.contains("✗ UPD pk=5"),
+            "post-HW-stamped live collision must be visible in reconciler:\n{}",
+            text
+        );
+        assert!(
+            text.contains("1 passthrough"),
+            "in-window live passthrough must be counted (excluding pre-chunk CDC):\n{}",
+            text
+        );
+    }
+
+    #[test]
+    fn reconciler_lane_handles_same_lsn_multi_row_collisions_passthroughs_and_chunk_isolation() {
+        use hydroscope::event::{
+            CdcBody, ChunkCollisionBody, ChunkCompletedBody, ChunkMode, ChunkSelectedBody, Op,
+            WatermarkLevel, WatermarkReceivedBody, WatermarkWrittenBody,
+        };
+
+        let t0 = Utc::now();
+        let at = |ms: i64| t0 + chrono::Duration::milliseconds(ms);
+        let shared_lsn = "binlog.000042:1152";
+
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(1), ts: at(0), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw1".into(), chunk_id: 1,
+        }));
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1, seq: Some(2), ts: at(1), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, request_id: "1".into(), dump_id: "d1".into(),
+            table: "app.orders".into(), mode: ChunkMode::Range,
+            pk_min: Some("1".into()), pk_max: Some("10".into()), start_after_pk: None,
+            row_count: 10, final_chunk: false, fingerprint: "fp1".into(),
+        }));
+        s.apply(TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1, seq: Some(3), ts: at(5), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw1".into(), chunk_id: 1,
+            lsn: "binlog.000042:1000".into(), latency_ms: Some(5),
+        }));
+        // Two distinct rows colliding at the exact same LSN BEFORE paired CDCs arrive.
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(4), ts: at(10), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: Some("5".into()),
+            cause_lsn: shared_lsn.into(), cause_op: Op::Update, cause_tx_id: None,
+        }));
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(5), ts: at(11), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: Some("6".into()),
+            cause_lsn: shared_lsn.into(), cause_op: Op::Update, cause_tx_id: None,
+        }));
+
+        let mut ctx = test_context();
+        ctx.state = s;
+        let before_cdc = render_to_text(160, 40, &ctx);
+        assert!(
+            before_cdc.contains("✗ UPD pk=5") && before_cdc.contains("✗ UPD pk=6"),
+            "both same-LSN collisions must render before paired CDCs arrive:\n{}",
+            before_cdc
+        );
+
+        // Now deliver paired CDCs PLUS two non-colliding CDCs sharing the same LSN
+        // (one on another table, one on an out-of-range PK in app.orders).
+        ctx.state.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(6), ts: at(20), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Update,
+            table: "app.orders".into(), pk: "5".into(), tx_id: None,
+        }));
+        ctx.state.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(7), ts: at(21), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Update,
+            table: "app.orders".into(), pk: "6".into(), tx_id: None,
+        }));
+        ctx.state.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(8), ts: at(22), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Update,
+            table: "app.accounts".into(), pk: "99".into(), tx_id: None,
+        }));
+        ctx.state.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(9), ts: at(23), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Update,
+            table: "app.orders".into(), pk: "999".into(), tx_id: None,
+        }));
+
+        let after_cdc = render_to_text(160, 40, &ctx);
+        assert!(
+            after_cdc.contains("✗ UPD pk=5") && after_cdc.contains("✗ UPD pk=6"),
+            "both colliding same-LSN rows must render after CDCs arrive:\n{}",
+            after_cdc
+        );
+        assert!(
+            !after_cdc.contains("✗ UPD pk=99") && !after_cdc.contains("✗ UPD pk=999"),
+            "non-colliding same-LSN rows must not be misclassified as collisions:\n{}",
+            after_cdc
+        );
+        assert!(
+            after_cdc.contains("2 passthrough"),
+            "both non-colliding same-LSN rows must count as passthroughs:\n{}",
+            after_cdc
+        );
+
+        // Complete chunk 1 and open chunk 2: chunk 1's collision LSN must not bleed into chunk 2.
+        ctx.state.apply(TapEvent::ChunkCompleted(ChunkCompletedBody {
+            v: 1, seq: Some(10), ts: at(30), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, request_id: "1".into(), table: "app.orders".into(),
+            emitted: 8, excluded: 2, last_pk: Some("10".into()),
+            lsn: "binlog.000042:1200".into(), duration_ms: 30, final_chunk: false,
+        }));
+        ctx.state.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(11), ts: at(40), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw2".into(), chunk_id: 2,
+        }));
+        ctx.state.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1, seq: Some(12), ts: at(41), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 2, request_id: "1".into(), dump_id: "d1".into(),
+            table: "app.orders".into(), mode: ChunkMode::Range,
+            pk_min: Some("11".into()), pk_max: Some("20".into()), start_after_pk: Some("10".into()),
+            row_count: 10, final_chunk: true, fingerprint: "fp2".into(),
+        }));
+        ctx.state.apply(TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1, seq: Some(13), ts: at(45), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw2".into(), chunk_id: 2,
+            lsn: "binlog.000042:1300".into(), latency_ms: Some(5),
+        }));
+
+        let chunk2_text = render_to_text(160, 40, &ctx);
+        assert!(
+            !chunk2_text.contains("✗ UPD pk=5") && !chunk2_text.contains("✗ UPD pk=6"),
+            "previous chunk collisions must not bleed into chunk 2:\n{}",
+            chunk2_text
+        );
+        assert!(
+            !chunk2_text.contains("passthrough"),
+            "previous chunk CDCs must not bleed into chunk 2:\n{}",
+            chunk2_text
+        );
+    }
+
+    #[test]
+    fn clip_right_uses_unicode_display_width_for_cjk_and_emoji() {
+        use unicode_width::UnicodeWidthStr;
+
+        let cjk = clip_right("注文履歴商品", 6);
+        assert!(
+            UnicodeWidthStr::width(cjk.as_str()) <= 6,
+            "CJK clipped string {:?} exceeded 6 display columns ({})",
+            cjk,
+            UnicodeWidthStr::width(cjk.as_str())
+        );
+        assert_eq!(cjk, "注文…");
+
+        let emoji = clip_right("🔥🔥🔥🔥", 5);
+        assert!(
+            UnicodeWidthStr::width(emoji.as_str()) <= 5,
+            "emoji clipped string {:?} exceeded 5 display columns ({})",
+            emoji,
+            UnicodeWidthStr::width(emoji.as_str())
+        );
+        assert_eq!(emoji, "🔥🔥…");
+
+        let combining = clip_right("e\u{0301}abcdef", 3);
+        assert!(
+            UnicodeWidthStr::width(combining.as_str()) <= 3,
+            "combining clipped string {:?} exceeded 3 display columns",
+            combining
+        );
+        assert_eq!(combining, "e\u{0301}a…");
+    }
+
+    #[test]
+    fn error_banner_expires_on_wall_clock_when_stream_halts() {
+        use hydroscope::event::ErrorBody;
+        use std::time::Duration;
+
+        let mut ctx = test_context();
+        let now = Utc::now();
+        ctx.state.apply(TapEvent::Error(ErrorBody {
+            v: 1,
+            seq: Some(1),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            class: "TransientFailure".into(),
+            message: "stream stalled after error".into(),
+            context: None,
+        }));
+        // Stream halted: last_ts == err.ts, but wall clock advanced >30s.
+        ctx.state.latest_error_received_at = Some(Instant::now() - Duration::from_secs(35));
+
+        let text = render_to_text(120, 10, &ctx);
+        let banner_row = text.lines().nth(1).unwrap_or("");
+        assert!(
+            !banner_row.contains("ERROR"),
+            "error banner must expire after 30s wall-clock even if stream halts; got: {:?}",
+            banner_row
+        );
+        assert!(
+            banner_row.contains("connected"),
+            "banner must fall back to connection status; got: {:?}",
+            banner_row
+        );
+    }
+
+    #[test]
+    fn reconciler_lane_height_one_shows_hidden_lines_hint() {
+        let mut ctx = test_context();
+        ctx.state = state_after(chunk42_scenario(), CHUNK42_RENDER_PREFIX);
+        // Area height 3 => border top (1) + inner height 1 + border bottom (1).
+        let backend = TestBackend::new(40, 3);
+        let mut terminal = Terminal::new(backend).expect("create test terminal");
+        terminal
+            .draw(|f| super::reconciler_lane(f, f.area(), &ctx))
+            .expect("render reconciler");
+        let text = buffer_to_text(terminal.backend().buffer());
+        let inner_row = text.lines().nth(1).unwrap_or("");
+        assert!(
+            inner_row.contains("hidden"),
+            "inner.height == 1 must display hidden-lines hint on row 0; got: {:?}",
+            inner_row
+        );
+    }
+
+    #[test]
+    fn banner_clips_all_states_to_narrow_widths_with_ellipsis() {
+        use hydroscope::event::{ErrorBody, StandbyReason, StreamStandbyBody};
+        use unicode_width::UnicodeWidthStr;
+
+        let check_banner_at = |ctx: &AppContext, label: &str, width: u16| {
+            let backend = TestBackend::new(width, 1);
+            let mut terminal = Terminal::new(backend).expect("create test terminal");
+            terminal
+                .draw(|f| super::banner(f, f.area(), ctx))
+                .expect("render banner");
+            let row = buffer_to_text(terminal.backend().buffer());
+            let row = row.trim_end_matches('\n');
+            assert!(
+                UnicodeWidthStr::width(row) <= width as usize,
+                "{} banner exceeded width {}: {:?}",
+                label,
+                width,
+                row
+            );
+            assert!(
+                row.ends_with('…'),
+                "{} banner must clip with ellipsis at narrow width {}: {:?}",
+                label,
+                width,
+                row
+            );
+        };
+
+        // Standby
+        let mut standby_ctx = test_context();
+        standby_ctx.state.standby = Some(StreamStandbyBody {
+            v: 1,
+            seq: None,
+            ts: Utc::now(),
+            run_id: "r".into(),
+            source_id: "s".into(),
+            queue_full_ms: 1250,
+            queue_capacity: 65536,
+            reason: StandbyReason::QueueFull,
+            message: "DBLog is on standby waiting for reader to advance".into(),
+        });
+
+        // Error
+        let mut err_ctx = test_context();
+        err_ctx.state.latest_error = Some(ErrorBody {
+            v: 1,
+            seq: Some(1),
+            ts: Utc::now(),
+            run_id: "r".into(),
+            source_id: "s".into(),
+            class: "WatermarkSequenceException".into(),
+            message: "very long error message that overflows narrow terminals".into(),
+            context: None,
+        });
+
+        // ParseError
+        let mut parse_ctx = test_context();
+        parse_ctx.parse_errors.push_back((
+            "{\"kind\":\"cdc\",\"broken\":true}".into(),
+            "missing required field `seq` on event".into(),
+        ));
+
+        // Pending
+        let mut pending_ctx = test_context();
+        pending_ctx.connection = ConnectionStatus::Pending;
+
+        // Disconnected
+        let mut disc_ctx = test_context();
+        disc_ctx.connection = ConnectionStatus::Disconnected;
+        disc_ctx.last_disconnect =
+            Some("transport error: connection refused on 127.0.0.1:8085".into());
+
+        // Closed
+        let mut closed_ctx = test_context();
+        closed_ctx.connection = ConnectionStatus::Closed;
+        closed_ctx.last_disconnect = Some("server closed connection".into());
+
+        // Connected (full speed)
+        let conn_full_ctx = test_context();
+
+        // Connected (step mode)
+        let conn_step_ctx = test_context();
+        conn_step_ctx.pace.toggle_step();
+
+        // Connected (slowdown 10000 ms/event, reserved width 25)
+        let conn_slow_ctx = test_context();
+        conn_slow_ctx.pace.set_delay_ms(10_000);
+
+        // Finished
+        let mut fin_ctx = test_context();
+        fin_ctx.connection = ConnectionStatus::Finished;
+
+        for width in [1u16, 5, 10, 20] {
+            check_banner_at(&standby_ctx, "Standby", width);
+            check_banner_at(&err_ctx, "Error", width);
+            check_banner_at(&parse_ctx, "ParseError", width);
+            check_banner_at(&pending_ctx, "Pending", width);
+            check_banner_at(&disc_ctx, "Disconnected", width);
+            check_banner_at(&closed_ctx, "Closed", width);
+            check_banner_at(&conn_step_ctx, "Connected(step)", width);
+            check_banner_at(&conn_slow_ctx, "Connected(10000ms)", width);
+            check_banner_at(&fin_ctx, "Finished", width);
+            if width < 15 {
+                // Full-speed Connected reserved width is 15; at widths 1, 5, 10 it must clip.
+                check_banner_at(&conn_full_ctx, "Connected(full)", width);
+            }
+        }
+        check_banner_at(&standby_ctx, "Standby", 32);
+        check_banner_at(&err_ctx, "Error", 32);
+        check_banner_at(&parse_ctx, "ParseError", 32);
+        check_banner_at(&disc_ctx, "Disconnected", 32);
+    }
+
+    #[test]
+    fn join_table_pk_never_exceeds_cell_width_below_ten_columns() {
+        use unicode_width::UnicodeWidthStr;
+
+        for width in 0..=40 {
+            let ascii = join_table_pk("app.orders", "10023456", width);
+            assert!(
+                UnicodeWidthStr::width(ascii.as_str()) <= width,
+                "ASCII join_table_pk overflowed width {}: {:?} (display width {})",
+                width,
+                ascii,
+                UnicodeWidthStr::width(ascii.as_str())
+            );
+
+            let cjk = join_table_pk("注文.明細テーブル", "キー値12345", width);
+            assert!(
+                UnicodeWidthStr::width(cjk.as_str()) <= width,
+                "CJK join_table_pk overflowed width {}: {:?} (display width {})",
+                width,
+                cjk,
+                UnicodeWidthStr::width(cjk.as_str())
+            );
+        }
     }
 
     // ---- Anatomy-section PNG generator -----------------------------------
@@ -2074,35 +3074,261 @@ mod tests {
         }
     }
 
-}
+    #[test]
+    fn same_lsn_passthrough_is_not_mislabeled_as_collision_in_source_or_sink() {
+        use hydroscope::event::{
+            CdcBody, ChunkCollisionBody, ChunkMode, ChunkSelectedBody, Op, Origin, SinkEventBody,
+            WatermarkLevel, WatermarkReceivedBody, WatermarkWrittenBody,
+        };
 
-// ---------------------------------------------------------------------------
-// Footer
-// ---------------------------------------------------------------------------
+        let t0 = Utc::now();
+        let at = |ms: i64| t0 + chrono::Duration::milliseconds(ms);
+        let shared_lsn = "0/200";
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(1), ts: at(0), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw1".into(), chunk_id: 1,
+        }));
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1, seq: Some(2), ts: at(1), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, request_id: "1".into(), dump_id: "d1".into(),
+            table: "app.orders".into(), mode: ChunkMode::Range,
+            pk_min: Some("1".into()), pk_max: Some("10".into()), start_after_pk: None,
+            row_count: 10, final_chunk: false, fingerprint: "fp1".into(),
+        }));
+        s.apply(TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1, seq: Some(3), ts: at(2), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw1".into(), chunk_id: 1,
+            lsn: "0/100".into(), latency_ms: Some(2),
+        }));
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(4), ts: at(3), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Update,
+            table: "app.orders".into(), pk: "2".into(), tx_id: None,
+        }));
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(5), ts: at(4), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Insert,
+            table: "app.accounts".into(), pk: "99".into(), tx_id: None,
+        }));
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(6), ts: at(5), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: Some("2".into()),
+            cause_lsn: shared_lsn.into(), cause_op: Op::Update, cause_tx_id: None,
+        }));
+        s.apply(TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(7), ts: at(6), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Update,
+            table: "app.orders".into(), pk: "2".into(), origin: Origin::Log,
+            tx_id: None, dump_id: None, chunk_id: Some(1), sink_name: "pg".into(),
+        }));
+        s.apply(TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(8), ts: at(7), run_id: "r".into(), source_id: "s".into(),
+            lsn: shared_lsn.into(), op: Op::Insert,
+            table: "app.accounts".into(), pk: "99".into(), origin: Origin::Log,
+            tx_id: None, dump_id: None, chunk_id: Some(1), sink_name: "pg".into(),
+        }));
 
-fn footer(f: &mut Frame, area: Rect, _ctx: &AppContext) {
-    let key_style = body().fg(BLUE).reversed();
-    // Build both forms; pick whichever fits `area.width`. Measuring the
-    // full form rather than hardcoding a threshold keeps the choice in
-    // sync with future edits to either span list.
-    let full_spans = vec![
-        Span::styled(" q ",     key_style), Span::styled(" quit   ",         gray_s()),
-        Span::styled(" space ", key_style), Span::styled(" step / advance ", gray_s()),
-        Span::styled(" s ",     key_style), Span::styled(" toggle step ",    gray_s()),
-        Span::styled(" n/m ",   key_style), Span::styled(" slower / faster ", gray_s()),
-        Span::styled(" f ",     key_style), Span::styled(" full speed ",     gray_s()),
-    ];
-    let full_len: usize = full_spans.iter().map(|s| s.content.chars().count()).sum();
-    let l = if (area.width as usize) >= full_len {
-        Line::from(full_spans)
-    } else {
-        Line::from(vec![
-            Span::styled(" q ",     key_style), Span::styled(" quit ",  gray_s()),
-            Span::styled(" space ", key_style), Span::styled(" step ",  gray_s()),
-            Span::styled(" s ",     key_style), Span::styled(" stop ",  gray_s()),
-            Span::styled(" n/m ",   key_style), Span::styled(" pace ",  gray_s()),
-            Span::styled(" f ",     key_style), Span::styled(" fast ",  gray_s()),
-        ])
-    };
-    f.render_widget(Paragraph::new(l).style(body()), area);
+        let mut ctx = test_context();
+        ctx.state = s;
+        let rendered = render_to_text(160, 40, &ctx);
+
+        let colliding_src = rendered
+            .lines()
+            .find(|l| l.contains("orders / 2") && l.contains("cdc"))
+            .expect("colliding source row present");
+        assert!(
+            colliding_src.contains("collision in chunk 1"),
+            "colliding CDC must note collision in chunk 1: {}",
+            colliding_src
+        );
+
+        let passthrough_src = rendered
+            .lines()
+            .find(|l| l.contains("accounts / 99") && l.contains("cdc"))
+            .expect("passthrough source row present");
+        assert!(
+            !passthrough_src.contains("collision in chunk 1"),
+            "non-colliding same-LSN CDC must not be labeled collision: {}",
+            passthrough_src
+        );
+
+        let colliding_sink = rendered
+            .lines()
+            .find(|l| l.contains("orders / 2") && l.contains("LOG"))
+            .expect("colliding sink row present");
+        assert!(
+            colliding_sink.contains("chunk 1 · LOG WON"),
+            "colliding sink row must render LOG WON: {}",
+            colliding_sink
+        );
+
+        let passthrough_sink = rendered
+            .lines()
+            .find(|l| l.contains("accounts / 99") && l.contains("LOG"))
+            .expect("passthrough sink row present");
+        assert!(
+            passthrough_sink.contains("chunk 1 · IN-WINDOW"),
+            "non-colliding same-LSN sink row must render IN-WINDOW, not LOG WON: {}",
+            passthrough_sink
+        );
+    }
+
+    #[test]
+    fn reconciler_lane_does_not_double_count_previously_evicted_pk_in_later_colliding_tx() {
+        use hydroscope::event::{
+            CdcBody, ChunkCollisionBody, ChunkMode, ChunkSelectedBody, Op, WatermarkLevel,
+            WatermarkReceivedBody, WatermarkWrittenBody,
+        };
+
+        let t0 = Utc::now();
+        let at = |ms: i64| t0 + chrono::Duration::milliseconds(ms);
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(1), ts: at(0), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw1".into(), chunk_id: 1,
+        }));
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1, seq: Some(2), ts: at(1), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, request_id: "1".into(), dump_id: "d1".into(),
+            table: "app.orders".into(), mode: ChunkMode::Range,
+            pk_min: Some("1".into()), pk_max: Some("10".into()), start_after_pk: None,
+            row_count: 10, final_chunk: false, fingerprint: "fp1".into(),
+        }));
+        s.apply(TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1, seq: Some(3), ts: at(2), run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw1".into(), chunk_id: 1,
+            lsn: "0/1000".into(), latency_ms: Some(2),
+        }));
+        // Tx1 at 0/1001 updates pk=5 -> collides and evicts pk=5.
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(4), ts: at(3), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: Some("5".into()),
+            cause_lsn: "0/1001".into(), cause_op: Op::Update, cause_tx_id: None,
+        }));
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(5), ts: at(4), run_id: "r".into(), source_id: "s".into(),
+            lsn: "0/1001".into(), op: Op::Update,
+            table: "app.orders".into(), pk: "5".into(), tx_id: None,
+        }));
+        // Tx2 at 0/1002 updates pk=6 (collides) AND updates pk=5 again (already evicted, NOT a collision).
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(6), ts: at(5), run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: Some("6".into()),
+            cause_lsn: "0/1002".into(), cause_op: Op::Update, cause_tx_id: None,
+        }));
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(7), ts: at(6), run_id: "r".into(), source_id: "s".into(),
+            lsn: "0/1002".into(), op: Op::Update,
+            table: "app.orders".into(), pk: "6".into(), tx_id: None,
+        }));
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(8), ts: at(7), run_id: "r".into(), source_id: "s".into(),
+            lsn: "0/1002".into(), op: Op::Update,
+            table: "app.orders".into(), pk: "5".into(), tx_id: None,
+        }));
+
+        let mut ctx = test_context();
+        ctx.state = s;
+        let rendered = render_to_text(160, 40, &ctx);
+
+        let pk5_hits = rendered.matches("✗ UPD pk=5").count();
+        assert_eq!(
+            pk5_hits, 1,
+            "previously evicted pk=5 touched in later colliding tx must not be double-counted:\n{}",
+            rendered
+        );
+        assert!(
+            rendered.contains("1 passthrough"),
+            "non-colliding re-update of already-evicted pk=5 must count as 1 passthrough:\n{}",
+            rendered
+        );
+    }
+
+    #[test]
+    fn narrow_sidebar_helpers_and_title_bar_never_exceed_display_width() {
+        use unicode_width::UnicodeWidthStr;
+
+        for width in [6usize, 10, 14, 18, 20] {
+            let pk_label = clip_sidebar_pk("UPD", "{tenant_id=17001234,order_id=99999}", width);
+            let pk_line_w = UnicodeWidthStr::width("  ✗ ") + UnicodeWidthStr::width(pk_label.as_str());
+            assert!(
+                pk_line_w <= width,
+                "clip_sidebar_pk overflowed width {}: {:?} (total {})",
+                width,
+                pk_label,
+                pk_line_w
+            );
+
+            for table_name in [
+                "production_analytics.customer_order_line_items",
+                "app.注文履歴商品詳細テーブル",
+            ] {
+                for line in render_table_line(table_name, width) {
+                    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    let w = UnicodeWidthStr::width(text.as_str());
+                    assert!(
+                        w <= width,
+                        "render_table_line({:?}, {}) overflowed: {:?} (w={})",
+                        table_name,
+                        width,
+                        text,
+                        w
+                    );
+                }
+            }
+
+            for line in render_pk_range(
+                "{tenant_id=17001234,order_id=1001}",
+                "{tenant_id=17001234,order_id=1040}",
+                width,
+            ) {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let w = UnicodeWidthStr::width(text.as_str());
+                assert!(
+                    w <= width,
+                    "render_pk_range overflowed width {}: {:?} (w={})",
+                    width,
+                    text,
+                    w
+                );
+            }
+
+            let list_chunk = ActiveChunk {
+                chunk_id: 1,
+                pk_min: Some("{tenant_id=17001234,order_id=1001}".into()),
+                pk_max: Some("{tenant_id=17001234,order_id=1040}".into()),
+                row_count: Some(10),
+                excluded: 5,
+                excluded_pks: vec![
+                    "{tenant_id=17001234,order_id=1005}".into(),
+                    "{tenant_id=17001234,order_id=1006}".into(),
+                ],
+                ..ActiveChunk::default()
+            };
+            for line in super::render_buffer_list_mode(&list_chunk, width) {
+                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                let w = UnicodeWidthStr::width(text.as_str());
+                assert!(
+                    w <= width,
+                    "render_buffer_list_mode overflowed width {}: {:?} (w={})",
+                    width,
+                    text,
+                    w
+                );
+            }
+        }
+
+        // Narrow title bar must clip cleanly with ellipsis instead of hard-cutting source_id.
+        let mut ctx = test_context();
+        ctx.state.run_id = Some("run-12345678-abcdefgh".into());
+        ctx.state.source_id = Some("very-long-production-postgres-source-identifier".into());
+        let narrow_frame = render_to_text(40, 12, &ctx);
+        let title_row = narrow_frame.lines().next().unwrap_or("");
+        assert!(
+            title_row.contains('…'),
+            "narrow title bar must clip with ellipsis: {:?}",
+            title_row
+        );
+    }
 }

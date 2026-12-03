@@ -4,18 +4,20 @@ import io.github.aandreakis.dblog.runtime.sql.RuntimeSqlSupport;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.Objects;
 
 /**
  * Dialect-agnostic JDBC connection-opening helpers shared across adapter modules.
  *
  * <p>Opens a JDBC connection from a {@link RelationalSourceConfig}, applies the narrow runtime
- * session defaults ({@code autoCommit=true}, {@code READ_COMMITTED}, best-effort network
- * timeout) via {@link RuntimeSqlSupport#configureRuntimeSqlConnection(Connection)}, and closes
- * the connection with suppressed-exception chaining if session setup fails.
+ * session defaults ({@code autoCommit=true}, {@code READ_COMMITTED}, best-effort network timeout
+ * resolved from {@code sql.networkTimeout} or {@code jdbc.networkTimeout}) via
+ * {@link RuntimeSqlSupport#configureRuntimeSqlConnection(Connection, Duration)}, and closes the
+ * connection with suppressed-exception chaining if session setup fails.
  *
- * <p>Forward-compatible: the body is plain JDBC — nothing dialect-specific. Future SQL Server
- * or Oracle adapters can reuse it unchanged.
+ * <p>Forward-compatible: the body is plain JDBC and dialect-neutral. Future SQL Server or Oracle
+ * adapters can reuse it unchanged.
  */
 public final class AdapterConnectionSupport {
   private AdapterConnectionSupport() {}
@@ -33,10 +35,11 @@ public final class AdapterConnectionSupport {
       RelationalSourceConfig config, String dialectLabel) throws SQLException {
     Objects.requireNonNull(config, "config");
     Objects.requireNonNull(dialectLabel, "dialectLabel");
+    Duration networkTimeout = RuntimeSqlSupport.resolveNetworkTimeout(config.options());
     Connection connection =
         DriverManager.getConnection(config.jdbcUrl(), config.username(), config.password());
     try {
-      RuntimeSqlSupport.configureRuntimeSqlConnection(connection);
+      RuntimeSqlSupport.configureRuntimeSqlConnection(connection, networkTimeout);
     } catch (SQLException | RuntimeException failure) {
       try {
         connection.close();
@@ -46,5 +49,17 @@ public final class AdapterConnectionSupport {
       throw failure;
     }
     return connection;
+  }
+
+  /**
+   * Configures an already-open SQL {@link Connection} using the runtime session defaults and the
+   * network timeout resolved from {@code config.options()}.
+   */
+  public static void configureRuntimeSqlConnection(
+      Connection connection, RelationalSourceConfig config) throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(config, "config");
+    RuntimeSqlSupport.configureRuntimeSqlConnection(
+        connection, RuntimeSqlSupport.resolveNetworkTimeout(config.options()));
   }
 }

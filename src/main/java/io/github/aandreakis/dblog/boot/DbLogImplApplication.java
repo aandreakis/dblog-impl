@@ -9,6 +9,8 @@ import io.github.aandreakis.dblog.tap.Tap;
 import io.github.aandreakis.dblog.tap.TapConfig;
 import io.github.aandreakis.dblog.verification.scenario.ScenarioModeExecutor;
 import java.util.List;
+import java.util.Objects;
+import java.util.function.IntConsumer;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -24,7 +26,22 @@ import org.springframework.context.annotation.Bean;
     })
 public class DbLogImplApplication {
   public static void main(String[] args) {
-    run(args, launcherArgs -> SpringApplication.run(DbLogImplApplication.class, launcherArgs));
+    run(
+        args,
+        launcherArgs -> SpringApplication.run(DbLogImplApplication.class, launcherArgs),
+        System::exit);
+  }
+
+  static int run(
+      String[] args,
+      SpringApplicationLauncher springApplicationLauncher,
+      IntConsumer exitHandler) {
+    Objects.requireNonNull(exitHandler, "exitHandler");
+    int exitCode = run(args, springApplicationLauncher);
+    if (exitCode != 0) {
+      exitHandler.accept(exitCode);
+    }
+    return exitCode;
   }
 
   static int run(String[] args, SpringApplicationLauncher springApplicationLauncher) {

@@ -2,15 +2,18 @@ package io.github.aandreakis.dblog.sink.jdbc;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.Statement;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class HikariTypedSinkConnectionPoolTests {
+  @TempDir Path tempDir;
+
   @Test
   void keepsTypedSinkH2DatabaseAvailableAcrossBorrowedConnections() throws Exception {
-    String jdbcUrl = "jdbc:h2:file:/tmp/dblog-typed-sink-pool-test-" + System.nanoTime();
+    String jdbcUrl = JdbcTypedChangeEventSink.h2JdbcUrl(tempDir.resolve("typed-sink-pool-test"));
     try (HikariTypedSinkConnectionPool pool =
         new HikariTypedSinkConnectionPool("org.h2.Driver", jdbcUrl, "typed-sink-pool")) {
       try (Connection first = pool.open(); Statement statement = first.createStatement()) {
@@ -23,13 +26,6 @@ class HikariTypedSinkConnectionPoolTests {
           var resultSet = statement.executeQuery("SELECT COUNT(*) FROM sample")) {
         assertThat(resultSet.next()).isTrue();
         assertThat(resultSet.getInt(1)).isEqualTo(1);
-      }
-    } finally {
-      try (Connection cleanup = DriverManager.getConnection(jdbcUrl + ";IFEXISTS=TRUE");
-          Statement statement = cleanup.createStatement()) {
-        statement.execute("DROP ALL OBJECTS DELETE FILES");
-      } catch (Exception ignored) {
-        // best-effort cleanup only
       }
     }
   }

@@ -84,9 +84,12 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
 
   public static String h2JdbcUrl(Path path) {
     Objects.requireNonNull(path, "path");
+    // WRITE_DELAY=0 flushes every committed mirror batch to disk before appendEvents returns,
+    // matching H2RuntimeStateStore so a hard crash after checkpoint advancement cannot lose
+    // up to H2's default 500ms write-behind window.
     return "jdbc:h2:file:"
         + path.toAbsolutePath().normalize().toString().replace('\\', '/')
-        + ";DB_CLOSE_ON_EXIT=FALSE";
+        + ";DB_CLOSE_ON_EXIT=FALSE;WRITE_DELAY=0";
   }
 
   /**
@@ -97,12 +100,27 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
   @Override
   public void validateCapturedSchemas(List<TableSchema> capturedSchemas) {
     Objects.requireNonNull(capturedSchemas, "capturedSchemas");
+    Map<String, TableId> mirrorOwners = new LinkedHashMap<>();
+    List<Map.Entry<TableId, TargetTable>> prepared = new ArrayList<>(capturedSchemas.size());
+    for (TableSchema schema : capturedSchemas) {
+      TargetTable target = TargetTable.from(schema);
+      TableId existingOwner = mirrorOwners.putIfAbsent(target.mirrorTableName, schema.tableId());
+      if (existingOwner != null && !existingOwner.equals(schema.tableId())) {
+        throw new IllegalStateException(
+            "Mirror table name collision ("
+                + target.mirrorTableName
+                + ") between "
+                + existingOwner.displayName()
+                + " and "
+                + schema.tableId().displayName());
+      }
+      prepared.add(Map.entry(schema.tableId(), target));
+    }
     withTransaction(
         connection -> {
-          for (TableSchema schema : capturedSchemas) {
-            TargetTable target = TargetTable.from(schema);
-            ensureMirrorTable(connection, target);
-            targetTablesBySource.put(schema.tableId(), target);
+          for (Map.Entry<TableId, TargetTable> entry : prepared) {
+            ensureMirrorTable(connection, entry.getValue());
+            targetTablesBySource.put(entry.getKey(), entry.getValue());
           }
           return null;
         });
@@ -117,6 +135,9 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
     // Group events by source TableId so we can prepare one MERGE and one DELETE statement per
     // target table and batch that table's writes. Each table's events keep their order.
     Map<TableId, List<ChangeEvent>> grouped = new LinkedHashMap<>();
+    long batchTotal = 0L;
+    long batchLog = 0L;
+    long batchSelect = 0L;
     for (ChangeEvent event : events) {
       OperationType op = event.operationType();
       if (op == OperationType.WATERMARK || op == OperationType.HEARTBEAT) {
@@ -130,6 +151,12 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
         continue;
       }
       grouped.computeIfAbsent(event.tableId(), key -> new ArrayList<>()).add(event);
+      batchTotal++;
+      if (event.captureOrigin() == CaptureOrigin.LOG) {
+        batchLog++;
+      } else if (event.captureOrigin() == CaptureOrigin.SELECT) {
+        batchSelect++;
+      }
     }
     if (grouped.isEmpty()) {
       return;
@@ -141,6 +168,10 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
           }
           return null;
         });
+    // Advance counters only after the H2 transaction has committed cleanly.
+    totalEvents.addAndGet(batchTotal);
+    logEvents.addAndGet(batchLog);
+    selectEvents.addAndGet(batchSelect);
   }
 
   /**
@@ -160,7 +191,7 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
   public Optional<Object> loadFirstNonNullAfterValue(TableId tableId, String columnName) {
     TargetTable target = requireKnownTable(tableId);
     requireNonBlank(columnName, "columnName");
-    String quotedColumn = target.quotedColumnNames.get(columnName.toLowerCase(Locale.ROOT));
+    String quotedColumn = target.quotedColumnName(columnName);
     if (quotedColumn == null) {
       // Unknown column → empty result (rather than throw). Matches the original sink's
       // behavior for queries against columns that aren't part of the captured schema.
@@ -216,7 +247,7 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
             for (int index = 0; index < target.primaryKeyColumnNames.size(); index++) {
               String pkColumn = target.primaryKeyColumnNames.get(index);
               Object value = primaryKey.get(pkColumn);
-              bindValue(statement, index + 1, value, target.columnNeutralTypes.get(pkColumn));
+              bindValue(statement, index + 1, value, target.primaryKeyColumnSqlTypes.get(index));
             }
             try (ResultSet resultSet = statement.executeQuery()) {
               if (!resultSet.next()) {
@@ -272,12 +303,6 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
     boolean deleteBatched = false;
     try {
       for (ChangeEvent event : events) {
-        totalEvents.incrementAndGet();
-        if (event.captureOrigin() == CaptureOrigin.LOG) {
-          logEvents.incrementAndGet();
-        } else if (event.captureOrigin() == CaptureOrigin.SELECT) {
-          selectEvents.incrementAndGet();
-        }
         if (event.operationType() == OperationType.DELETE) {
           if (mergeBatched) {
             // The upserts before this delete come first in event order.
@@ -327,7 +352,7 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
     for (int index = 0; index < target.primaryKeyColumnNames.size(); index++) {
       String pkColumn = target.primaryKeyColumnNames.get(index);
       Object value = primaryKey.get(pkColumn);
-      bindValue(statement, index + 1, value, target.columnNeutralTypes.get(pkColumn));
+      bindValue(statement, index + 1, value, target.primaryKeyColumnSqlTypes.get(index));
     }
   }
 
@@ -337,15 +362,15 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
     for (int index = 0; index < target.allColumnNames.size(); index++) {
       String columnName = target.allColumnNames.get(index);
       Object value = source.containsKey(columnName) ? source.get(columnName) : null;
-      bindValue(statement, index + 1, value, target.columnNeutralTypes.get(columnName));
+      bindValue(statement, index + 1, value, target.allColumnSqlTypes.get(index));
     }
   }
 
   private static void bindValue(
-      PreparedStatement statement, int parameterIndex, Object value, NeutralColumnType type)
+      PreparedStatement statement, int parameterIndex, Object value, int sqlType)
       throws SQLException {
     if (value == null) {
-      statement.setNull(parameterIndex, sqlTypeFor(type));
+      statement.setNull(parameterIndex, sqlType);
       return;
     }
     if (value instanceof byte[] bytes) {
@@ -375,13 +400,13 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
     statement.setObject(parameterIndex, value.toString(), Types.VARCHAR);
   }
 
-  private static int sqlTypeFor(NeutralColumnType type) {
+  private static int sqlTypeFor(NeutralColumnType type, String sourceType) {
     if (type == null) {
       return Types.VARCHAR;
     }
     return switch (type) {
       case BOOLEAN -> Types.BOOLEAN;
-      case INTEGER -> Types.BIGINT;
+      case INTEGER -> isUnsigned64BitInteger(sourceType) ? Types.DECIMAL : Types.BIGINT;
       case FLOAT -> Types.DOUBLE;
       case DECIMAL -> Types.DECIMAL;
       case STRING, JSON, XML, ENUM_STRING, UNSUPPORTED -> Types.VARCHAR;
@@ -506,16 +531,27 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
 
   /** Pre-rendered mirror schema for one source table. */
   private record TargetTable(
+      String mirrorTableName,
       String quotedTableName,
       List<String> allColumnNames,
+      List<Integer> allColumnSqlTypes,
       List<String> primaryKeyColumnNames,
-      Map<String, NeutralColumnType> columnNeutralTypes,
-      Map<String, String> quotedColumnNames,
+      List<Integer> primaryKeyColumnSqlTypes,
+      Map<String, String> quotedColumnNamesExact,
+      Map<String, String> quotedColumnNamesLower,
       String createTableSql,
       String mergeSql,
       String deleteSql,
       String primaryKeyWhereClause,
       String primaryKeyOrderByClause) {
+
+    String quotedColumnName(String columnName) {
+      String exact = quotedColumnNamesExact.get(columnName);
+      if (exact != null) {
+        return exact;
+      }
+      return quotedColumnNamesLower.get(columnName.toLowerCase(Locale.ROOT));
+    }
 
     static TargetTable from(TableSchema schema) {
       List<ColumnDefinition> columns = schema.selectedColumns();
@@ -526,7 +562,8 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
                 + ": no selected columns");
       }
       List<String> allColumnNames = new ArrayList<>(columns.size());
-      Map<String, NeutralColumnType> typesByLowerName = new LinkedHashMap<>();
+      List<Integer> allColumnSqlTypes = new ArrayList<>(columns.size());
+      Map<String, String> quotedByExactName = new LinkedHashMap<>();
       Map<String, String> quotedByLowerName = new LinkedHashMap<>();
       List<String> quotedColumnDdls = new ArrayList<>(columns.size());
       List<String> quotedAllNames = new ArrayList<>(columns.size());
@@ -538,13 +575,16 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
                 + h2ColumnType(column.neutralType(), column.primaryKey(), column.sourceType()));
         quotedAllNames.add(quoted);
         allColumnNames.add(column.name());
-        typesByLowerName.put(column.name().toLowerCase(Locale.ROOT), column.neutralType());
-        quotedByLowerName.put(column.name().toLowerCase(Locale.ROOT), quoted);
+        allColumnSqlTypes.add(sqlTypeFor(column.neutralType(), column.sourceType()));
+        quotedByExactName.put(column.name(), quoted);
+        quotedByLowerName.putIfAbsent(column.name().toLowerCase(Locale.ROOT), quoted);
       }
       List<String> primaryKeyColumnNames = new ArrayList<>();
+      List<Integer> primaryKeyColumnSqlTypes = new ArrayList<>();
       List<String> quotedPrimaryKeyNames = new ArrayList<>();
       for (ColumnDefinition pk : schema.primaryKeyDefinitions()) {
         primaryKeyColumnNames.add(pk.name());
+        primaryKeyColumnSqlTypes.add(sqlTypeFor(pk.neutralType(), pk.sourceType()));
         quotedPrimaryKeyNames.add(quoteIdentifier(pk.name()));
       }
       if (primaryKeyColumnNames.isEmpty()) {
@@ -553,7 +593,8 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
                 + schema.tableId().displayName()
                 + ": source schema has no primary key");
       }
-      String quotedTableName = quoteIdentifier(MirrorTableNaming.deriveMirrorTableName(schema.tableId()));
+      String mirrorTableName = MirrorTableNaming.deriveMirrorTableName(schema.tableId());
+      String quotedTableName = quoteIdentifier(mirrorTableName);
       String createSql =
           "CREATE TABLE IF NOT EXISTS "
               + quotedTableName
@@ -577,10 +618,13 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
       String deleteSql = "DELETE FROM " + quotedTableName + " WHERE " + pkPredicate;
       String pkOrderBy = String.join(", ", quotedPrimaryKeyNames);
       return new TargetTable(
+          mirrorTableName,
           quotedTableName,
           List.copyOf(allColumnNames),
+          List.copyOf(allColumnSqlTypes),
           List.copyOf(primaryKeyColumnNames),
-          Map.copyOf(typesByLowerName),
+          List.copyOf(primaryKeyColumnSqlTypes),
+          Map.copyOf(quotedByExactName),
           Map.copyOf(quotedByLowerName),
           createSql,
           mergeSql,
@@ -613,17 +657,23 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
   private static final Pattern DECIMAL_SPEC_PATTERN =
       Pattern.compile(
           "(?:decimal|numeric)\\s*\\((\\d+)(?:\\s*,\\s*(\\d+))?\\)", Pattern.CASE_INSENSITIVE);
+  private static final Pattern BIGINT_TOKEN_PATTERN =
+      Pattern.compile("\\bbigint\\b", Pattern.CASE_INSENSITIVE);
+  private static final Pattern UNSIGNED_TOKEN_PATTERN =
+      Pattern.compile("\\b(?:unsigned|zerofill)\\b", Pattern.CASE_INSENSITIVE);
 
   /**
    * Returns the H2 column-type clause for a source column. For DECIMAL columns we parse the
    * source's declared precision and scale (e.g. {@code decimal(18,4)}) when the {@code
-   * sourceType} string carries it so the mirror preserves the source's scale exactly. Falls back
-   * to a wide default when the source type cannot be parsed.
+   * sourceType} string carries it so the mirror preserves the source's scale exactly. Unsigned
+   * 64-bit integer columns (such as MySQL {@code BIGINT UNSIGNED}) widen to {@code DECIMAL(20, 0)}
+   * because H2 {@code BIGINT} is signed 64-bit. Falls back to a wide default when the source type
+   * cannot be parsed.
    */
   private static String h2ColumnType(NeutralColumnType type, boolean primaryKey, String sourceType) {
     return switch (type) {
       case BOOLEAN -> "BOOLEAN";
-      case INTEGER -> "BIGINT";
+      case INTEGER -> isUnsigned64BitInteger(sourceType) ? "DECIMAL(20, 0)" : "BIGINT";
       case FLOAT -> "DOUBLE PRECISION";
       case DECIMAL -> {
         String parsed = parseDecimalSpec(sourceType);
@@ -640,6 +690,14 @@ public final class JdbcTypedChangeEventSink implements ChangeEventSink, SinkSche
       case TIMESTAMP -> "TIMESTAMP(6)";
       case UUID -> "UUID";
     };
+  }
+
+  private static boolean isUnsigned64BitInteger(String sourceType) {
+    if (sourceType == null || sourceType.isBlank()) {
+      return false;
+    }
+    return BIGINT_TOKEN_PATTERN.matcher(sourceType).find()
+        && UNSIGNED_TOKEN_PATTERN.matcher(sourceType).find();
   }
 
   private static String parseDecimalSpec(String sourceType) {

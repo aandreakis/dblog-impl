@@ -20,18 +20,105 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class JdbcDumpRequestRepository implements DumpRequestRepository {
+  private static final int ACTIVE_WINDOW_QUERY_BATCH_SIZE = 500;
+
   private final JdbcStateStoreSupport jdbc;
+  private final AtomicLong nextGeneratedIdHint = new AtomicLong(1L);
+  private final AtomicLong generatedIdCollisionCount = new AtomicLong(0L);
 
   public JdbcDumpRequestRepository(JdbcStateStoreSupport jdbc) {
     this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
   }
+
+  public long generatedIdCollisionCount() {
+    return generatedIdCollisionCount.get();
+  }
+
+  /**
+   * Loads active chunk watermark windows from {@code DUMP_TABLE_PROGRESS} for the given request
+   * ids. {@code DUMP_TABLE_PROGRESS} is the single persisted source of truth written while a chunk
+   * window is open.
+   */
+  public Map<String, ActiveChunkWindow> loadActiveChunkWindows(List<String> requestIds) {
+    if (requestIds == null || requestIds.isEmpty()) {
+      return Map.of();
+    }
+    List<String> distinctIds =
+        requestIds.stream().filter(Objects::nonNull).distinct().toList();
+    if (distinctIds.isEmpty()) {
+      return Map.of();
+    }
+    return jdbc.withTransaction(
+        connection -> {
+          LinkedHashMap<String, ActiveChunkWindow> windowsByRequestId = new LinkedHashMap<>();
+          for (int offset = 0; offset < distinctIds.size(); offset += ACTIVE_WINDOW_QUERY_BATCH_SIZE) {
+            List<String> batch =
+                distinctIds.subList(
+                    offset, Math.min(offset + ACTIVE_WINDOW_QUERY_BATCH_SIZE, distinctIds.size()));
+            String placeholders = String.join(", ", Collections.nCopies(batch.size(), "?"));
+            List<ActiveChunkWindow> rows =
+                jdbc.queryList(
+                    connection,
+                    "SELECT JOB_ID, TABLE_NAME_VALUE, ACTIVE_LOW_WATERMARK, ACTIVE_HIGH_WATERMARK, "
+                        + "ACTIVE_CHUNK_START_AFTER, LAST_COMPLETED_PRIMARY_KEY, REQUEST_UPPER_BOUND_PRIMARY_KEY "
+                        + "FROM DUMP_TABLE_PROGRESS "
+                        + "WHERE JOB_ID IN ("
+                        + placeholders
+                        + ") "
+                        + "AND ACTIVE_LOW_WATERMARK IS NOT NULL "
+                        + "AND ACTIVE_HIGH_WATERMARK IS NOT NULL "
+                        + "ORDER BY JOB_ID, TABLE_NAME_VALUE",
+                    resultSet -> {
+                      PrimaryKeyTuple startAfter =
+                          PrimaryKeyTupleCodec.decodeNullable(
+                              resultSet.getString("ACTIVE_CHUNK_START_AFTER"));
+                      PrimaryKeyTuple lastCompleted =
+                          PrimaryKeyTupleCodec.decodeNullable(
+                              resultSet.getString("LAST_COMPLETED_PRIMARY_KEY"));
+                      PrimaryKeyTuple upperBound =
+                          PrimaryKeyTupleCodec.decodeNullable(
+                              resultSet.getString("REQUEST_UPPER_BOUND_PRIMARY_KEY"));
+                      return new ActiveChunkWindow(
+                          resultSet.getString("JOB_ID"),
+                          resultSet.getString("TABLE_NAME_VALUE"),
+                          resultSet.getString("ACTIVE_LOW_WATERMARK"),
+                          resultSet.getString("ACTIVE_HIGH_WATERMARK"),
+                          startAfter == null ? null : startAfter.literal(),
+                          lastCompleted == null ? null : lastCompleted.literal(),
+                          upperBound == null ? null : upperBound.literal());
+                    },
+                    batch.toArray());
+            for (ActiveChunkWindow row : rows) {
+              windowsByRequestId.putIfAbsent(row.requestId(), row);
+            }
+          }
+          return Map.copyOf(windowsByRequestId);
+        });
+  }
+
+  public Optional<ActiveChunkWindow> loadActiveChunkWindow(String requestId) {
+    Objects.requireNonNull(requestId, "requestId");
+    return Optional.ofNullable(loadActiveChunkWindows(List.of(requestId)).get(requestId));
+  }
+
+  public record ActiveChunkWindow(
+      String requestId,
+      String tableDisplayName,
+      String lowWatermark,
+      String highWatermark,
+      String activeChunkStartAfter,
+      String lastCompletedPrimaryKey,
+      String requestUpperBoundPrimaryKey) {}
 
   @Override
   public void upsert(DumpRequest request) {
@@ -296,10 +383,10 @@ public final class JdbcDumpRequestRepository implements DumpRequestRepository {
                         + "AND r.REQUEST_SEQUENCE < ?",
                     rs -> rs.getString(1),
                     sequence);
-                case TABLE, PRIMARY_KEYS -> {
+                case TABLE -> {
                   TableId tableId = justCompletedRequest.tableId();
                   if (tableId == null) {
-                    // TABLE/PRIMARY_KEYS without a tableId is not a valid coordinator input;
+                    // TABLE without a tableId is not a valid coordinator input;
                     // fail closed by skipping rather than pruning anything.
                     yield List.of();
                   }
@@ -308,6 +395,29 @@ public final class JdbcDumpRequestRepository implements DumpRequestRepository {
                       "SELECT r.REQUEST_ID FROM DUMP_REQUEST r "
                           + "JOIN DUMP_REQUEST_STATUS s ON s.REQUEST_ID = r.REQUEST_ID "
                           + "WHERE r.SCOPE_VALUE IN ('TABLE', 'PRIMARY_KEYS') "
+                          + "AND r.DATABASE_NAME = ? "
+                          + "AND r.SCHEMA_NAME_VALUE = ? "
+                          + "AND r.TABLE_NAME_VALUE = ? "
+                          + "AND s.STATE_VALUE IN ('COMPLETED', 'FAILED') "
+                          + "AND r.REQUEST_SEQUENCE < ?",
+                      rs -> rs.getString(1),
+                      tableId.databaseName(),
+                      tableId.schemaName(),
+                      tableId.tableName(),
+                      sequence);
+                }
+                case PRIMARY_KEYS -> {
+                  TableId tableId = justCompletedRequest.tableId();
+                  if (tableId == null) {
+                    // PRIMARY_KEYS without a tableId is not a valid coordinator input;
+                    // fail closed by skipping rather than pruning anything.
+                    yield List.of();
+                  }
+                  yield jdbc.queryList(
+                      connection,
+                      "SELECT r.REQUEST_ID FROM DUMP_REQUEST r "
+                          + "JOIN DUMP_REQUEST_STATUS s ON s.REQUEST_ID = r.REQUEST_ID "
+                          + "WHERE r.SCOPE_VALUE = 'PRIMARY_KEYS' "
                           + "AND r.DATABASE_NAME = ? "
                           + "AND r.SCHEMA_NAME_VALUE = ? "
                           + "AND r.TABLE_NAME_VALUE = ? "
@@ -394,15 +504,64 @@ public final class JdbcDumpRequestRepository implements DumpRequestRepository {
               "dump request insert did not return a generated requestId");
         }
         long requestSequence = generatedKeys.getLong(1);
-        String requestId = Long.toString(requestSequence);
-        jdbc.update(
-            connection,
-            "UPDATE DUMP_REQUEST SET REQUEST_ID = ? WHERE REQUEST_SEQUENCE = ?",
-            requestId,
-            requestSequence);
-        return requestId;
+        long candidate = reserveNextGeneratedCandidate(requestSequence);
+        Set<String> existingRequestIds = null;
+        while (true) {
+          String requestId = Long.toString(candidate);
+          try {
+            jdbc.update(
+                connection,
+                "UPDATE DUMP_REQUEST SET REQUEST_ID = ? WHERE REQUEST_SEQUENCE = ?",
+                requestId,
+                requestSequence);
+            advanceGeneratedIdHintPast(candidate);
+            return requestId;
+          } catch (SQLException failure) {
+            if (!isDuplicateRequestIdViolation(failure) || candidate == Long.MAX_VALUE) {
+              throw failure;
+            }
+            generatedIdCollisionCount.incrementAndGet();
+            if (existingRequestIds == null) {
+              existingRequestIds = loadExistingRequestIds(connection);
+            } else {
+              existingRequestIds.add(requestId);
+            }
+            long nextCandidate = candidate;
+            do {
+              if (nextCandidate == Long.MAX_VALUE) {
+                throw failure;
+              }
+              nextCandidate = reserveNextGeneratedCandidate(nextCandidate + 1L);
+            } while (existingRequestIds.contains(Long.toString(nextCandidate)));
+            candidate = nextCandidate;
+          }
+        }
       }
     }
+  }
+
+  private long reserveNextGeneratedCandidate(long minimumCandidate) {
+    while (true) {
+      long hint = nextGeneratedIdHint.get();
+      long chosen = Math.max(minimumCandidate, hint);
+      long nextHint = chosen == Long.MAX_VALUE ? Long.MAX_VALUE : chosen + 1L;
+      if (nextGeneratedIdHint.compareAndSet(hint, nextHint)) {
+        return chosen;
+      }
+    }
+  }
+
+  private void advanceGeneratedIdHintPast(long assignedId) {
+    long nextHint = assignedId == Long.MAX_VALUE ? Long.MAX_VALUE : assignedId + 1L;
+    nextGeneratedIdHint.accumulateAndGet(nextHint, Math::max);
+  }
+
+  private Set<String> loadExistingRequestIds(Connection connection) throws SQLException {
+    return new HashSet<>(
+        jdbc.queryList(
+            connection,
+            "SELECT REQUEST_ID FROM DUMP_REQUEST WHERE REQUEST_ID IS NOT NULL",
+            resultSet -> resultSet.getString(1)));
   }
 
   private void insertDumpRequestKeys(Connection connection, DumpRequest request) throws SQLException {
@@ -707,23 +866,30 @@ public final class JdbcDumpRequestRepository implements DumpRequestRepository {
       if (!allowMissing) {
         return false;
       }
-      updated =
-          jdbc.update(
-              connection,
-              "INSERT INTO DUMP_REQUEST_STATUS (REQUEST_ID, SCOPE_VALUE, DATABASE_NAME, SCHEMA_NAME_VALUE, TABLE_NAME_VALUE, STATE_VALUE, ACTIVE_LOW_WATERMARK, ACTIVE_HIGH_WATERMARK, FAILURE_REASON, UPDATED_AT) "
-                  + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
-                  + "WHERE NOT EXISTS (SELECT 1 FROM DUMP_REQUEST_STATUS WHERE REQUEST_ID = ?)",
-              status.requestId(),
-              status.scope().name(),
-              status.tableId() == null ? null : status.tableId().databaseName(),
-              status.tableId() == null ? null : status.tableId().schemaName(),
-              status.tableId() == null ? null : status.tableId().tableName(),
-              status.state().name(),
-              null,
-              null,
-              status.failureReason(),
-              now,
-              status.requestId());
+      try {
+        updated =
+            jdbc.update(
+                connection,
+                "INSERT INTO DUMP_REQUEST_STATUS (REQUEST_ID, SCOPE_VALUE, DATABASE_NAME, SCHEMA_NAME_VALUE, TABLE_NAME_VALUE, STATE_VALUE, ACTIVE_LOW_WATERMARK, ACTIVE_HIGH_WATERMARK, FAILURE_REASON, UPDATED_AT) "
+                    + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+                    + "WHERE NOT EXISTS (SELECT 1 FROM DUMP_REQUEST_STATUS WHERE REQUEST_ID = ?)",
+                status.requestId(),
+                status.scope().name(),
+                status.tableId() == null ? null : status.tableId().databaseName(),
+                status.tableId() == null ? null : status.tableId().schemaName(),
+                status.tableId() == null ? null : status.tableId().tableName(),
+                status.state().name(),
+                null,
+                null,
+                status.failureReason(),
+                now,
+                status.requestId());
+      } catch (SQLException ex) {
+        if (isDuplicateRequestIdViolation(ex)) {
+          return false;
+        }
+        throw ex;
+      }
       if (updated == 0) {
         return false;
       }
@@ -753,7 +919,7 @@ public final class JdbcDumpRequestRepository implements DumpRequestRepository {
     }
   }
 
-  private static boolean isDuplicateRequestIdViolation(IllegalStateException exception) {
+  private static boolean isDuplicateRequestIdViolation(Throwable exception) {
     Throwable cause = exception;
     while (cause != null) {
       if (cause instanceof SQLException sqlException && "23505".equals(sqlException.getSQLState())) {

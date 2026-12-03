@@ -48,10 +48,25 @@ public final class JdbcPostgresSourceSchemaInspector {
       try (ResultSet resultSet = statement.executeQuery()) {
         List<ColumnDefinition> columns = new ArrayList<>();
         while (resultSet.next()) {
+          String columnName = resultSet.getString("column_name");
           int primaryKeyOrdinal = resultSet.getInt("primary_key_ordinal");
+          boolean generatedColumn = resultSet.getBoolean("generated_column");
+          if (generatedColumn) {
+            if (primaryKeyOrdinal > 0) {
+              throw new IllegalStateException(
+                  "PostgreSQL table "
+                      + tableId.displayName()
+                      + " uses generated column '"
+                      + columnName
+                      + "' in its primary key. PostgreSQL logical replication does not publish"
+                      + " generated columns, so tables with generated primary-key columns cannot"
+                      + " be captured.");
+            }
+            continue;
+          }
           columns.add(
               new ColumnDefinition(
-                  resultSet.getString("column_name"),
+                  columnName,
                   resultSet.getString("source_type"),
                   PostgresDialect.INSTANCE.neutralType(
                       resultSet.getString("type_name"), resultSet.getString("type_kind")),

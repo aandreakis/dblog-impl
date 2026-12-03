@@ -22,6 +22,7 @@
 use crate::event::*;
 use chrono::{DateTime, Utc};
 use std::collections::{HashSet, VecDeque};
+use std::time::Instant;
 
 /// Rolling-buffer caps — big enough to show history, bounded so the UI stays cheap.
 pub const DEFAULT_CAP_SOURCE: usize = 500;
@@ -32,6 +33,8 @@ pub const DEFAULT_CAP_HISTORY: usize = 32;
 /// in the source pane keeps its collision tint even after its chunk has
 /// aged out of `chunks_history` (cap 32).
 pub const DEFAULT_CAP_CAUSE_LSNS: usize = 2_000;
+/// Cap on per-chunk excluded PKs and cause LSNs while a chunk remains open.
+pub const DEFAULT_CAP_CHUNK_COLLISIONS: usize = 2_000;
 
 /// Source-log entry — one of the six source-log-facing kinds.
 ///
@@ -100,15 +103,22 @@ pub struct ActiveChunk {
     pub hw_written_ts: Option<DateTime<Utc>>,
     pub lw_received_ts: Option<DateTime<Utc>>,
     pub hw_received_ts: Option<DateTime<Utc>>,
+    pub lw_received_seq: Option<u64>,
+    pub hw_received_seq: Option<u64>,
     pub lw_received_lsn: Option<String>,
     pub hw_received_lsn: Option<String>,
     pub lw_latency_ms: Option<u64>,
     pub hw_latency_ms: Option<u64>,
     /// Canonical PK literals of rows excluded by in-window collisions.
     pub excluded_pks: Vec<String>,
-    /// Source-log LSNs that caused a collision on this chunk. UIs use this set
-    /// to tint CDC / sink.event rows whose `lsn` is in it.
+    /// Source-log LSNs that caused a collision on this chunk.
     pub cause_lsns: HashSet<String>,
+    /// Exact `(cause_lsn, excluded_pk)` pairs that collided on this chunk,
+    /// capped alongside `cause_lsns` so structured matching survives `source_log`
+    /// eviction without falling back to LSN-unscoped PK matching.
+    pub collision_pairs: HashSet<(String, String)>,
+    /// Collision LSNs emitted without an `excluded_pk` (schemaless path).
+    pub schemaless_cause_lsns: HashSet<String>,
     pub excluded: u64,
 }
 
@@ -165,6 +175,7 @@ pub struct State {
     pub chunks_history: VecDeque<ChunkSummary>,
     pub latest_request: Option<RequestTransitionBody>,
     pub latest_error: Option<ErrorBody>,
+    pub latest_error_received_at: Option<Instant>,
     pub latest_heartbeat: Option<StreamHeartbeatBody>,
     pub standby: Option<StreamStandbyBody>,
     pub last_resumed: Option<StreamResumedBody>,
@@ -172,13 +183,23 @@ pub struct State {
     pub cap_sink: usize,
     pub cap_history: usize,
     pub cap_cause_lsns: usize,
+    pub cap_chunk_collisions: usize,
     /// Sticky FIFO of all `chunk.collision.cause_lsn` values seen, bounded
-    /// by `cap_cause_lsns`. Drives `is_collision_cause_lsn` and
-    /// `collision_chunk_for_lsn` so tinting and "replaced pk in chunk N"
-    /// notes on CDC rows in `source_log` outlive the chunk's eviction
-    /// from history.
+    /// by `cap_cause_lsns`.
     cause_lsn_fifo: VecDeque<String>,
     cause_lsn_index: std::collections::HashMap<String, u64>,
+    /// Row-scoped collision identity `(cause_lsn, table, excluded_pk) -> chunk_id`
+    /// plus a schemaless fallback `(cause_lsn, table) -> chunk_id` so multi-row
+    /// same-LSN transactions only highlight the colliding row.
+    cause_row_fifo: VecDeque<(String, Option<String>, String)>,
+    cause_row_index: std::collections::HashMap<(String, Option<String>, String), u64>,
+    schemaless_cause_fifo: VecDeque<(String, Option<String>)>,
+    schemaless_cause_index: std::collections::HashMap<(String, Option<String>), u64>,
+    /// FIFOs tracking insertion order for active chunk collision sets so open
+    /// chunks remain bounded by `cap_chunk_collisions`.
+    active_chunk_cause_lsn_fifo: VecDeque<String>,
+    active_chunk_collision_pair_fifo: VecDeque<(String, String)>,
+    active_chunk_schemaless_cause_lsn_fifo: VecDeque<String>,
 }
 
 impl Default for State {
@@ -202,6 +223,7 @@ impl Default for State {
             chunks_history: VecDeque::new(),
             latest_request: None,
             latest_error: None,
+            latest_error_received_at: None,
             latest_heartbeat: None,
             standby: None,
             last_resumed: None,
@@ -209,8 +231,16 @@ impl Default for State {
             cap_sink: DEFAULT_CAP_SINK,
             cap_history: DEFAULT_CAP_HISTORY,
             cap_cause_lsns: DEFAULT_CAP_CAUSE_LSNS,
+            cap_chunk_collisions: DEFAULT_CAP_CHUNK_COLLISIONS,
             cause_lsn_fifo: VecDeque::new(),
             cause_lsn_index: std::collections::HashMap::new(),
+            cause_row_fifo: VecDeque::new(),
+            cause_row_index: std::collections::HashMap::new(),
+            schemaless_cause_fifo: VecDeque::new(),
+            schemaless_cause_index: std::collections::HashMap::new(),
+            active_chunk_cause_lsn_fifo: VecDeque::new(),
+            active_chunk_collision_pair_fifo: VecDeque::new(),
+            active_chunk_schemaless_cause_lsn_fifo: VecDeque::new(),
         }
     }
 }
@@ -236,6 +266,9 @@ impl State {
     /// Apply one event. Mutates `self`; returns an [`ApplyOutcome`] describing
     /// any anomalies the envelope bookkeeping detected.
     pub fn apply(&mut self, event: TapEvent) -> ApplyOutcome {
+        if matches!(event, TapEvent::TapDisplaced(_)) {
+            return ApplyOutcome::Ok;
+        }
         let event_run_id = event.run_id().to_string();
         let ts = event.ts();
         let seq = event.seq();
@@ -259,6 +292,7 @@ impl State {
                     cap_sink: self.cap_sink,
                     cap_history: self.cap_history,
                     cap_cause_lsns: self.cap_cause_lsns,
+                    cap_chunk_collisions: self.cap_chunk_collisions,
                     ..Self::default()
                 };
                 outcome = ApplyOutcome::NewRun {
@@ -268,7 +302,6 @@ impl State {
             }
             _ => {}
         }
-        self.last_ts = Some(ts);
 
         // ---- seq tracking (non-OOB only) ----
         if let Some(s) = seq {
@@ -287,6 +320,7 @@ impl State {
             self.last_seq = Some(s);
         }
 
+        self.last_ts = Some(ts);
         self.events_total += 1;
 
         // ---- dispatch ----
@@ -298,17 +332,33 @@ impl State {
             TapEvent::ChunkSelected(b) => self.on_chunk_selected(b),
             TapEvent::ChunkCollision(b) => self.on_chunk_collision(b),
             TapEvent::ChunkCompleted(b) => self.on_chunk_completed(b),
+            TapEvent::ChunkAborted(b) => self.on_chunk_aborted(b),
             // checkpoint.advanced is accepted on the wire but intentionally
-            // dropped — producer-side bookkeeping, not reconciler-facing.
+            // dropped -- producer-side bookkeeping, not reconciler-facing.
             TapEvent::CheckpointAdvanced(_) => {}
-            TapEvent::RequestTransition(b) => self.latest_request = Some(b),
-            TapEvent::Error(b) => self.latest_error = Some(b),
+            TapEvent::RequestTransition(b) => {
+                if matches!(b.state, RequestState::Completed | RequestState::Failed) {
+                    let should_clear = self.active_chunk.as_ref().is_some_and(|c| {
+                        c.request_id.is_none()
+                            || c.request_id.as_deref() == Some(b.request_id.as_str())
+                    });
+                    if should_clear {
+                        self.clear_active_chunk();
+                    }
+                }
+                self.latest_request = Some(b);
+            }
+            TapEvent::Error(b) => {
+                self.latest_error = Some(b);
+                self.latest_error_received_at = Some(Instant::now());
+            }
             TapEvent::StreamHeartbeat(b) => self.latest_heartbeat = Some(b),
             TapEvent::StreamStandby(b) => self.standby = Some(b),
             TapEvent::StreamResumed(b) => {
                 self.standby = None;
                 self.last_resumed = Some(b);
             }
+            TapEvent::TapDisplaced(_) => {}
         }
 
         outcome
@@ -371,11 +421,13 @@ impl State {
         match b.level {
             WatermarkLevel::Low => {
                 chunk.lw_received_ts = Some(b.ts);
+                chunk.lw_received_seq = b.seq;
                 chunk.lw_received_lsn = Some(b.lsn.clone());
                 chunk.lw_latency_ms = b.latency_ms;
             }
             WatermarkLevel::High => {
                 chunk.hw_received_ts = Some(b.ts);
+                chunk.hw_received_seq = b.seq;
                 chunk.hw_received_lsn = Some(b.lsn.clone());
                 chunk.hw_latency_ms = b.latency_ms;
             }
@@ -401,31 +453,101 @@ impl State {
     fn on_chunk_collision(&mut self, b: ChunkCollisionBody) {
         self.collisions_total += 1;
         self.ensure_active_chunk(b.chunk_id);
-        let chunk = self.active_chunk.as_mut().expect("ensure_active_chunk");
-        chunk.excluded += 1;
-        if let Some(ref pk) = b.excluded_pk {
-            chunk.excluded_pks.push(pk.clone());
-        } else {
-            // Schema guarantees excluded_pk only when a row-image with a
-            // captured schema is available. Synthesize a stable placeholder
-            // so the reconciler's "excluded" list stays consistent with the
-            // per-chunk `excluded` counter instead of silently diverging.
-            chunk.excluded_pks.push(format!("«no schema» ({})", b.cause_lsn));
-        }
-        chunk.cause_lsns.insert(b.cause_lsn.clone());
-        // Sticky global index — see `is_collision_cause_lsn` /
-        // `collision_chunk_for_lsn`. Keeps the FIFO and map in lockstep
-        // so eviction drops the right key.
-        if !self.cause_lsn_index.contains_key(&b.cause_lsn) {
-            self.cause_lsn_index.insert(b.cause_lsn.clone(), b.chunk_id);
-            self.cause_lsn_fifo.push_back(b.cause_lsn.clone());
-            if self.cause_lsn_fifo.len() > self.cap_cause_lsns {
-                if let Some(evicted) = self.cause_lsn_fifo.pop_front() {
-                    self.cause_lsn_index.remove(&evicted);
+        let cap_chunk = self.cap_chunk_collisions;
+        let chunk_table = {
+            let chunk = self.active_chunk.as_mut().expect("ensure_active_chunk");
+            chunk.excluded += 1;
+            if chunk.excluded_pks.len() < cap_chunk {
+                if let Some(ref pk) = b.excluded_pk {
+                    chunk.excluded_pks.push(pk.clone());
+                } else {
+                    // Schema guarantees excluded_pk only when a row-image with a
+                    // captured schema is available. Synthesize a stable placeholder
+                    // so the reconciler's "excluded" list stays consistent with the
+                    // per-chunk `excluded` counter instead of silently diverging.
+                    chunk.excluded_pks.push(format!("«no schema» ({})", b.cause_lsn));
+                }
+            }
+            if cap_chunk > 0 && chunk.cause_lsns.insert(b.cause_lsn.clone()) {
+                self.active_chunk_cause_lsn_fifo.push_back(b.cause_lsn.clone());
+                while self.active_chunk_cause_lsn_fifo.len() > cap_chunk {
+                    if let Some(evicted) = self.active_chunk_cause_lsn_fifo.pop_front() {
+                        chunk.cause_lsns.remove(&evicted);
+                    }
+                }
+            }
+            if cap_chunk > 0 {
+                if let Some(ref pk) = b.excluded_pk {
+                    let pair = (b.cause_lsn.clone(), pk.clone());
+                    if chunk.collision_pairs.insert(pair.clone()) {
+                        self.active_chunk_collision_pair_fifo.push_back(pair);
+                        while self.active_chunk_collision_pair_fifo.len() > cap_chunk {
+                            if let Some(evicted) = self.active_chunk_collision_pair_fifo.pop_front()
+                            {
+                                chunk.collision_pairs.remove(&evicted);
+                            }
+                        }
+                    }
+                } else if chunk.schemaless_cause_lsns.insert(b.cause_lsn.clone()) {
+                    self.active_chunk_schemaless_cause_lsn_fifo
+                        .push_back(b.cause_lsn.clone());
+                    while self.active_chunk_schemaless_cause_lsn_fifo.len() > cap_chunk {
+                        if let Some(evicted) = self.active_chunk_schemaless_cause_lsn_fifo.pop_front()
+                        {
+                            chunk.schemaless_cause_lsns.remove(&evicted);
+                        }
+                    }
+                }
+            }
+            chunk.table.clone()
+        };
+        // Sticky global indexes -- keep each FIFO and map in lockstep so
+        // eviction drops the matching key.
+        if self.cap_cause_lsns > 0 {
+            if !self.cause_lsn_index.contains_key(&b.cause_lsn) {
+                self.cause_lsn_index.insert(b.cause_lsn.clone(), b.chunk_id);
+                self.cause_lsn_fifo.push_back(b.cause_lsn.clone());
+                while self.cause_lsn_fifo.len() > self.cap_cause_lsns {
+                    if let Some(evicted) = self.cause_lsn_fifo.pop_front() {
+                        self.cause_lsn_index.remove(&evicted);
+                    }
+                }
+            }
+            if let Some(ref pk) = b.excluded_pk {
+                let row_key = (b.cause_lsn.clone(), chunk_table, pk.clone());
+                if !self.cause_row_index.contains_key(&row_key) {
+                    self.cause_row_index.insert(row_key.clone(), b.chunk_id);
+                    self.cause_row_fifo.push_back(row_key);
+                    while self.cause_row_fifo.len() > self.cap_cause_lsns {
+                        if let Some(evicted) = self.cause_row_fifo.pop_front() {
+                            self.cause_row_index.remove(&evicted);
+                        }
+                    }
+                }
+            } else {
+                let key = (b.cause_lsn.clone(), chunk_table);
+                if !self.schemaless_cause_index.contains_key(&key) {
+                    self.schemaless_cause_index.insert(key.clone(), b.chunk_id);
+                    self.schemaless_cause_fifo.push_back(key);
+                    while self.schemaless_cause_fifo.len() > self.cap_cause_lsns {
+                        if let Some(evicted) = self.schemaless_cause_fifo.pop_front() {
+                            self.schemaless_cause_index.remove(&evicted);
+                        }
+                    }
                 }
             }
         }
         self.push_source(SourceEntry::ChunkCollision(b));
+    }
+
+    fn on_chunk_aborted(&mut self, b: ChunkAbortedBody) {
+        if self
+            .active_chunk
+            .as_ref()
+            .is_some_and(|c| c.chunk_id == b.chunk_id)
+        {
+            self.clear_active_chunk();
+        }
     }
 
     fn on_chunk_completed(&mut self, b: ChunkCompletedBody) {
@@ -453,35 +575,66 @@ impl State {
             self.chunks_history.pop_front();
         }
         self.chunks_history.push_back(summary);
-        // Clear any active_chunk — the completion closes the window. When the
+        // Clear any active_chunk -- the completion closes the window. When the
         // chunk_id matches, this is the normal path. When it doesn't (a
         // malformed/reordered stream), treating the in-flight chunk as
         // abandoned is safer than leaving it pinned forever on the reconciler.
-        self.active_chunk = None;
+        self.clear_active_chunk();
         self.push_source(SourceEntry::ChunkCompleted(b));
     }
 
     /// True if `lsn` was recorded as a `chunk.collision.cause_lsn` in any
-    /// window currently trackable by the UI — either on the active chunk,
-    /// in the chunks_history ring (cap 32), or in the sticky cause-LSN
-    /// index (cap 2000) that outlives chunks_history. Used by renderers
-    /// to tint CDC / sink.event rows consistently.
+    /// window currently trackable by the UI.
     pub fn is_collision_cause_lsn(&self, lsn: &str) -> bool {
         self.cause_lsn_index.contains_key(lsn)
     }
 
     /// Chunk id whose refresh buffer `lsn` evicted a row from, if any.
-    /// Same lookup scope as `is_collision_cause_lsn` (active + history +
-    /// sticky 2000-entry index). Used by the source pane to render
-    /// "replaced pk in chunk N" on the collision-triggering CDC row.
     pub fn collision_chunk_for_lsn(&self, lsn: &str) -> Option<u64> {
         self.cause_lsn_index.get(lsn).copied()
+    }
+
+    /// Row-scoped collision lookup matching `(lsn, table, pk)` first, then
+    /// `(lsn, None, pk)` when `chunk.collision` arrived before `chunk.selected`,
+    /// and falling back to `(lsn, table)` or `(lsn, None)` only for schemaless
+    /// collisions where `excluded_pk` was absent.
+    pub fn collision_chunk_for_row(&self, lsn: &str, table: &str, pk: &str) -> Option<u64> {
+        if let Some(&cid) =
+            self.cause_row_index
+                .get(&(lsn.to_string(), Some(table.to_string()), pk.to_string()))
+        {
+            return Some(cid);
+        }
+        if let Some(&cid) =
+            self.cause_row_index
+                .get(&(lsn.to_string(), None, pk.to_string()))
+        {
+            return Some(cid);
+        }
+        self.schemaless_cause_index
+            .get(&(lsn.to_string(), Some(table.to_string())))
+            .copied()
+            .or_else(|| {
+                self.schemaless_cause_index
+                    .get(&(lsn.to_string(), None))
+                    .copied()
+            })
+    }
+
+    fn clear_active_chunk(&mut self) {
+        self.active_chunk = None;
+        self.active_chunk_cause_lsn_fifo.clear();
+        self.active_chunk_collision_pair_fifo.clear();
+        self.active_chunk_schemaless_cause_lsn_fifo.clear();
     }
 
     fn ensure_active_chunk(&mut self, chunk_id: u64) {
         match &self.active_chunk {
             Some(c) if c.chunk_id == chunk_id => {}
             _ => {
+                self.active_chunk_cause_lsn_fifo.clear();
+                self.active_chunk_collision_pair_fifo.clear();
+                self.active_chunk_schemaless_cause_lsn_fifo.clear();
                 self.active_chunk = Some(ActiveChunk {
                     chunk_id,
                     ..ActiveChunk::default()
@@ -684,8 +837,321 @@ mod tests {
             }));
         }
         assert_eq!(s.chunks_history.len(), s.cap_history);
-        // Chunk 1 is now gone from chunks_history — but the sticky index
+        // Chunk 1 is now gone from chunks_history -- but the sticky index
         // still recognises its cause_lsn.
         assert!(s.is_collision_cause_lsn("lsn-sticky"));
+    }
+
+    #[test]
+    fn duplicate_seq_does_not_overwrite_last_ts() {
+        let base = Utc::now();
+        let newer = base + chrono::Duration::seconds(10);
+        let stale = base - chrono::Duration::seconds(60);
+
+        let mut s = State::new();
+        s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(10),
+            ts: newer,
+            run_id: "run".into(),
+            source_id: "src".into(),
+            lsn: "l10".into(),
+            op: Op::Update,
+            table: "t".into(),
+            pk: "1".into(),
+            tx_id: None,
+        }));
+        assert_eq!(s.last_ts, Some(newer));
+
+        let out = s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(10),
+            ts: stale,
+            run_id: "run".into(),
+            source_id: "src".into(),
+            lsn: "l10-dup".into(),
+            op: Op::Update,
+            table: "t".into(),
+            pk: "1".into(),
+            tx_id: None,
+        }));
+        assert_eq!(out, ApplyOutcome::DroppedDuplicate { seq: 10 });
+        assert_eq!(
+            s.last_ts,
+            Some(newer),
+            "dropped duplicate must not rewind last_ts"
+        );
+
+        let out_older = s.apply(TapEvent::Cdc(CdcBody {
+            v: 1,
+            seq: Some(5),
+            ts: stale,
+            run_id: "run".into(),
+            source_id: "src".into(),
+            lsn: "l5-dup".into(),
+            op: Op::Update,
+            table: "t".into(),
+            pk: "1".into(),
+            tx_id: None,
+        }));
+        assert_eq!(out_older, ApplyOutcome::DroppedDuplicate { seq: 5 });
+        assert_eq!(
+            s.last_ts,
+            Some(newer),
+            "out-of-order duplicate must not rewind last_ts"
+        );
+    }
+
+    #[test]
+    fn request_transition_completed_or_failed_clears_stale_active_chunk() {
+        let now = Utc::now();
+
+        // Case 1: drained chunk where only WatermarkWritten(LOW) arrived (no request_id yet),
+        // followed by RequestTransition(Completed).
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1,
+            seq: Some(1),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            level: WatermarkLevel::Low,
+            token: "tok-1".into(),
+            chunk_id: 1,
+        }));
+        assert!(s.active_chunk.is_some());
+        s.apply(TapEvent::RequestTransition(RequestTransitionBody {
+            v: 1,
+            seq: Some(2),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            request_id: "req-1".into(),
+            scope: RequestScope::Table,
+            table: Some("app.orders".into()),
+            state: RequestState::Completed,
+            prev_state: Some(RequestState::Active),
+            reason: None,
+        }));
+        assert!(
+            s.active_chunk.is_none(),
+            "RequestTransition(Completed) must clear stale active_chunk"
+        );
+
+        // Case 2: active chunk with matching request_id followed by Failed clears it.
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1,
+            seq: Some(3),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            chunk_id: 2,
+            request_id: "req-2".into(),
+            dump_id: "d-2".into(),
+            table: "app.orders".into(),
+            mode: ChunkMode::Range,
+            pk_min: Some("1".into()),
+            pk_max: Some("10".into()),
+            start_after_pk: None,
+            row_count: 10,
+            final_chunk: false,
+            fingerprint: "fp".into(),
+        }));
+        assert!(s.active_chunk.is_some());
+        s.apply(TapEvent::RequestTransition(RequestTransitionBody {
+            v: 1,
+            seq: Some(4),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            request_id: "req-2".into(),
+            scope: RequestScope::Table,
+            table: Some("app.orders".into()),
+            state: RequestState::Failed,
+            prev_state: Some(RequestState::Active),
+            reason: Some("schema drift".into()),
+        }));
+        assert!(
+            s.active_chunk.is_none(),
+            "RequestTransition(Failed) must clear stale active_chunk"
+        );
+
+        // Case 3: RequestTransition(Active) must preserve active_chunk; a delayed Completed
+        // for a different request_id must not clobber a newer request's active chunk.
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1,
+            seq: Some(5),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            chunk_id: 3,
+            request_id: "req-3".into(),
+            dump_id: "d-3".into(),
+            table: "app.orders".into(),
+            mode: ChunkMode::Range,
+            pk_min: Some("1".into()),
+            pk_max: Some("10".into()),
+            start_after_pk: None,
+            row_count: 10,
+            final_chunk: false,
+            fingerprint: "fp".into(),
+        }));
+        s.apply(TapEvent::RequestTransition(RequestTransitionBody {
+            v: 1,
+            seq: Some(6),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            request_id: "req-3".into(),
+            scope: RequestScope::Table,
+            table: Some("app.orders".into()),
+            state: RequestState::Active,
+            prev_state: None,
+            reason: None,
+        }));
+        assert!(s.active_chunk.is_some());
+        s.apply(TapEvent::RequestTransition(RequestTransitionBody {
+            v: 1,
+            seq: Some(7),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            request_id: "req-2".into(),
+            scope: RequestScope::Table,
+            table: Some("app.orders".into()),
+            state: RequestState::Completed,
+            prev_state: Some(RequestState::Active),
+            reason: None,
+        }));
+        assert_eq!(
+            s.active_chunk.as_ref().map(|c| c.chunk_id),
+            Some(3),
+            "unrelated request completion must not clear another request's chunk"
+        );
+    }
+
+    #[test]
+    fn active_chunk_collisions_are_bounded_in_memory() {
+        let now = Utc::now();
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1,
+            seq: Some(1),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            level: WatermarkLevel::Low,
+            token: "tok".into(),
+            chunk_id: 1,
+        }));
+        let total = 5_000u64;
+        for i in 0..total {
+            s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+                v: 1,
+                seq: Some(2 + i),
+                ts: now,
+                run_id: "r".into(),
+                source_id: "s".into(),
+                chunk_id: 1,
+                excluded_pk: Some(format!("pk-{}", i)),
+                cause_lsn: format!("lsn-{}", i),
+                cause_op: Op::Update,
+                cause_tx_id: None,
+            }));
+        }
+        let chunk = s.active_chunk.as_ref().expect("active chunk");
+        assert_eq!(chunk.excluded, total, "total excluded counter stays exact");
+        assert!(
+            chunk.excluded_pks.len() <= DEFAULT_CAP_CAUSE_LSNS,
+            "excluded_pks must be bounded, got {}",
+            chunk.excluded_pks.len()
+        );
+        assert!(
+            chunk.cause_lsns.len() <= DEFAULT_CAP_CAUSE_LSNS,
+            "cause_lsns must be bounded, got {}",
+            chunk.cause_lsns.len()
+        );
+        assert!(
+            chunk.cause_lsns.contains(&format!("lsn-{}", total - 1)),
+            "most recent collision LSN should be retained"
+        );
+        assert!(
+            chunk.collision_pairs.len() <= DEFAULT_CAP_CHUNK_COLLISIONS,
+            "collision_pairs must be bounded, got {}",
+            chunk.collision_pairs.len()
+        );
+    }
+
+    #[test]
+    fn chunk_aborted_clears_matching_active_chunk_only() {
+        let now = Utc::now();
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1,
+            seq: Some(1),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            level: WatermarkLevel::Low,
+            token: "tok".into(),
+            chunk_id: 5,
+        }));
+        assert_eq!(s.active_chunk.as_ref().map(|c| c.chunk_id), Some(5));
+
+        // Mismatched chunk_id must leave chunk 5 intact.
+        s.apply(TapEvent::ChunkAborted(ChunkAbortedBody {
+            v: 1,
+            seq: Some(2),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            chunk_id: 99,
+        }));
+        assert_eq!(s.active_chunk.as_ref().map(|c| c.chunk_id), Some(5));
+
+        // Matching chunk_id clears active_chunk cleanly.
+        s.apply(TapEvent::ChunkAborted(ChunkAbortedBody {
+            v: 1,
+            seq: Some(3),
+            ts: now,
+            run_id: "r".into(),
+            source_id: "s".into(),
+            chunk_id: 5,
+        }));
+        assert!(s.active_chunk.is_none());
+    }
+
+    #[test]
+    fn collision_chunk_for_row_isolates_same_lsn_rows_and_tables() {
+        let now = Utc::now();
+        let mut s = State::new();
+        s.apply(TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(1), ts: now, run_id: "r".into(), source_id: "s".into(),
+            level: WatermarkLevel::Low, token: "lw".into(), chunk_id: 1,
+        }));
+        s.apply(TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1, seq: Some(2), ts: now, run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, request_id: "1".into(), dump_id: "d1".into(),
+            table: "app.orders".into(), mode: ChunkMode::Range,
+            pk_min: Some("1".into()), pk_max: Some("10".into()), start_after_pk: None,
+            row_count: 10, final_chunk: false, fingerprint: "fp".into(),
+        }));
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(3), ts: now, run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: Some("5".into()),
+            cause_lsn: "0/200".into(), cause_op: Op::Update, cause_tx_id: None,
+        }));
+        assert_eq!(s.collision_chunk_for_row("0/200", "app.orders", "5"), Some(1));
+        assert_eq!(s.collision_chunk_for_row("0/200", "app.orders", "999"), None);
+        assert_eq!(s.collision_chunk_for_row("0/200", "app.accounts", "5"), None);
+
+        // Schemaless fallback (excluded_pk == None) still resolves by (lsn, table).
+        s.apply(TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(4), ts: now, run_id: "r".into(), source_id: "s".into(),
+            chunk_id: 1, excluded_pk: None,
+            cause_lsn: "0/300".into(), cause_op: Op::Delete, cause_tx_id: None,
+        }));
+        assert_eq!(s.collision_chunk_for_row("0/300", "app.orders", "7"), Some(1));
+        assert_eq!(s.collision_chunk_for_row("0/300", "app.accounts", "7"), None);
     }
 }

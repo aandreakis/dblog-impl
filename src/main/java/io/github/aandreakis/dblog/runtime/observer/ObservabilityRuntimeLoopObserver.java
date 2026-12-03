@@ -2,6 +2,9 @@ package io.github.aandreakis.dblog.runtime.observer;
 
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.core.model.CaptureOrigin;
+import io.github.aandreakis.dblog.core.model.ChangeEvent;
+import io.github.aandreakis.dblog.core.model.OperationType;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.request.ScheduledRequestBatch;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -9,7 +12,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
@@ -128,6 +134,64 @@ public final class ObservabilityRuntimeLoopObserver<TX extends SourceTransaction
   }
 
   @Override
+  public void onInWindowLogBatch(
+      String requestId, TableId activeTableId, TX transaction, List<ChangeEvent> logEvents) {
+    if (logEvents == null || logEvents.isEmpty()) {
+      return;
+    }
+    String stage = "request-batch";
+    meterRegistry
+        .counter(METRIC_TRANSACTIONS_PROCESSED, "adapter", adapterLabel, "stage", stage)
+        .increment();
+    meterRegistry
+        .counter(METRIC_EVENTS_PROCESSED, "adapter", adapterLabel, "stage", stage)
+        .increment(logEvents.size());
+    String singleTable = null;
+    long singleTableCount = 0L;
+    Map<String, Long> perTableCounts = null;
+    for (ChangeEvent event : logEvents) {
+      if (event.captureOrigin() != CaptureOrigin.LOG
+          || event.operationType() == OperationType.WATERMARK
+          || event.operationType() == OperationType.HEARTBEAT) {
+        continue;
+      }
+      String tableDisplay =
+          event.tableId() != null
+              ? event.tableId().displayName()
+              : (activeTableId == null ? "unknown" : activeTableId.displayName());
+      if (perTableCounts != null) {
+        perTableCounts.merge(tableDisplay, 1L, Long::sum);
+      } else if (singleTable == null || singleTable.equals(tableDisplay)) {
+        singleTable = tableDisplay;
+        singleTableCount++;
+      } else {
+        perTableCounts = new LinkedHashMap<>();
+        perTableCounts.put(singleTable, singleTableCount);
+        perTableCounts.merge(tableDisplay, 1L, Long::sum);
+      }
+    }
+    if (perTableCounts != null) {
+      for (Map.Entry<String, Long> entry : perTableCounts.entrySet()) {
+        meterRegistry
+            .counter(
+                METRIC_DUMP_ROWS_EMITTED,
+                "adapter", adapterLabel,
+                "origin", "LOG",
+                "table", entry.getKey())
+            .increment(entry.getValue());
+      }
+    } else if (singleTable != null && singleTableCount > 0L) {
+      meterRegistry
+          .counter(
+              METRIC_DUMP_ROWS_EMITTED,
+              "adapter", adapterLabel,
+              "origin", "LOG",
+              "table", singleTable)
+          .increment(singleTableCount);
+    }
+  }
+
+  @Override
   public void onRequestBatch(ScheduledRequestBatch<TX> batch) {
     String tableDisplayName = batch.tableId().displayName();
     log.info(
@@ -143,21 +207,41 @@ public final class ObservabilityRuntimeLoopObserver<TX extends SourceTransaction
             "scope", batch.request().scope().name(),
             "finalBatch", Boolean.toString(batch.finalRequestBatch()))
         .increment();
-    // Dump-specific counters: one chunk per batch, plus rows emitted by origin (SELECT vs LOG).
-    // Operators derive rows/s and chunks/s from these via their metrics stack.
-    meterRegistry
-        .counter(
-            METRIC_DUMP_CHUNKS_COMPLETED, "adapter", adapterLabel, "table", tableDisplayName)
-        .increment();
-    long selectRows =
-        batch.emittedEvents().stream()
-            .filter(
-                event ->
-                    event.captureOrigin()
-                        == CaptureOrigin.SELECT)
-            .count();
-    long logRows = batch.emittedEvents().size() - selectRows;
-    if (selectRows > 0) {
+    if (batch.chunk() != null) {
+      meterRegistry
+          .counter(
+              METRIC_DUMP_CHUNKS_COMPLETED, "adapter", adapterLabel, "table", tableDisplayName)
+          .increment();
+    }
+    long selectRows = 0L;
+    String singleLogTable = null;
+    long singleLogCount = 0L;
+    Map<String, Long> perTableLogCounts = null;
+    for (ChangeEvent event : batch.emittedEvents()) {
+      if (event.operationType() == OperationType.WATERMARK
+          || event.operationType() == OperationType.HEARTBEAT) {
+        continue;
+      }
+      if (event.captureOrigin() == CaptureOrigin.SELECT) {
+        selectRows++;
+        continue;
+      }
+      if (event.captureOrigin() == CaptureOrigin.LOG) {
+        String eventTable =
+            event.tableId() != null ? event.tableId().displayName() : tableDisplayName;
+        if (perTableLogCounts != null) {
+          perTableLogCounts.merge(eventTable, 1L, Long::sum);
+        } else if (singleLogTable == null || singleLogTable.equals(eventTable)) {
+          singleLogTable = eventTable;
+          singleLogCount++;
+        } else {
+          perTableLogCounts = new LinkedHashMap<>();
+          perTableLogCounts.put(singleLogTable, singleLogCount);
+          perTableLogCounts.merge(eventTable, 1L, Long::sum);
+        }
+      }
+    }
+    if (selectRows > 0L) {
       meterRegistry
           .counter(
               METRIC_DUMP_ROWS_EMITTED,
@@ -166,14 +250,24 @@ public final class ObservabilityRuntimeLoopObserver<TX extends SourceTransaction
               "table", tableDisplayName)
           .increment(selectRows);
     }
-    if (logRows > 0) {
+    if (perTableLogCounts != null) {
+      for (Map.Entry<String, Long> entry : perTableLogCounts.entrySet()) {
+        meterRegistry
+            .counter(
+                METRIC_DUMP_ROWS_EMITTED,
+                "adapter", adapterLabel,
+                "origin", "LOG",
+                "table", entry.getKey())
+            .increment(entry.getValue());
+      }
+    } else if (singleLogTable != null && singleLogCount > 0L) {
       meterRegistry
           .counter(
               METRIC_DUMP_ROWS_EMITTED,
               "adapter", adapterLabel,
               "origin", "LOG",
-              "table", tableDisplayName)
-          .increment(logRows);
+              "table", singleLogTable)
+          .increment(singleLogCount);
     }
   }
 
@@ -188,8 +282,20 @@ public final class ObservabilityRuntimeLoopObserver<TX extends SourceTransaction
   @Override
   public void onEventSinkAppendSucceeded(
       String stageLabel, Instant sourceCommitTimestamp, int eventCount, long appendNanos) {
-    observability.sinkUp();
-    observability.sinkApplySucceeded(null, Instant.now().toString());
+    onEventSinkAppendSucceeded(stageLabel, sourceCommitTimestamp, eventCount, appendNanos, null);
+  }
+
+  @Override
+  public void onEventSinkAppendSucceeded(
+      String stageLabel,
+      Instant sourceCommitTimestamp,
+      int eventCount,
+      long appendNanos,
+      String lastSourcePosition) {
+    if (eventCount > 0) {
+      observability.sinkUp();
+      observability.sinkApplySucceeded(lastSourcePosition, Instant.now().toString());
+    }
     recordSinkAppend(stageLabel, eventCount, appendNanos, "success");
   }
 
@@ -200,7 +306,12 @@ public final class ObservabilityRuntimeLoopObserver<TX extends SourceTransaction
       int eventCount,
       long appendNanos,
       Throwable failure) {
-    observability.sinkFailed(failure);
+    if (io.github.aandreakis.dblog.sink.api.ConfiguredChangeEventSinkFactory.isStopRequestedFailure(
+        failure)) {
+      observability.sinkInactive();
+    } else {
+      observability.sinkFailed(failure);
+    }
     recordSinkAppend(stageLabel, eventCount, appendNanos, "failure");
   }
 

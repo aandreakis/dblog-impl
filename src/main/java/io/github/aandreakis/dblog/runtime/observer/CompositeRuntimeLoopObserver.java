@@ -1,6 +1,8 @@
 package io.github.aandreakis.dblog.runtime.observer;
 
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
+import io.github.aandreakis.dblog.core.model.ChangeEvent;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.request.ScheduledRequestBatch;
 import java.time.Instant;
 import java.util.List;
@@ -31,6 +33,14 @@ public final class CompositeRuntimeLoopObserver<TX extends SourceTransaction<?>>
   public void onCheckpointAdvanced(String stageLabel, String reason, TX transaction) {
     for (RuntimeLoopObserver<TX> delegate : delegates) {
       delegate.onCheckpointAdvanced(stageLabel, reason, transaction);
+    }
+  }
+
+  @Override
+  public void onInWindowLogBatch(
+      String requestId, TableId activeTableId, TX transaction, List<ChangeEvent> logEvents) {
+    for (RuntimeLoopObserver<TX> delegate : delegates) {
+      delegate.onInWindowLogBatch(requestId, activeTableId, transaction, logEvents);
     }
   }
 
@@ -69,6 +79,19 @@ public final class CompositeRuntimeLoopObserver<TX extends SourceTransaction<?>>
     for (RuntimeLoopObserver<TX> delegate : delegates) {
       delegate.onEventSinkAppendSucceeded(
           stageLabel, sourceCommitTimestamp, eventCount, appendNanos);
+    }
+  }
+
+  @Override
+  public void onEventSinkAppendSucceeded(
+      String stageLabel,
+      Instant sourceCommitTimestamp,
+      int eventCount,
+      long appendNanos,
+      String lastSourcePosition) {
+    for (RuntimeLoopObserver<TX> delegate : delegates) {
+      delegate.onEventSinkAppendSucceeded(
+          stageLabel, sourceCommitTimestamp, eventCount, appendNanos, lastSourcePosition);
     }
   }
 

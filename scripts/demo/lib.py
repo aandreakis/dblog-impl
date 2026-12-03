@@ -14,14 +14,19 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, List, Optional, Sequence
 
@@ -41,6 +46,7 @@ DEMO_ROOT = ROOT / "build" / "demo"
 _PROJECT_NAME_CACHE: Optional[str] = None
 _DEFAULT_COMPOSE_PROJECT_NAME = DOCKER_DIR.name
 _ALLOW_RUNNING_RUNTIME_ENV = "DBLOG_DEMO_ALLOW_RUNNING_RUNTIME"
+_ADOPT_EXISTING_COMPOSE_ENV = "DBLOG_DEMO_ADOPT_EXISTING_COMPOSE"
 _KEEP_CONTAINERS_ENV = "DBLOG_DEMO_KEEP_CONTAINERS"
 
 
@@ -163,8 +169,37 @@ def compose_service_name(svc: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _is_valid_tcp_port(port: object) -> bool:
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+
+
+def _parse_tcp_port(raw_value: object, *, source: str) -> int:
+    if isinstance(raw_value, bool):
+        raise ValueError(
+            f"{source} must be an integer between 1 and 65535, got {raw_value!r}"
+        )
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text or not re.fullmatch(r"-?[0-9]+", text):
+            raise ValueError(
+                f"{source} must be an integer between 1 and 65535, got {raw_value!r}"
+            )
+        port = int(text, 10)
+    elif isinstance(raw_value, int):
+        port = raw_value
+    else:
+        raise ValueError(
+            f"{source} must be an integer between 1 and 65535, got {raw_value!r}"
+        )
+    if port < 1 or port > 65535:
+        raise ValueError(f"{source} must be between 1 and 65535, got {port}")
+    return port
+
+
 def port_is_available(port: int) -> bool:
     """Can we bind 127.0.0.1:<port> right now?"""
+    if not _is_valid_tcp_port(port):
+        return False
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -185,6 +220,8 @@ def port_has_listener(port: int) -> bool:
     Docker port publishing). For demo pre-flight we want "is there
     already something a client could reach", which is a connect test.
     """
+    if not _is_valid_tcp_port(port):
+        return False
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(0.5)
     try:
@@ -197,12 +234,16 @@ def port_has_listener(port: int) -> bool:
 
 
 def find_free_local_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    try:
-        return sock.getsockname()[1]
-    finally:
-        sock.close()
+    for _ in range(20):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            candidate = sock.getsockname()[1]
+        finally:
+            sock.close()
+        if not port_has_listener(candidate):
+            return candidate
+    raise RuntimeError("Could not find a free local TCP port on 127.0.0.1")
 
 
 def choose_control_plane_port(default_port: int) -> int:
@@ -213,12 +254,15 @@ def choose_control_plane_port(default_port: int) -> int:
       and inform the user.
     """
     override = os.environ.get("DBLOG_CONTROL_PLANE_PORT")
-    requested = int(override) if override else default_port
+    if override is not None and override != "":
+        requested = _parse_tcp_port(override, source="DBLOG_CONTROL_PLANE_PORT")
+    else:
+        requested = _parse_tcp_port(default_port, source="default_port")
 
-    if port_is_available(requested):
+    if port_is_available(requested) and not port_has_listener(requested):
         return requested
 
-    if override:
+    if override is not None and override != "":
         print(
             f"DBLOG_CONTROL_PLANE_PORT={requested} is already in use on 127.0.0.1. "
             "Choose a free port and retry.",
@@ -228,7 +272,7 @@ def choose_control_plane_port(default_port: int) -> int:
 
     fallback = find_free_local_port()
     print(
-        f"Control-plane port {default_port} is already in use on 127.0.0.1; "
+        f"Control-plane port {requested} is already in use on 127.0.0.1; "
         f"using {fallback} instead. Set DBLOG_CONTROL_PLANE_PORT to pin a port.",
         file=sys.stderr,
     )
@@ -294,15 +338,20 @@ def preflight_demo_ports_or_die(services: Sequence[str]) -> None:
         "  Get-NetTCPConnection -LocalPort 3306 -State Listen\n"
         "  Get-NetTCPConnection -LocalPort 5432 -State Listen\n\n"
         "If the holder is another docker compose stack, bring it down first:\n"
-        "  docker compose -f ops/docker/compose.yml down",
+        "  docker compose -f ops/docker/compose.yml down\n\n"
+        "To reuse an existing ops/docker compose stack intentionally (which resets\n"
+        "demo fixture tables and replication resources), set "
+        f"{_ADOPT_EXISTING_COMPOSE_ENV}=1.",
         file=sys.stderr,
     )
     sys.exit(1)
 
 
 def _adopt_default_compose_project_if_reusable(services: Sequence[str]) -> None:
-    """Reuse the README/manual compose stack when it already owns demo ports."""
+    """Reuse the README/manual compose stack only when explicitly opted in."""
     if os.environ.get("DBLOG_COMPOSE_PROJECT_NAME"):
+        return
+    if not _truthy_env(_ADOPT_EXISTING_COMPOSE_ENV):
         return
 
     normalized_services = [compose_service_name(svc) for svc in services]
@@ -335,9 +384,9 @@ def _adopt_default_compose_project_if_reusable(services: Sequence[str]) -> None:
 
     _set_compose_project_name(_DEFAULT_COMPOSE_PROJECT_NAME)
     print(
-        "Reusing existing ops/docker compose project "
-        f"'{_DEFAULT_COMPOSE_PROJECT_NAME}' for demo databases. "
-        "Set DBLOG_COMPOSE_PROJECT_NAME to force an isolated demo stack.",
+        "Adopting existing ops/docker compose project "
+        f"'{_DEFAULT_COMPOSE_PROJECT_NAME}' for demo databases because "
+        f"{_ADOPT_EXISTING_COMPOSE_ENV} is set.",
         file=sys.stderr,
     )
 
@@ -390,9 +439,13 @@ def _running_services(project_name: str, services: Sequence[str]) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+def _compose_up_demo_databases(*services: str) -> None:
+    docker_compose_run("up", "-d", "--no-recreate", "--remove-orphans", *services)
+
+
 def start_demo_databases(*services: str) -> None:
     preflight_demo_ports_or_die(services)
-    docker_compose_run("up", "-d", "--no-recreate", "--remove-orphans", *services)
+    _compose_up_demo_databases(*services)
 
 
 def stop_demo_databases(*services: str) -> None:
@@ -420,35 +473,74 @@ def _should_keep_demo_containers(project_name: str) -> bool:
     )
 
 
+class _DemoSignalExit(SystemExit):
+    """SystemExit raised when a demo process receives a termination signal."""
+
+
+def _demo_signal_handler(signum: int, _frame: object) -> None:
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt()
+    raise _DemoSignalExit(128 + signum)
+
+
 @contextmanager
 def demo_databases(*services: str) -> Iterator[None]:
     """Context manager: start demo fixtures and clean up script-owned stacks."""
+    previous_handlers: dict[int, object] = {}
+    handled_signals = [
+        sig
+        for sig in (getattr(signal, "SIGTERM", None), signal.SIGINT)
+        if sig is not None
+    ]
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    if is_main_thread:
+        for sig in handled_signals:
+            previous_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _demo_signal_handler)
+
+    def _ignore_handled_signals() -> None:
+        if is_main_thread:
+            for sig in previous_handlers:
+                signal.signal(sig, signal.SIG_IGN)
+
+    started = False
     try:
-        start_demo_databases(*services)
-    except subprocess.CalledProcessError:
-        project_name = compose_project_name()
-        if not _should_keep_demo_containers(project_name):
-            stop_demo_project(project_name)
-        raise
-    project_name = compose_project_name()
-    try:
+        # Run preflight before compose acquisition so interrupting preflight
+        # never tears down an existing compose project.
+        preflight_demo_ports_or_die(services)
+        try:
+            _compose_up_demo_databases(*services)
+            started = True
+        except (subprocess.CalledProcessError, KeyboardInterrupt, _DemoSignalExit):
+            _ignore_handled_signals()
+            project_name = compose_project_name()
+            if not _should_keep_demo_containers(project_name):
+                stop_demo_project(project_name)
+            raise
         yield
     finally:
-        if _should_keep_demo_containers(project_name):
-            if _truthy_env(_KEEP_CONTAINERS_ENV):
-                print(
-                    "Leaving demo database containers running in compose project "
-                    f"'{project_name}' because {_KEEP_CONTAINERS_ENV} is set.",
-                    file=sys.stderr,
-                )
-            elif project_name == _DEFAULT_COMPOSE_PROJECT_NAME:
-                print(
-                    "Leaving existing ops/docker compose database stack running. "
-                    "Stop it with: docker compose -f ops/docker/compose.yml down -v",
-                    file=sys.stderr,
-                )
-        else:
-            stop_demo_project(project_name)
+        try:
+            _ignore_handled_signals()
+            if started:
+                project_name = compose_project_name()
+                if _should_keep_demo_containers(project_name):
+                    if _truthy_env(_KEEP_CONTAINERS_ENV):
+                        print(
+                            "Leaving demo database containers running in compose project "
+                            f"'{project_name}' because {_KEEP_CONTAINERS_ENV} is set.",
+                            file=sys.stderr,
+                        )
+                    elif project_name == _DEFAULT_COMPOSE_PROJECT_NAME:
+                        print(
+                            "Leaving existing ops/docker compose database stack running. "
+                            "Stop it with: docker compose -f ops/docker/compose.yml down -v",
+                            file=sys.stderr,
+                        )
+                else:
+                    stop_demo_project(project_name)
+        finally:
+            for sig, prev in previous_handlers.items():
+                signal.signal(sig, prev)
 
 
 def reset_demo_databases(*services: str) -> None:
@@ -457,41 +549,43 @@ def reset_demo_databases(*services: str) -> None:
     wait_for_demo_databases(*services)
 
 
-def wait_for_demo_databases(*services: str, timeout: int = 120) -> None:
-    deadline = time.monotonic() + timeout
-    last_unhealthy: List[str] = []
-
-    while time.monotonic() < deadline:
-        raw = docker_compose_capture("ps", "--format", "json", *services).strip()
+def _parse_compose_ps_rows(raw: str) -> List[dict]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [row for row in parsed if isinstance(row, dict)]
+        if isinstance(parsed, dict):
+            return [parsed]
+        return []
+    except json.JSONDecodeError:
         rows: List[dict] = []
-        if raw:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
             try:
-                parsed = json.loads(raw)
-                rows = parsed if isinstance(parsed, list) else [parsed]
+                item = json.loads(line)
             except json.JSONDecodeError:
-                # Newer Docker Compose emits one JSON object per line.
-                for line in raw.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    rows.append(json.loads(line))
+                continue
+            if isinstance(item, dict):
+                rows.append(item)
+        return rows
 
-        unhealthy = [
-            row.get("Name", "")
-            for row in rows
-            if row.get("Health") and row.get("Health") != "healthy"
-        ]
-        last_unhealthy = [name for name in unhealthy if name]
-        if not last_unhealthy:
-            return
-        time.sleep(2)
 
-    print("Timed out waiting for demo databases to become healthy", file=sys.stderr)
-    ps_args = ["ps", *services]
+def _dump_compose_failure_diagnostics(
+    expected_services: Sequence[str], log_services: Sequence[str]
+) -> None:
+    ps_args = ["ps", "--all", *expected_services]
     subprocess.run(
         _compose_cmd(*ps_args), cwd=str(DOCKER_DIR), check=False, stdout=sys.stderr
     )
-    for service in last_unhealthy:
+    seen: set[str] = set()
+    for service in log_services:
+        if not service or service in seen:
+            continue
+        seen.add(service)
         print(f"--- recent logs for {service} ---", file=sys.stderr)
         subprocess.run(
             _compose_cmd("logs", "--tail=60", service),
@@ -499,6 +593,76 @@ def wait_for_demo_databases(*services: str, timeout: int = 120) -> None:
             check=False,
             stdout=sys.stderr,
         )
+
+
+def wait_for_demo_databases(*services: str, timeout: int = 120) -> None:
+    requested = list(services) if services else ["mysql", "postgres"]
+    expected_services: List[str] = []
+    for svc in requested:
+        normalized = compose_service_name(svc)
+        if normalized not in expected_services:
+            expected_services.append(normalized)
+
+    deadline = time.monotonic() + timeout
+    last_unready: List[str] = list(expected_services)
+
+    while time.monotonic() < deadline:
+        raw = docker_compose_capture(
+            "ps", "--all", "--format", "json", *expected_services
+        ).strip()
+        rows = _parse_compose_ps_rows(raw)
+
+        rows_by_service: dict[str, dict] = {}
+        for row in rows:
+            service_name = row.get("Service")
+            if not service_name:
+                continue
+            normalized = compose_service_name(str(service_name))
+            existing = rows_by_service.get(normalized)
+            if existing is None or str(row.get("State") or "").strip().lower() == "running":
+                rows_by_service[normalized] = row
+
+        failed_services: List[str] = []
+        failed_details: List[str] = []
+        unready_services: List[str] = []
+
+        for svc in expected_services:
+            row = rows_by_service.get(svc)
+            if row is None:
+                unready_services.append(svc)
+                continue
+            compose_svc = str(row.get("Service") or svc)
+            state = str(row.get("State") or "").strip().lower()
+            health = str(row.get("Health") or "").strip().lower()
+            if state in {"exited", "dead"} or health == "unhealthy":
+                failed_services.append(compose_svc)
+                failed_details.append(
+                    f"{compose_svc} (state={state or 'unknown'}, health={health or 'none'})"
+                )
+            elif state == "running" and health == "healthy":
+                continue
+            else:
+                unready_services.append(compose_svc)
+
+        if failed_services:
+            print(
+                "Demo database container failed before becoming healthy: "
+                + ", ".join(failed_details),
+                file=sys.stderr,
+            )
+            _dump_compose_failure_diagnostics(expected_services, failed_services)
+            sys.exit(1)
+
+        if not unready_services:
+            return
+
+        last_unready = unready_services
+        time.sleep(2)
+
+    print("Timed out waiting for demo databases to become healthy", file=sys.stderr)
+    _dump_compose_failure_diagnostics(
+        expected_services, last_unready or expected_services
+    )
     sys.exit(1)
 
 
@@ -517,36 +681,93 @@ def start_runtime_background(
     """Start DBLog in the background, redirecting stdout+stderr to ``log_path``.
 
     If ``DBLOG_DEMO_JAR`` is set, run the jar directly. Otherwise invoke
-    ``./gradlew bootRun`` (``gradlew.bat`` on Windows).
+    ``./gradlew --no-daemon bootRun`` (``gradlew.bat`` on Windows).
     """
-    log_fp = log_path.open("wb")
     jar = os.environ.get("DBLOG_DEMO_JAR")
     if jar:
         cmd: List[str] = ["java", "-jar", jar, *bootrun_args]
     else:
-        args_string = " ".join(bootrun_args)
-        cmd = [str(_gradlew_path()), "bootRun", f"--args={args_string}"]
+        args_string = shlex.join(bootrun_args)
+        cmd = [
+            str(_gradlew_path()),
+            "--no-daemon",
+            "bootRun",
+            f"--args={args_string}",
+        ]
 
-    # ``close_fds=True`` is fine on POSIX; on Windows Popen handles inheritance
-    # correctly for the redirected stdio without needing the flag.
-    return subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        stdout=log_fp,
-        stderr=subprocess.STDOUT,
-        close_fds=(os.name != "nt"),
-    )
+    popen_kwargs: dict[str, object] = {
+        "cwd": str(ROOT),
+        "stderr": subprocess.STDOUT,
+        "close_fds": (os.name != "nt"),
+    }
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        if creationflags:
+            popen_kwargs["creationflags"] = creationflags
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    with log_path.open("wb") as log_fp:
+        return subprocess.Popen(cmd, stdout=log_fp, **popen_kwargs)
 
 
-def stop_demo_process(proc: Optional[subprocess.Popen]) -> None:
+def _process_group_for_termination(proc: subprocess.Popen) -> Optional[int]:
+    if os.name == "nt" or not hasattr(os, "killpg") or not hasattr(os, "getpgid"):
+        return None
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+    if pgid == os.getpgrp():
+        return None
+    return pgid
+
+
+def _wait_for_process_group_exit(pgid: int, deadline: float) -> bool:
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
+def stop_demo_process(
+    proc: Optional[subprocess.Popen], timeout: float = 15.0
+) -> None:
     if proc is None or proc.poll() is not None:
         return
-    proc.terminate()
+    pgid = _process_group_for_termination(proc)
+    deadline = time.monotonic() + max(timeout, 0.0)
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    else:
+        proc.terminate()
+
     try:
-        proc.wait(timeout=15)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
         proc.wait()
+        return
+
+    if pgid is not None and not _wait_for_process_group_exit(pgid, deadline):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 @contextmanager
@@ -556,14 +777,22 @@ def background_runtime(
     """Context manager: start runtime, yield Popen, guarantee cleanup.
 
     Also registers an ``atexit`` hook so a KeyboardInterrupt or
-    os._exit slip-through still stops the subprocess.
+    early termination still stops the subprocess tree, and unregisters
+    the hook once cleanup completes.
     """
     proc = start_runtime_background(log_path, bootrun_args)
-    atexit.register(stop_demo_process, proc)
+
+    def _cleanup() -> None:
+        stop_demo_process(proc)
+
+    atexit.register(_cleanup)
     try:
         yield proc
     finally:
-        stop_demo_process(proc)
+        try:
+            stop_demo_process(proc)
+        finally:
+            atexit.unregister(_cleanup)
 
 
 # ---------------------------------------------------------------------------
@@ -621,7 +850,7 @@ def wait_for_file_lines(path: Path, expected_count: int, timeout: int = 60) -> N
     while time.monotonic() < deadline:
         if path.exists():
             with path.open("rb") as f:
-                actual = sum(1 for _ in f)
+                actual = f.read().count(b"\n")
             if actual >= expected_count:
                 return
         time.sleep(1)
@@ -850,6 +1079,246 @@ def extract_request_id(response: str) -> str:
             return str(data["requestId"])
     match = re.search(r'"requestId"\s*:\s*"([^"]+)"', response)
     return match.group(1) if match else ""
+
+
+def wait_for_request_completed(
+    port: int,
+    request_id: str,
+    timeout: int = 60,
+    runtime_proc: Optional[subprocess.Popen] = None,
+    log_path: Optional[Path] = None,
+    poll_interval: float = 1.0,
+) -> dict:
+    """Poll GET /api/v1/requests/{request_id} until COMPLETED; raise on FAILED or timeout."""
+    if not request_id or not request_id.strip():
+        raise ValueError("request_id must not be empty")
+    encoded_id = urllib.parse.quote(request_id, safe="")
+    url = f"http://127.0.0.1:{port}/api/v1/requests/{encoded_id}"
+    deadline = time.monotonic() + timeout
+    last_state: Optional[str] = None
+    last_err: Optional[BaseException] = None
+
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body)
+            if isinstance(parsed, dict):
+                req_obj = (
+                    parsed["request"]
+                    if isinstance(parsed.get("request"), dict)
+                    else parsed
+                )
+                state = str(req_obj.get("state") or "").upper()
+                if state:
+                    last_state = state
+                if state == "COMPLETED":
+                    return req_obj
+                if state == "FAILED":
+                    reason = req_obj.get("failureReason") or "no failure reason reported"
+                    _dump_log_tail(log_path)
+                    raise RuntimeError(
+                        f"Dump request {request_id!r} entered state FAILED: {reason}"
+                    )
+        except (
+            urllib.error.URLError,
+            urllib.error.HTTPError,
+            OSError,
+            json.JSONDecodeError,
+        ) as err:
+            last_err = err
+
+        if runtime_proc is not None and runtime_proc.poll() is not None:
+            _dump_log_tail(log_path)
+            raise RuntimeError(
+                f"Runtime process exited while waiting for request {request_id!r} to complete"
+            )
+        time.sleep(poll_interval)
+
+    _dump_log_tail(log_path)
+    detail = f"last_state={last_state!r}" if last_state else f"last_error={last_err!r}"
+    raise TimeoutError(
+        f"Timed out waiting for dump request {request_id!r} to complete ({detail})"
+    )
+
+
+def parse_sample_orders_rows(
+    raw: str, *, delimiter: str
+) -> List[tuple[str, str, str, Optional[str]]]:
+    rows: List[tuple[str, str, str, Optional[str]]] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(delimiter)
+        if len(parts) != 4:
+            raise ValueError(
+                f"Expected 4 columns delimited by {delimiter!r}, "
+                f"got {len(parts)} in line {line!r}"
+            )
+        row_id, customer_name, status, updated_at_raw = (p.strip() for p in parts)
+        if not updated_at_raw or updated_at_raw.upper() == "NULL":
+            updated_at: Optional[str] = None
+        else:
+            updated_at = updated_at_raw
+        rows.append((row_id, customer_name, status, updated_at))
+    return rows
+
+
+_TIMESTAMP_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})"
+    r"(?:\.(\d{1,6}))?"
+    r"(?:([Zz])|([+-])(\d{2})(?::?(\d{2}))?)?$"
+)
+
+
+def parse_utc_timestamp(raw: str) -> datetime:
+    """Parse a MySQL UTC or PostgreSQL TIMESTAMPTZ string into a UTC datetime."""
+    text = raw.strip()
+    match = _TIMESTAMP_RE.match(text)
+    if match is None:
+        raise ValueError(f"Invalid timestamp value: {raw!r}")
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    frac = match.group(7)
+    microsecond = int(frac.ljust(6, "0")) if frac else 0
+    z_flag = match.group(8)
+    sign_str = match.group(9)
+    if z_flag or not sign_str:
+        tz = timezone.utc
+    else:
+        off_hours = int(match.group(10))
+        off_minutes = int(match.group(11) or "0")
+        delta = timedelta(hours=off_hours, minutes=off_minutes)
+        if sign_str == "-":
+            delta = -delta
+        tz = timezone(delta)
+    return datetime(
+        year, month, day, hour, minute, second, microsecond, tzinfo=tz
+    ).astimezone(timezone.utc)
+
+
+def _timestamps_match(
+    source_ts: datetime,
+    target_ts: datetime,
+    *,
+    allow_second_rounding: bool = False,
+) -> bool:
+    if target_ts == source_ts:
+        return True
+    if not allow_second_rounding:
+        return False
+    floored = source_ts.replace(microsecond=0)
+    if source_ts.microsecond == 0:
+        return target_ts == floored
+    ceiled = floored + timedelta(seconds=1)
+    return target_ts in (floored, ceiled)
+
+
+def validate_sample_orders_rows(
+    raw: str,
+    expected_rows: Sequence[tuple[int | str, str, str]],
+    *,
+    delimiter: str,
+    expected_source_count: Optional[int] = None,
+    source_raw: Optional[str] = None,
+    source_delimiter: Optional[str] = None,
+    allow_second_rounding: bool = False,
+) -> List[tuple[str, str, str, str]]:
+    parsed = parse_sample_orders_rows(raw, delimiter=delimiter)
+    if len(parsed) != len(expected_rows):
+        raise ValueError(
+            f"Row count mismatch: expected {len(expected_rows)} rows, "
+            f"got {len(parsed)} ({parsed!r})"
+        )
+    if expected_source_count is not None and len(parsed) != expected_source_count:
+        raise ValueError(
+            f"Source/target row count parity mismatch: "
+            f"source={expected_source_count}, target={len(parsed)}"
+        )
+    source_parsed: Optional[List[tuple[str, str, str, Optional[str]]]] = None
+    if source_raw is not None:
+        source_parsed = parse_sample_orders_rows(
+            source_raw, delimiter=source_delimiter or delimiter
+        )
+        if len(source_parsed) != len(parsed):
+            raise ValueError(
+                f"Source/target row count mismatch: "
+                f"source={len(source_parsed)}, target={len(parsed)}"
+            )
+    verified: List[tuple[str, str, str, str]] = []
+    for idx, (actual, expected) in enumerate(zip(parsed, expected_rows)):
+        exp_id, exp_customer, exp_status = str(expected[0]), expected[1], expected[2]
+        act_id, act_customer, act_status, act_updated_at = actual
+        if (act_id, act_customer, act_status) != (exp_id, exp_customer, exp_status):
+            raise ValueError(
+                f"Row {idx} mismatch: expected {(exp_id, exp_customer, exp_status)!r}, "
+                f"got {(act_id, act_customer, act_status)!r}"
+            )
+        if act_updated_at is None:
+            raise ValueError(f"Row id={act_id} has NULL or empty updated_at")
+        act_ts = parse_utc_timestamp(act_updated_at)
+        if source_parsed is not None:
+            src_id, src_customer, src_status, src_updated_at = source_parsed[idx]
+            if (src_id, src_customer, src_status) != (act_id, act_customer, act_status):
+                raise ValueError(
+                    f"Source/target row {idx} mismatch: "
+                    f"source={(src_id, src_customer, src_status)!r}, "
+                    f"target={(act_id, act_customer, act_status)!r}"
+                )
+            if src_updated_at is None:
+                raise ValueError(f"Source row id={src_id} has NULL or empty updated_at")
+            src_ts = parse_utc_timestamp(src_updated_at)
+            if not _timestamps_match(
+                src_ts, act_ts, allow_second_rounding=allow_second_rounding
+            ):
+                raise ValueError(
+                    f"Row id={act_id} updated_at mismatch: "
+                    f"source={src_ts.isoformat()} ({src_updated_at!r}), "
+                    f"target={act_ts.isoformat()} ({act_updated_at!r})"
+                )
+        verified.append((act_id, act_customer, act_status, act_updated_at))
+    return verified
+
+
+def wait_for_sample_orders_rows(
+    target_query: Callable[[], str],
+    expected_rows: Sequence[tuple[int | str, str, str]],
+    *,
+    delimiter: str,
+    source_count_query: Optional[Callable[[], str]] = None,
+    source_rows_query: Optional[Callable[[], str]] = None,
+    source_delimiter: Optional[str] = None,
+    allow_second_rounding: bool = False,
+    timeout: int = 60,
+    poll_interval: float = 1.0,
+) -> List[tuple[str, str, str, str]]:
+    """Poll target SQL query until rows, timestamps, and count parity match."""
+    deadline = time.monotonic() + timeout
+    last_mismatch = "no query attempts completed"
+    while time.monotonic() < deadline:
+        try:
+            raw = target_query()
+            source_count: Optional[int] = None
+            if source_count_query is not None:
+                source_count = int(re.sub(r"\s+", "", source_count_query()))
+            source_raw: Optional[str] = None
+            if source_rows_query is not None:
+                source_raw = source_rows_query()
+            return validate_sample_orders_rows(
+                raw,
+                expected_rows,
+                delimiter=delimiter,
+                expected_source_count=source_count,
+                source_raw=source_raw,
+                source_delimiter=source_delimiter,
+                allow_second_rounding=allow_second_rounding,
+            )
+        except (subprocess.CalledProcessError, ValueError) as err:
+            last_mismatch = str(err)
+        time.sleep(poll_interval)
+    raise TimeoutError(
+        "Timed out waiting for target sample_orders rows to match expected state: "
+        f"{last_mismatch}"
+    )
 
 
 # ---------------------------------------------------------------------------

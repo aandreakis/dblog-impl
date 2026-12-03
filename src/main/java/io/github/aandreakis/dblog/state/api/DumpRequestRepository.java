@@ -91,25 +91,28 @@ public interface DumpRequestRepository {
    * implementation must, in a single transaction:
    *
    * <ul>
-   *   <li>For a {@code TABLE} or {@code PRIMARY_KEYS} scope request: delete every other request in
-   *       a terminal state ({@code COMPLETED} or {@code FAILED}) that targets the same
+   *   <li>For a {@code TABLE} scope request: delete every other {@code TABLE} or
+   *       {@code PRIMARY_KEYS} request in a terminal state ({@code COMPLETED} or {@code FAILED})
+   *       that targets the same {@code (databaseName, schemaName, tableName)} and has a strictly
+   *       lower {@code REQUEST_SEQUENCE}. A full table dump supersedes earlier targeted repairs on
+   *       that table.
+   *   <li>For a {@code PRIMARY_KEYS} scope request: delete every other {@code PRIMARY_KEYS}
+   *       request in a terminal state that targets the same
    *       {@code (databaseName, schemaName, tableName)} and has a strictly lower
-   *       {@code REQUEST_SEQUENCE}. The just-completed request itself is preserved.
+   *       {@code REQUEST_SEQUENCE}. Prior {@code TABLE} requests are preserved.
    *   <li>For an {@code ALL_TABLES} scope request: delete every other {@code ALL_TABLES} request
    *       in a terminal state with a strictly lower {@code REQUEST_SEQUENCE}.
-   *   <li>Across both cases: never touch requests in non-terminal states ({@code ACTIVE} or no
+   *   <li>Across all cases: never touch requests in non-terminal states ({@code ACTIVE} or no
    *       persisted status), and never delete the just-completed request itself.
    *   <li>Each pruned request must be removed atomically across all dependent tables
    *       ({@code DUMP_REQUEST_STATUS}, {@code DUMP_REQUEST}, {@code DUMP_REQUEST_KEY},
-   *       {@code DUMP_REQUEST_MISSING_KEY}, {@code DUMP_TABLE_PROGRESS}); a half-deleted request
-   *       resurrects as pending through the {@code LEFT JOIN} in {@code loadPending}.
+   *       {@code DUMP_REQUEST_MISSING_KEY}, {@code DUMP_TABLE_PROGRESS}), because a half-deleted
+   *       request resurrects as pending through the {@code LEFT JOIN} in {@code loadPending}.
    * </ul>
    *
-   * <p>Pruning never crosses scopes: completing {@code TABLE T} does not delete prior
-   * {@code ALL_TABLES} requests, and completing {@code ALL_TABLES} does not delete prior
-   * single-table requests. Operators inspecting historical activity through
-   * {@code GET /api/v1/requests} will only see entries reclaimed by a same-scope, same-table newer
-   * completion.
+   * <p>Completing {@code TABLE} never deletes prior {@code ALL_TABLES} requests, completing
+   * {@code PRIMARY_KEYS} never deletes prior {@code TABLE} or {@code ALL_TABLES} requests, and
+   * completing {@code ALL_TABLES} never deletes prior single-table requests.
    */
   void pruneSupersededTerminalRequests(DumpRequest justCompletedRequest);
 }

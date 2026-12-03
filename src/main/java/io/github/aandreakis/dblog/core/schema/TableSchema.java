@@ -66,18 +66,23 @@ public record TableSchema(
             "schema is missing declared primary key column: " + primaryKeyColumn);
       }
     }
+    List<String> expectedPrimaryKeyColumns = orderedPrimaryKeyColumns(columns);
+    if (!primaryKeyColumns.equals(expectedPrimaryKeyColumns)) {
+      throw new IllegalArgumentException(
+          "declared primary key columns "
+              + primaryKeyColumns
+              + " do not match canonical primaryKeyOrdinal order "
+              + expectedPrimaryKeyColumns);
+    }
   }
 
-  public static TableSchema create(TableId tableId, List<ColumnDefinition> columns, Instant refreshedAt) {
-    List<String> ignored = new ArrayList<>();
+  public static List<String> orderedPrimaryKeyColumns(List<ColumnDefinition> columns) {
+    Objects.requireNonNull(columns, "columns");
     List<PrimaryKeyCandidate> primaryKeys = new ArrayList<>();
     for (int index = 0; index < columns.size(); index++) {
       ColumnDefinition column = columns.get(index);
       if (column.primaryKey()) {
         primaryKeys.add(new PrimaryKeyCandidate(column.primaryKeyOrdinal(), index, column.name()));
-      }
-      if (!column.supported() && !column.primaryKey()) {
-        ignored.add(column.name());
       }
     }
     if (primaryKeys.isEmpty()) {
@@ -87,10 +92,21 @@ public record TableSchema(
       int byOrdinal = Integer.compare(left.ordinal(), right.ordinal());
       return byOrdinal != 0 ? byOrdinal : Integer.compare(left.index(), right.index());
     });
+    return primaryKeys.stream().map(PrimaryKeyCandidate::name).toList();
+  }
+
+  public static TableSchema create(TableId tableId, List<ColumnDefinition> columns, Instant refreshedAt) {
+    List<String> ignored = new ArrayList<>();
+    for (ColumnDefinition column : columns) {
+      if (!column.supported() && !column.primaryKey()) {
+        ignored.add(column.name());
+      }
+    }
+    List<String> primaryKeyColumns = orderedPrimaryKeyColumns(columns);
     return new TableSchema(
         tableId,
         columns,
-        primaryKeys.stream().map(PrimaryKeyCandidate::name).toList(),
+        primaryKeyColumns,
         null,
         refreshedAt,
         ignored);
@@ -383,24 +399,17 @@ public record TableSchema(
   }
 
   public Map<String, Object> primaryKeyRowFromTuple(PrimaryKeyTuple tuple) {
-    Objects.requireNonNull(tuple, "tuple");
+    PrimaryKeyTuple normalized = normalizePrimaryKeyTuple(tuple);
     List<ColumnDefinition> primaryKeyDefinitions = primaryKeyDefinitions();
-    if (tuple.values().size() != primaryKeyDefinitions.size()) {
-      throw new IllegalArgumentException(
-          "primary-key tuple does not match schema width: expected "
-              + primaryKeyDefinitions.size()
-              + " values but was "
-              + tuple.values().size());
-    }
     if (primaryKeyDefinitions.size() == 1) {
       ColumnDefinition definition = primaryKeyDefinitions.getFirst();
-      return Map.of(definition.name(), tuple.values().getFirst().normalizedValue());
+      return Map.of(definition.name(), normalized.values().getFirst().normalizedValue());
     }
     LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>(primaryKeyDefinitions.size());
     for (int index = 0; index < primaryKeyDefinitions.size(); index++) {
       primaryKey.put(
           primaryKeyDefinitions.get(index).name(),
-          tuple.values().get(index).normalizedValue());
+          normalized.values().get(index).normalizedValue());
     }
     return Collections.unmodifiableMap(primaryKey);
   }

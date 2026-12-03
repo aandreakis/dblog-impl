@@ -173,8 +173,8 @@ class NeutralValueNormalizerTests {
         Arguments.of(new BigDecimal("42.50"), new BigDecimal("42.50")),
         Arguments.of(new BigDecimal("0"), new BigDecimal("0")),
         Arguments.of(BigInteger.valueOf(42), new BigDecimal("42")),
-        Arguments.of(42, new BigDecimal("42.0")),
-        Arguments.of(42L, new BigDecimal("42.0")),
+        Arguments.of(42, new BigDecimal("42")),
+        Arguments.of(42L, new BigDecimal("42")),
         Arguments.of("0", new BigDecimal("0")),
         Arguments.of("42.50", new BigDecimal("42.50")),
         Arguments.of("-3.14", new BigDecimal("-3.14")));
@@ -185,6 +185,31 @@ class NeutralValueNormalizerTests {
     BigDecimal result =
         (BigDecimal) normalized(NeutralColumnType.DECIMAL, new BigDecimal("42.5000"));
     assertThat(result.scale()).isEqualTo(4);
+  }
+
+  @Test
+  void normalizesNonFiniteFloatDoubleAndStringTokensToCanonicalDoubleAcrossFloatAndDecimal() {
+    for (NeutralColumnType type : new NeutralColumnType[] {NeutralColumnType.FLOAT, NeutralColumnType.DECIMAL}) {
+      assertThat(normalized(type, Float.NaN)).isEqualTo(Double.NaN);
+      assertThat(normalized(type, Double.NaN)).isEqualTo(Double.NaN);
+      assertThat(normalized(type, "NaN")).isEqualTo(Double.NaN);
+      assertThat(normalized(type, "  nan  ")).isEqualTo(Double.NaN);
+
+      assertThat(normalized(type, Float.POSITIVE_INFINITY)).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(normalized(type, Double.POSITIVE_INFINITY)).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(normalized(type, "Infinity")).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(normalized(type, "+Infinity")).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(normalized(type, "Inf")).isEqualTo(Double.POSITIVE_INFINITY);
+      assertThat(normalized(type, "+Inf")).isEqualTo(Double.POSITIVE_INFINITY);
+
+      assertThat(normalized(type, Float.NEGATIVE_INFINITY)).isEqualTo(Double.NEGATIVE_INFINITY);
+      assertThat(normalized(type, Double.NEGATIVE_INFINITY)).isEqualTo(Double.NEGATIVE_INFINITY);
+      assertThat(normalized(type, "-Infinity")).isEqualTo(Double.NEGATIVE_INFINITY);
+      assertThat(normalized(type, "-Inf")).isEqualTo(Double.NEGATIVE_INFINITY);
+
+      assertThatThrownBy(() -> normalized(type, "not-a-number"))
+          .isInstanceOf(NumberFormatException.class);
+    }
   }
 
   // ---------------------------------------------------------------------------------------
@@ -291,8 +316,89 @@ class NeutralValueNormalizerTests {
     bits.set(6);
     byte[] output = (byte[]) normalized(NeutralColumnType.BINARY, bits);
     assertThat(output).isNotEmpty();
-    // BitSet.toByteArray is little-endian; byte[0] low bits == bitset positions 0..7.
     assertThat(output[0] & 0xFF).isEqualTo(0x55); // bits 0,2,4,6 set = 0b01010101 = 0x55
+  }
+
+  @Test
+  void binaryBitSetNormalizesToBigEndianFixedWidthBytesMatchingMysqlJdbcSelect() {
+    ColumnDefinition bit16 =
+        new ColumnDefinition("flags", "bit(16)", NeutralColumnType.BINARY, true, false);
+    ColumnDefinition bit10 =
+        new ColumnDefinition("mask10", "bit(10)", NeutralColumnType.BINARY, false, true);
+    ColumnDefinition bit64 =
+        new ColumnDefinition("mask64", "bit(64)", NeutralColumnType.BINARY, false, true);
+
+    java.util.BitSet bit9 = new java.util.BitSet();
+    bit9.set(9); // 0x0200
+    assertThat((byte[]) NeutralValueNormalizer.normalize(bit16, bit9))
+        .containsExactly((byte) 0x02, (byte) 0x00);
+
+    java.util.BitSet bit0 = new java.util.BitSet();
+    bit0.set(0); // 0x0001
+    assertThat((byte[]) NeutralValueNormalizer.normalize(bit16, bit0))
+        .containsExactly((byte) 0x00, (byte) 0x01);
+
+    java.util.BitSet empty = new java.util.BitSet(); // 0x0000
+    assertThat((byte[]) NeutralValueNormalizer.normalize(bit16, empty))
+        .containsExactly((byte) 0x00, (byte) 0x00);
+
+    java.util.BitSet bits0And9 = new java.util.BitSet();
+    bits0And9.set(0);
+    bits0And9.set(9); // 0x0201 in 10 bits -> 2 bytes
+    assertThat((byte[]) NeutralValueNormalizer.normalize(bit10, bits0And9))
+        .containsExactly((byte) 0x02, (byte) 0x01);
+
+    java.util.BitSet bits0And63 = new java.util.BitSet();
+    bits0And63.set(0);
+    bits0And63.set(63);
+    assertThat((byte[]) NeutralValueNormalizer.normalize(bit64, bits0And63))
+        .containsExactly((byte) 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01);
+
+    // Untyped BitSet without column bit width must still emit big-endian order.
+    assertThat((byte[]) normalized(NeutralColumnType.BINARY, bit9))
+        .containsExactly((byte) 0x02, (byte) 0x00);
+  }
+
+  @Test
+  void normalizeBitSetValueCoversBoundaryWidthsZeroPaddingMsbAndNegativeRejection() {
+    // Boundary widths 1, 2, 7, 8, 9: zero-filled fixed-width arrays and MSB-set values.
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), 1))
+        .containsExactly((byte) 0x00);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), 2))
+        .containsExactly((byte) 0x00);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), 7))
+        .containsExactly((byte) 0x00);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), 8))
+        .containsExactly((byte) 0x00);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), 9))
+        .containsExactly((byte) 0x00, (byte) 0x00);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), 64))
+        .containsExactly(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
+
+    java.util.BitSet msb1 = new java.util.BitSet();
+    msb1.set(0);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(msb1, 1)).containsExactly((byte) 0x01);
+
+    java.util.BitSet msb2 = new java.util.BitSet();
+    msb2.set(1);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(msb2, 2)).containsExactly((byte) 0x02);
+
+    java.util.BitSet msb7 = new java.util.BitSet();
+    msb7.set(6);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(msb7, 7)).containsExactly((byte) 0x40);
+
+    java.util.BitSet msb8 = new java.util.BitSet();
+    msb8.set(7);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(msb8, 8)).containsExactly((byte) 0x80);
+
+    java.util.BitSet msb9 = new java.util.BitSet();
+    msb9.set(8);
+    assertThat(NeutralValueNormalizer.normalizeBitSetValue(msb9, 9))
+        .containsExactly((byte) 0x01, (byte) 0x00);
+
+    assertThatThrownBy(() -> NeutralValueNormalizer.normalizeBitSetValue(new java.util.BitSet(), -1))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("bitWidth");
   }
 
   // ---------------------------------------------------------------------------------------
@@ -408,6 +514,44 @@ class NeutralValueNormalizerTests {
     assertThat(normalized(NeutralColumnType.TIMESTAMP, "   ")).isEqualTo("");
   }
 
+  @Test
+  void normalizesZoneLessTimestampColumnsToLocalDateTimeEvenFromJdbcTimestampOrDate() {
+    LocalDateTime wallClock = LocalDateTime.parse("2026-04-12T10:15:30.123");
+    ColumnDefinition pgTimestamp =
+        new ColumnDefinition(
+            "ts", "timestamp without time zone", NeutralColumnType.TIMESTAMP, true, false);
+    ColumnDefinition pgTimestamp6 =
+        new ColumnDefinition(
+            "ts6", "timestamp(6) without time zone", NeutralColumnType.TIMESTAMP, false, true);
+    ColumnDefinition mysqlDatetime =
+        new ColumnDefinition("dt", "datetime(3)", NeutralColumnType.TIMESTAMP, true, false);
+
+    assertThat(NeutralValueNormalizer.normalize(pgTimestamp, java.sql.Timestamp.valueOf(wallClock)))
+        .isEqualTo(wallClock);
+    assertThat(NeutralValueNormalizer.normalize(pgTimestamp6, "2026-04-12 10:15:30.123"))
+        .isEqualTo(wallClock);
+    assertThat(
+            NeutralValueNormalizer.normalize(
+                mysqlDatetime,
+                new java.util.Date(Instant.parse("2026-04-12T10:15:30.123Z").toEpochMilli())))
+        .isEqualTo(wallClock);
+  }
+
+  @Test
+  void normalizesZoneAwareTimestampColumnsToUtcInstantIncludingShortPostgresOffsets() {
+    Instant expected = Instant.parse("2026-04-12T10:15:30Z");
+    ColumnDefinition pgTimestamptz =
+        new ColumnDefinition(
+            "tstz", "timestamp with time zone", NeutralColumnType.TIMESTAMP, true, false);
+
+    assertThat(NeutralValueNormalizer.normalize(pgTimestamptz, "2026-04-12 10:15:30+00"))
+        .isEqualTo(expected);
+    assertThat(NeutralValueNormalizer.normalize(pgTimestamptz, "2026-04-12 12:15:30+02"))
+        .isEqualTo(expected);
+    assertThat(NeutralValueNormalizer.normalize(pgTimestamptz, "2026-04-12 15:45:30+0530"))
+        .isEqualTo(expected);
+  }
+
   // ---------------------------------------------------------------------------------------
   // UUID
   // ---------------------------------------------------------------------------------------
@@ -455,6 +599,38 @@ class NeutralValueNormalizerTests {
     java.nio.ByteBuffer payload =
         java.nio.ByteBuffer.wrap("{\"count\":1}".getBytes(StandardCharsets.UTF_8));
     assertThat(normalized(NeutralColumnType.JSON, payload)).isEqualTo("{\"count\":1}");
+  }
+
+  @Test
+  void numericAndDecimalNormalizationPreserveExact64BitIntegralPrecision() {
+    long twoTo53 = 9_007_199_254_740_992L;
+    long twoTo53PlusOne = 9_007_199_254_740_993L;
+
+    assertThat(NeutralValueNormalizer.normalizeNumericValue(twoTo53))
+        .isEqualTo(new BigDecimal("9007199254740992"));
+    assertThat(NeutralValueNormalizer.normalizeNumericValue(twoTo53PlusOne))
+        .isEqualTo(new BigDecimal("9007199254740993"));
+    assertThat(NeutralValueNormalizer.normalizeNumericValue(Long.MAX_VALUE))
+        .isEqualTo(new BigDecimal("9223372036854775807"));
+    assertThat(NeutralValueNormalizer.normalizeNumericValue(Long.MIN_VALUE))
+        .isEqualTo(new BigDecimal("-9223372036854775808"));
+    assertThat(NeutralValueNormalizer.normalizeNumericValue(1L))
+        .isEqualTo(BigDecimal.ONE);
+    assertThat(NeutralValueNormalizer.normalizeNumericValue((byte) 7))
+        .isEqualTo(BigDecimal.valueOf(7L));
+    assertThat(NeutralValueNormalizer.normalizeNumericValue((short) -42))
+        .isEqualTo(BigDecimal.valueOf(-42L));
+    assertThat(NeutralValueNormalizer.normalizeNumericValue(12345))
+        .isEqualTo(BigDecimal.valueOf(12345L));
+
+    assertThat(NeutralValueNormalizer.normalizeDecimalValue(twoTo53))
+        .isEqualTo(new BigDecimal("9007199254740992"));
+    assertThat(NeutralValueNormalizer.normalizeDecimalValue(twoTo53PlusOne))
+        .isEqualTo(new BigDecimal("9007199254740993"));
+    assertThat(NeutralValueNormalizer.normalizeDecimalValue(Long.MAX_VALUE))
+        .isEqualTo(new BigDecimal("9223372036854775807"));
+    assertThat(NeutralValueNormalizer.normalizeDecimalValue(1L))
+        .isEqualTo(BigDecimal.ONE);
   }
 
   // ---------------------------------------------------------------------------------------

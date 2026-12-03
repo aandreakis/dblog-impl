@@ -42,14 +42,14 @@ public final class NeutralValueNormalizer {
     return switch (column.neutralType()) {
       case BOOLEAN -> normalizeBooleanValue(value);
       case INTEGER -> normalizeIntegerValue(value);
-      case FLOAT, DECIMAL -> normalizeDecimalValue(value);
+      case FLOAT, DECIMAL -> normalizeNumericValue(value);
       case STRING, ENUM_STRING -> normalizeStringLikeValue(value);
       case JSON -> normalizeJsonValue(value);
       case XML -> normalizeStringLikeValue(value);
-      case BINARY -> normalizeBinaryValue(value);
+      case BINARY -> normalizeBinaryValue(column, value);
       case DATE -> normalizeDateValue(value);
       case TIME -> normalizeTimeValue(value);
-      case TIMESTAMP -> normalizeTimestampValue(value);
+      case TIMESTAMP -> normalizeTimestampValue(column, value);
       case UUID -> normalizeUuidValue(value);
       case UNSUPPORTED -> value;
     };
@@ -102,12 +102,79 @@ public final class NeutralValueNormalizer {
     return integer;
   }
 
+  /**
+   * Normalizes finite numeric values to {@link BigDecimal} and IEEE-754 / PostgreSQL non-finite
+   * values ({@code NaN}, {@code +Infinity}, {@code -Infinity}) to canonical {@link Double} values
+   * so chunk JDBC reads and log text decoding agree identically across capture origins.
+   */
+  public static Object normalizeNumericValue(Object value) {
+    if (value instanceof Float floatValue) {
+      if (!Float.isFinite(floatValue)) {
+        return Double.valueOf(floatValue);
+      }
+      return new BigDecimal(Float.toString(floatValue));
+    }
+    if (value instanceof Double doubleValue) {
+      if (!Double.isFinite(doubleValue)) {
+        return doubleValue;
+      }
+      return BigDecimal.valueOf(doubleValue);
+    }
+    if (value instanceof BigDecimal bigDecimal) {
+      return bigDecimal;
+    }
+    if (value instanceof BigInteger bigInteger) {
+      return new BigDecimal(bigInteger);
+    }
+    if (value instanceof Byte
+        || value instanceof Short
+        || value instanceof Integer
+        || value instanceof Long) {
+      return BigDecimal.valueOf(((Number) value).longValue());
+    }
+    if (value instanceof Number number) {
+      double doubleValue = number.doubleValue();
+      if (!Double.isFinite(doubleValue)) {
+        return Double.valueOf(doubleValue);
+      }
+      return BigDecimal.valueOf(doubleValue);
+    }
+    String text = String.valueOf(value).trim();
+    Double nonFinite = parseNonFiniteNumericToken(text);
+    if (nonFinite != null) {
+      return nonFinite;
+    }
+    return new BigDecimal(text);
+  }
+
+  private static Double parseNonFiniteNumericToken(String text) {
+    if (text.equalsIgnoreCase("NaN")) {
+      return Double.NaN;
+    }
+    if (text.equalsIgnoreCase("Infinity")
+        || text.equalsIgnoreCase("+Infinity")
+        || text.equalsIgnoreCase("Inf")
+        || text.equalsIgnoreCase("+Inf")) {
+      return Double.POSITIVE_INFINITY;
+    }
+    if (text.equalsIgnoreCase("-Infinity") || text.equalsIgnoreCase("-Inf")) {
+      return Double.NEGATIVE_INFINITY;
+    }
+    return null;
+  }
+
   public static BigDecimal normalizeDecimalValue(Object value) {
     if (value instanceof BigDecimal bigDecimal) {
       return bigDecimal;
     }
     if (value instanceof BigInteger bigInteger) {
       return new BigDecimal(bigInteger);
+    }
+    if (value instanceof Byte
+        || value instanceof Short
+        || value instanceof Integer
+        || value instanceof Long) {
+      return BigDecimal.valueOf(((Number) value).longValue());
     }
     if (value instanceof Float floatValue) {
       // Widening a float to a double first exposes the binary representation error (0.1f becomes
@@ -151,6 +218,14 @@ public final class NeutralValueNormalizer {
     return normalizeStringLikeValue(value);
   }
 
+  public static byte[] normalizeBinaryValue(ColumnDefinition column, Object value) {
+    Objects.requireNonNull(column, "column");
+    if (value instanceof BitSet bits) {
+      return normalizeBitSetValue(bits, parseDeclaredBitWidth(column.sourceType()));
+    }
+    return normalizeBinaryValue(value);
+  }
+
   public static byte[] normalizeBinaryValue(Object value) {
     if (value instanceof byte[] bytes) {
       return bytes.clone();
@@ -162,12 +237,7 @@ public final class NeutralValueNormalizer {
       return bytes;
     }
     if (value instanceof BitSet bits) {
-      // MySQL BIT(n>1) is mapped to neutral BINARY by MySqlDialect, and the binlog
-      // decoder emits the column as java.util.BitSet. BitSet.toByteArray() gives a
-      // little-endian byte[] representation that faithfully preserves bit-index
-      // semantics; downstream sinks treat it as opaque binary, which matches how bit
-      // strings flow through target databases.
-      return bits.toByteArray();
+      return normalizeBitSetValue(bits, 0);
     }
     if (value instanceof String stringValue) {
       if (stringValue.startsWith("\\x") || stringValue.startsWith("\\X")) {
@@ -177,6 +247,76 @@ public final class NeutralValueNormalizer {
     }
     throw new IllegalStateException(
         "Unsupported binary value representation: " + value.getClass().getName());
+  }
+
+  /**
+   * Converts a bit-indexed {@link BitSet} (bit 0 = LSB, matching {@code mysql-binlog-connector-java}'s
+   * {@code deserializeBit}) into a fixed-width big-endian {@code byte[]} matching JDBC {@code BIT(n)}
+   * reads. When {@code bitWidth > 0}, the output has at least {@code ceil(bitWidth / 8)} bytes with
+   * leading zero padding preserved.
+   */
+  public static byte[] normalizeBitSetValue(BitSet bits, int bitWidth) {
+    Objects.requireNonNull(bits, "bits");
+    if (bitWidth < 0) {
+      throw new IllegalArgumentException("bitWidth must be >= 0");
+    }
+    int effectiveBitWidth = bitWidth > 0 ? Math.max(bitWidth, bits.length()) : bits.length();
+    int byteLength = (effectiveBitWidth + 7) >>> 3;
+    byte[] result = new byte[byteLength];
+    for (int bitIndex = bits.nextSetBit(0);
+        bitIndex >= 0;
+        bitIndex = bits.nextSetBit(bitIndex + 1)) {
+      int byteFromLsb = bitIndex >>> 3;
+      int bigEndianIndex = byteLength - 1 - byteFromLsb;
+      result[bigEndianIndex] |= (byte) (1 << (bitIndex & 7));
+    }
+    return result;
+  }
+
+  private static int parseDeclaredBitWidth(String sourceType) {
+    if (sourceType == null) {
+      return 0;
+    }
+    String normalized = sourceType.trim().toLowerCase(java.util.Locale.ROOT);
+    if (!normalized.startsWith("bit")) {
+      return 0;
+    }
+    int index = 3;
+    int length = normalized.length();
+    while (index < length && Character.isWhitespace(normalized.charAt(index))) {
+      index++;
+    }
+    if (index >= length || normalized.charAt(index) != '(') {
+      return 0;
+    }
+    index++;
+    while (index < length && Character.isWhitespace(normalized.charAt(index))) {
+      index++;
+    }
+    int start = index;
+    while (index < length && Character.isDigit(normalized.charAt(index))) {
+      index++;
+    }
+    int end = index;
+    if (start == end) {
+      return 0;
+    }
+    while (index < length && Character.isWhitespace(normalized.charAt(index))) {
+      index++;
+    }
+    if (index >= length || normalized.charAt(index) != ')') {
+      return 0;
+    }
+    index++;
+    if (index < length && !Character.isWhitespace(normalized.charAt(index))) {
+      return 0;
+    }
+    try {
+      int width = Integer.parseInt(normalized.substring(start, end));
+      return Math.max(0, width);
+    } catch (NumberFormatException ignored) {
+      return 0;
+    }
   }
 
   public static LocalDate normalizeDateValue(Object value) {
@@ -215,6 +355,50 @@ public final class NeutralValueNormalizer {
     return parseLocalTime(String.valueOf(value));
   }
 
+  public static Object normalizeTimestampValue(ColumnDefinition column, Object value) {
+    Objects.requireNonNull(column, "column");
+    if (isExplicitlyZoneLessTimestamp(column)) {
+      return normalizeLocalDateTimeValue(value);
+    }
+    return normalizeTimestampValue(value);
+  }
+
+  public static Object normalizeLocalDateTimeValue(Object value) {
+    if (value instanceof LocalDateTime localDateTime) {
+      return localDateTime;
+    }
+    if (value instanceof Timestamp timestamp) {
+      return timestamp.toLocalDateTime();
+    }
+    if (value instanceof java.util.Date date) {
+      return Instant.ofEpochMilli(date.getTime()).atOffset(ZoneOffset.UTC).toLocalDateTime();
+    }
+    if (value instanceof Instant instant) {
+      return instant.atOffset(ZoneOffset.UTC).toLocalDateTime();
+    }
+    if (value instanceof OffsetDateTime offsetDateTime) {
+      return offsetDateTime.toLocalDateTime();
+    }
+    String text = String.valueOf(value).trim();
+    if (text.isEmpty()) {
+      return text;
+    }
+    String normalized = normalizeIsoWhitespace(text);
+    try {
+      return LocalDateTime.parse(normalized);
+    } catch (DateTimeParseException ignored) {
+    }
+    try {
+      return OffsetDateTime.parse(normalizeTimestampOffsetSuffix(normalized)).toLocalDateTime();
+    } catch (DateTimeParseException ignored) {
+    }
+    try {
+      return Instant.parse(normalized).atOffset(ZoneOffset.UTC).toLocalDateTime();
+    } catch (DateTimeParseException ignored) {
+    }
+    return text;
+  }
+
   public static Object normalizeTimestampValue(Object value) {
     if (value instanceof Instant instant) {
       return instant;
@@ -235,16 +419,17 @@ public final class NeutralValueNormalizer {
     if (text.isEmpty()) {
       return text;
     }
+    String normalized = normalizeIsoWhitespace(text);
     try {
-      return Instant.parse(text);
+      return Instant.parse(normalized);
     } catch (DateTimeParseException ignored) {
     }
     try {
-      return OffsetDateTime.parse(normalizeIsoWhitespace(text)).toInstant();
+      return OffsetDateTime.parse(normalizeTimestampOffsetSuffix(normalized)).toInstant();
     } catch (DateTimeParseException ignored) {
     }
     try {
-      return LocalDateTime.parse(normalizeIsoWhitespace(text));
+      return LocalDateTime.parse(normalized);
     } catch (DateTimeParseException ignored) {
     }
     return text;
@@ -289,6 +474,20 @@ public final class NeutralValueNormalizer {
       return value.substring(0, offsetStart + 3) + ":" + value.substring(offsetStart + 3);
     }
     return value;
+  }
+
+  private static boolean isExplicitlyZoneLessTimestamp(ColumnDefinition column) {
+    String normalized = column.sourceType().trim().toLowerCase(java.util.Locale.ROOT);
+    return normalized.startsWith("datetime")
+        || (normalized.startsWith("timestamp") && normalized.contains("without time zone"));
+  }
+
+  private static String normalizeTimestampOffsetSuffix(String value) {
+    int tIndex = value.indexOf('T');
+    if (tIndex < 0) {
+      return value;
+    }
+    return value.substring(0, tIndex + 1) + normalizeOffsetSuffix(value.substring(tIndex + 1));
   }
 
   private static String normalizeIsoWhitespace(String text) {

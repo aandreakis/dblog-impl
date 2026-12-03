@@ -296,6 +296,292 @@ class DbLogApplicationTests {
     }
   }
 
+  @Test
+  void wiresDefaultAndCustomTransactionWaitTimeoutIntoCoordinators() throws Exception {
+    TableSchema schema = schema();
+    RelationalSourceConfig config =
+        new RelationalSourceConfig(
+            "sourceA",
+            "jdbc:fake://localhost/db",
+            "user",
+            "",
+            "db",
+            List.of("appdb.customers"),
+            java.util.Map.of(),
+            false);
+    try (H2RuntimeStateStore defaultState =
+            new H2RuntimeStateStore(tempDir.resolve("wait-timeout-default-state"));
+        DbLogApplication<?> defaultApp =
+            DbLogApplication.open(new FakeAdapter(schema), config, defaultState, null, events -> {}, 100)) {
+      var dumpCoord =
+          (io.github.aandreakis.dblog.core.request.DefaultDumpWindowCoordinator<?>)
+              defaultApp.stack().dumpWindowCoordinator();
+      var repairCoord =
+          (io.github.aandreakis.dblog.core.request.DefaultTargetedRepairCoordinator<?>)
+              defaultApp.stack().targetedRepairCoordinator();
+      assertThat(dumpCoord.transactionWaitTimeout())
+          .isEqualTo(RuntimeTuningSupport.DEFAULT_TRANSACTION_WAIT_TIMEOUT)
+          .isEqualTo(java.time.Duration.ofSeconds(30));
+      assertThat(repairCoord.transactionWaitTimeout())
+          .isEqualTo(RuntimeTuningSupport.DEFAULT_TRANSACTION_WAIT_TIMEOUT);
+    }
+
+    java.time.Duration customTimeout = java.time.Duration.ofSeconds(75);
+    try (H2RuntimeStateStore customState =
+            new H2RuntimeStateStore(tempDir.resolve("wait-timeout-custom-state"));
+        DbLogApplication<?> customApp =
+            DbLogApplication.open(
+                "runtime",
+                new FakeAdapter(schema),
+                config,
+                customState,
+                null,
+                events -> {},
+                100,
+                customTimeout,
+                null,
+                DbLogApplication.ControlPlaneEventCaptureOptions.defaults(),
+                io.github.aandreakis.dblog.tap.NoopTap.INSTANCE)) {
+      var dumpCoord =
+          (io.github.aandreakis.dblog.core.request.DefaultDumpWindowCoordinator<?>)
+              customApp.stack().dumpWindowCoordinator();
+      var repairCoord =
+          (io.github.aandreakis.dblog.core.request.DefaultTargetedRepairCoordinator<?>)
+              customApp.stack().targetedRepairCoordinator();
+      assertThat(dumpCoord.transactionWaitTimeout()).isEqualTo(customTimeout);
+      assertThat(repairCoord.transactionWaitTimeout()).isEqualTo(customTimeout);
+    }
+  }
+
+  @Test
+  void reflectsObservabilitySourceAndSinkHealthInRuntimeSnapshot() throws Exception {
+    TableSchema schema = schema();
+    RelationalSourceConfig config =
+        new RelationalSourceConfig(
+            "sourceA",
+            "jdbc:fake://localhost/db",
+            "user",
+            "",
+            "db",
+            List.of("appdb.customers"),
+            java.util.Map.of(),
+            false);
+    io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability observability =
+        new io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability();
+    io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry =
+        new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+
+    try (H2RuntimeStateStore stateStore =
+            new H2RuntimeStateStore(tempDir.resolve("obs-health-state"));
+        DbLogApplication<?> app =
+            DbLogApplication.open(
+                "runtime",
+                new FakeAdapter(schema),
+                config,
+                stateStore,
+                null,
+                events -> {},
+                100,
+                java.time.Duration.ofSeconds(30),
+                io.github.aandreakis.dblog.core.checkpoint.CheckpointFlushPolicy.defaults(),
+                java.time.Duration.ofSeconds(9),
+                meterRegistry,
+                observability,
+                DbLogApplication.ControlPlaneEventCaptureOptions.defaults(),
+                io.github.aandreakis.dblog.tap.NoopTap.INSTANCE)) {
+      assertThat(app.snapshot().healthStatus()).isEqualTo("UP");
+      assertThat(app.stack().streamingPump().heartbeatInterval())
+          .isEqualTo(java.time.Duration.ofSeconds(9));
+
+      observability.sourceRetrying(new java.sql.SQLException("restart", "57P01"));
+      assertThat(app.snapshot().healthStatus()).isEqualTo("DOWN");
+      assertThat(app.snapshot().requestSubmissionAvailable()).isTrue();
+
+      observability.sourceUp();
+      assertThat(app.snapshot().healthStatus()).isEqualTo("UP");
+
+      observability.sinkFailed(new IllegalStateException("target missing"));
+      assertThat(app.snapshot().healthStatus()).isEqualTo("DOWN");
+      assertThat(app.snapshot().requestSubmissionAvailable()).isFalse();
+    }
+  }
+
+  @Test
+  void reflectsRuntimeFailedClosedInSnapshotAndPreservesFailureAcrossClose() throws Exception {
+    TableSchema schema = schema();
+    RelationalSourceConfig config =
+        new RelationalSourceConfig(
+            "sourceA",
+            "jdbc:fake://localhost/db",
+            "user",
+            "",
+            "db",
+            List.of("appdb.customers"),
+            java.util.Map.of(),
+            false);
+    io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability observability =
+        new io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability();
+    io.micrometer.core.instrument.simple.SimpleMeterRegistry meterRegistry =
+        new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("obs-failed-closed-state"))) {
+      DbLogApplication<?> app =
+          DbLogApplication.open(
+              "runtime",
+              new FakeAdapter(schema),
+              config,
+              stateStore,
+              null,
+              events -> {},
+              100,
+              java.time.Duration.ofSeconds(30),
+              io.github.aandreakis.dblog.core.checkpoint.CheckpointFlushPolicy.defaults(),
+              java.time.Duration.ofSeconds(5),
+              meterRegistry,
+              observability,
+              DbLogApplication.ControlPlaneEventCaptureOptions.defaults(),
+              io.github.aandreakis.dblog.tap.NoopTap.INSTANCE);
+      try {
+        observability.runtimeFailed(
+            "runtime", "fake", new IllegalStateException("fatal contract breach"), meterRegistry);
+
+        assertThat(app.snapshot().healthStatus()).isEqualTo("DOWN");
+        assertThat(app.snapshot().requestSubmissionAvailable()).isFalse();
+        assertThat(app.snapshot().requestSubmissionMessage())
+            .contains("failed closed")
+            .contains("fatal contract breach");
+      } finally {
+        app.close();
+      }
+
+      // close() must not overwrite failed-closed state with a normal stopped message.
+      assertThat(observability.requestSubmissionAvailability().available()).isFalse();
+      assertThat(observability.requestSubmissionAvailability().message()).contains("failed closed");
+      assertThat(app.snapshot().healthStatus()).isEqualTo("DOWN");
+      assertThat(app.snapshot().requestSubmissionAvailable()).isFalse();
+      assertThat(app.snapshot().requestSubmissionMessage()).contains("fatal contract breach");
+    }
+  }
+
+  @Test
+  void openClosesBootstrappedSessionAndSuppressesCloseFailureWhenAssemblyFails() throws Exception {
+    TableSchema schema = schema();
+    java.util.concurrent.atomic.AtomicBoolean runtimeClosed =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    java.util.concurrent.atomic.AtomicBoolean failOnClose =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    SourceAdapter trackingAdapter =
+        new SourceAdapter() {
+          @Override
+          public String key() {
+            return "fake";
+          }
+
+          @Override
+          public String displayName() {
+            return "Fake";
+          }
+
+          @Override
+          public io.github.aandreakis.dblog.adapter.api.SourceDialect dialect() {
+            return io.github.aandreakis.dblog.support.FakeSourceDialect.INSTANCE;
+          }
+
+          @Override
+          public void validateSourceConfig(RelationalSourceConfig config) {}
+
+          @Override
+          public io.github.aandreakis.dblog.adapter.api.SourcePreflight preflight() {
+            return (c, s) -> {};
+          }
+
+          @Override
+          public List<TableSchema> inspectSchemas(RelationalSourceConfig config) {
+            return List.of(schema);
+          }
+
+          @Override
+          public OpenedSourceRuntime<? extends SourceTransaction<?>> openRuntime(
+              RelationalSourceConfig config,
+              RuntimeStateStore stateStore,
+              List<TableSchema> contractSchemas) {
+            io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime<SourceTransaction<?>> rt =
+                new io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime<>() {
+                  @Override
+                  public <T> T executeChunkRead(
+                      TableId tableId,
+                      SourceChunkReader reader,
+                      io.github.aandreakis.dblog.adapter.api.ChunkReadWork<T> work) {
+                    throw new UnsupportedOperationException();
+                  }
+
+                  @Override
+                  public <T>
+                      io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult<T>
+                          executeChunkReadInWatermarkWindow(
+                              TableId tableId,
+                              SourceChunkReader reader,
+                              io.github.aandreakis.dblog.adapter.api.ChunkReadWithWindowWork<T>
+                                  work) {
+                    throw new UnsupportedOperationException();
+                  }
+
+                  @Override
+                  public Optional<SourceTransaction<?>> readPendingTransaction() {
+                    return Optional.empty();
+                  }
+
+                  @Override
+                  public void acknowledge(SourceTransaction<?> transaction) {}
+
+                  @Override
+                  public void close() {
+                    runtimeClosed.set(true);
+                    if (failOnClose.get()) {
+                      throw new IllegalStateException("close failure");
+                    }
+                  }
+                };
+            return new OpenedSourceRuntime<>(rt, new NoopChunkReader(), null);
+          }
+        };
+
+    RelationalSourceConfig config =
+        new RelationalSourceConfig(
+            "sourceA",
+            "jdbc:fake://localhost/db",
+            "user",
+            "",
+            "db",
+            List.of("appdb.customers"),
+            java.util.Map.of(),
+            false);
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("open-cleanup-state"))) {
+      assertThatThrownBy(
+              () ->
+                  DbLogApplication.open(
+                      trackingAdapter, config, stateStore, null, events -> {}, 0))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("chunkSize");
+      assertThat(runtimeClosed.get())
+          .as("opened source runtime session must be closed when DbLogApplication.open fails")
+          .isTrue();
+
+      runtimeClosed.set(false);
+      failOnClose.set(true);
+      assertThatThrownBy(
+              () ->
+                  DbLogApplication.open(
+                      trackingAdapter, config, stateStore, null, events -> {}, 0))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasSuppressedException(new IllegalStateException("close failure"));
+      assertThat(runtimeClosed.get()).isTrue();
+    }
+  }
+
   private static TableSchema schema() {
     return TableSchema.create(
         new TableId("sourceA", "appdb", "customers"),

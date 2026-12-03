@@ -82,6 +82,74 @@ class QueueBackedStreamingSessionTests {
     assertThat(session.acknowledgedCount()).isEqualTo(2L);
   }
 
+  @Test
+  void publishesCrossThreadStatusFieldsWithVolatileVisibilityAndConsistentSchemaCounts()
+      throws Exception {
+    for (String fieldName : List.of("capturedSchemasView", "lastAcknowledged", "acknowledgedCount")) {
+      java.lang.reflect.Field field = QueueBackedStreamingSession.class.getDeclaredField(fieldName);
+      assertThat(java.lang.reflect.Modifier.isVolatile(field.getModifiers()))
+          .as("field %s must be volatile for cross-thread HTTP inspection visibility", fieldName)
+          .isTrue();
+    }
+
+    TableSchema initial =
+        TableSchema.create(
+            new TableId("sourceA", "appdb", "table_0"),
+            List.of(new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false)),
+            Instant.parse("2026-04-11T00:00:00Z"));
+    QueueBackedStreamingSession<TestTransaction, TestPosition> session =
+        new QueueBackedStreamingSession<>(
+            "mysql",
+            64,
+            List.of(initial),
+            ignored -> {},
+            TestTransaction::checkpointPosition,
+            null);
+
+    java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+    AtomicReference<Throwable> readerFailure = new AtomicReference<>();
+    Thread reader =
+        new Thread(
+            () -> {
+              long lastCount = 0L;
+              try {
+                while (!done.get()) {
+                  long count = session.acknowledgedCount();
+                  assertThat(count).isGreaterThanOrEqualTo(lastCount);
+                  lastCount = count;
+                  int tableCount = session.capturedTableCount();
+                  assertThat(tableCount).isGreaterThanOrEqualTo(1);
+                  assertThat(session.currentCapturedSchemas()).isNotEmpty();
+                  session.lastAcknowledgedCheckpointDisplayValue();
+                  session.acknowledgedPositions();
+                }
+              } catch (Throwable failure) {
+                readerFailure.compareAndSet(null, failure);
+              }
+            },
+            "session-status-reader");
+    reader.start();
+
+    for (int i = 1; i <= 200; i++) {
+      TableSchema nextSchema =
+          TableSchema.create(
+              new TableId("sourceA", "appdb", "table_" + i),
+              List.of(new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false)),
+              Instant.parse("2026-04-11T00:00:00Z"));
+      session.updateCapturedSchema(nextSchema);
+      session.acknowledge(
+          new TestTransaction("tx-" + i, new TestPosition("cp:" + i), List.of()));
+    }
+    done.set(true);
+    reader.join(5000);
+
+    assertThat(readerFailure.get()).isNull();
+    assertThat(session.capturedTableCount()).isEqualTo(201);
+    assertThat(session.currentCapturedSchemas()).hasSize(201);
+    assertThat(session.acknowledgedCount()).isEqualTo(200L);
+    assertThat(session.lastAcknowledgedCheckpointDisplayValue()).isEqualTo("cp:200");
+  }
+
   private record TestTransaction(
       String transactionId, TestPosition checkpointPosition, List<ChangeEvent> events)
       implements io.github.aandreakis.dblog.adapter.api.SourceTransaction<TestPosition> {

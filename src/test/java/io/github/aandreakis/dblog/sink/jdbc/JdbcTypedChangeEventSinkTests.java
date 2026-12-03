@@ -16,12 +16,18 @@ import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.sink.jdbc.JdbcTypedChangeEventSink.EventSummary;
 import io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -240,7 +246,343 @@ class JdbcTypedChangeEventSinkTests {
       assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 2L))).isPresent();
       assertThat(sink.loadCurrentRow(WIDGETS, primaryKey("id", 3L))).isEmpty();
       assertThat(sink.countRows(WIDGETS)).isEqualTo(2L);
+      EventSummary summary = sink.summarizeEvents();
+      assertThat(summary.totalEvents()).isEqualTo(2L);
+      assertThat(summary.logEvents()).isEqualTo(2L);
+      assertThat(summary.selectEvents()).isZero();
     }
+  }
+
+  @Test
+  void h2SinkConfiguresWriteDelayZeroForCrashDurability() throws Exception {
+    Path dbPath = tempDir.resolve("typed-write-delay-zero");
+    String jdbcUrl = JdbcTypedChangeEventSink.h2JdbcUrl(dbPath);
+    assertThat(jdbcUrl).contains("WRITE_DELAY=0");
+
+    try (JdbcTypedChangeEventSink sink = JdbcTypedChangeEventSink.forH2(dbPath)) {
+      sink.validateCapturedSchemas(List.of(widgetsSchema()));
+    }
+    try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        PreparedStatement statement =
+            connection.prepareStatement(
+                "SELECT SETTING_VALUE FROM INFORMATION_SCHEMA.SETTINGS WHERE SETTING_NAME = 'WRITE_DELAY'");
+        ResultSet resultSet = statement.executeQuery()) {
+      assertThat(resultSet.next()).isTrue();
+      assertThat(resultSet.getString(1)).isEqualTo("0");
+    }
+  }
+
+  @Test
+  void keepsDistinctMirrorTablesForCaseAndSeparatorCollisionVariants() {
+    TableId upperUsers = new TableId("appdb", "public", "Users");
+    TableId lowerUsers = new TableId("appdb", "public", "users");
+    TableId underscoreLeft = new TableId("appdb", "a_b", "c");
+    TableId underscoreRight = new TableId("appdb", "a", "b_c");
+    TableId hyphenTable = new TableId("appdb", "public", "a-b");
+    TableId underscoreTable = new TableId("appdb", "public", "a_b");
+
+    TableSchema upperUsersSchema =
+        TableSchema.create(
+            upperUsers,
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("upper_only", "text", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+    TableSchema lowerUsersSchema =
+        TableSchema.create(
+            lowerUsers,
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("lower_only", "text", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+    TableSchema leftSchema =
+        TableSchema.create(
+            underscoreLeft,
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("tag", "text", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+    TableSchema rightSchema =
+        TableSchema.create(
+            underscoreRight,
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("tag", "text", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+    TableSchema hyphenSchema =
+        TableSchema.create(
+            hyphenTable,
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("tag", "text", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+    TableSchema underscoreSchema =
+        TableSchema.create(
+            underscoreTable,
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("tag", "text", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+
+    try (JdbcTypedChangeEventSink sink =
+        JdbcTypedChangeEventSink.forH2(tempDir.resolve("typed-mirror-no-collisions"))) {
+      sink.validateCapturedSchemas(
+          List.of(
+              upperUsersSchema,
+              lowerUsersSchema,
+              leftSchema,
+              rightSchema,
+              hyphenSchema,
+              underscoreSchema));
+
+      sink.appendEvents(
+          List.of(
+              insertRow(upperUsers, Map.of("id", 1L), Map.of("id", 1L, "upper_only", "U")),
+              insertRow(lowerUsers, Map.of("id", 1L), Map.of("id", 1L, "lower_only", "L")),
+              insertRow(underscoreLeft, Map.of("id", 1L), Map.of("id", 1L, "tag", "a_b.c")),
+              insertRow(underscoreRight, Map.of("id", 1L), Map.of("id", 1L, "tag", "a.b_c")),
+              insertRow(hyphenTable, Map.of("id", 1L), Map.of("id", 1L, "tag", "a-b")),
+              insertRow(underscoreTable, Map.of("id", 1L), Map.of("id", 1L, "tag", "a_b"))));
+
+      assertThat(sink.loadCurrentRow(upperUsers, primaryKey("id", 1L)).orElseThrow())
+          .containsEntry("upper_only", "U");
+      assertThat(sink.loadCurrentRow(lowerUsers, primaryKey("id", 1L)).orElseThrow())
+          .containsEntry("lower_only", "L");
+      assertThat(sink.loadCurrentRow(underscoreLeft, primaryKey("id", 1L)).orElseThrow())
+          .containsEntry("tag", "a_b.c");
+      assertThat(sink.loadCurrentRow(underscoreRight, primaryKey("id", 1L)).orElseThrow())
+          .containsEntry("tag", "a.b_c");
+      assertThat(sink.loadCurrentRow(hyphenTable, primaryKey("id", 1L)).orElseThrow())
+          .containsEntry("tag", "a-b");
+      assertThat(sink.loadCurrentRow(underscoreTable, primaryKey("id", 1L)).orElseThrow())
+          .containsEntry("tag", "a_b");
+    }
+  }
+
+  @Test
+  void mixedCaseColumnsBindNullUsingActualNeutralSqlTypesInsteadOfVarchar() {
+    TableId mixedTable = new TableId("appdb", "public", "MixedCaseOrders");
+    TableSchema mixedSchema =
+        TableSchema.create(
+            mixedTable,
+            List.of(
+                new ColumnDefinition("OrderId", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("PayloadBytes", "bytea", NeutralColumnType.BINARY, false, true),
+                new ColumnDefinition("OrderTotal", "decimal(12,2)", NeutralColumnType.DECIMAL, false, true),
+                new ColumnDefinition("IsActive", "boolean", NeutralColumnType.BOOLEAN, false, true),
+                new ColumnDefinition("CreatedAt", "timestamp", NeutralColumnType.TIMESTAMP, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+
+    String jdbcUrl = JdbcTypedChangeEventSink.h2JdbcUrl(tempDir.resolve("typed-mixed-case-nulls"));
+    List<Map.Entry<Integer, Integer>> recordedSetNullCalls = new ArrayList<>();
+    JdbcTypedChangeEventSink.SqlConnectionSource spyingSource =
+        () -> wrapConnectionRecordingSetNull(DriverManager.getConnection(jdbcUrl), recordedSetNullCalls);
+
+    try (JdbcTypedChangeEventSink sink =
+        new JdbcTypedChangeEventSink("org.h2.Driver", jdbcUrl, spyingSource)) {
+      sink.validateCapturedSchemas(List.of(mixedSchema));
+
+      LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+      afterRow.put("OrderId", 42L);
+      afterRow.put("PayloadBytes", null);
+      afterRow.put("OrderTotal", null);
+      afterRow.put("IsActive", null);
+      afterRow.put("CreatedAt", null);
+      sink.appendEvents(List.of(insertRow(mixedTable, Map.of("OrderId", 42L), afterRow)));
+
+      assertThat(recordedSetNullCalls)
+          .containsExactly(
+              Map.entry(2, Types.VARBINARY),
+              Map.entry(3, Types.DECIMAL),
+              Map.entry(4, Types.BOOLEAN),
+              Map.entry(5, Types.TIMESTAMP));
+      Map<String, Object> stored =
+          sink.loadCurrentRow(mixedTable, primaryKey("OrderId", 42L)).orElseThrow();
+      assertThat(stored).containsEntry("OrderId", 42L);
+      assertThat(stored.get("PayloadBytes")).isNull();
+      assertThat(stored.get("OrderTotal")).isNull();
+      assertThat(stored.get("IsActive")).isNull();
+      assertThat(stored.get("CreatedAt")).isNull();
+    }
+  }
+
+  @Test
+  void widensMySqlBigIntUnsignedColumnsToDecimal20AndMirrorsMaxUnsigned64BitValues()
+      throws Exception {
+    TableId unsignedTable = new TableId("mysqlsrc", "appdb", "unsigned_counters");
+    TableSchema unsignedSchema =
+        TableSchema.create(
+            unsignedTable,
+            List.of(
+                new ColumnDefinition("id", "bigint unsigned", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition(
+                    "total_count", "bigint(20) unsigned", NeutralColumnType.INTEGER, false, true),
+                new ColumnDefinition(
+                    "zerofill_count",
+                    "bigint unsigned zerofill",
+                    NeutralColumnType.INTEGER,
+                    false,
+                    true),
+                new ColumnDefinition("signed_count", "bigint", NeutralColumnType.INTEGER, false, true),
+                new ColumnDefinition(
+                    "int_unsigned", "int unsigned", NeutralColumnType.INTEGER, false, true)),
+            Instant.parse("2026-04-10T00:00:00Z"));
+
+    BigInteger maxUnsigned64 = new BigInteger("18446744073709551615");
+    BigInteger aboveSignedMax = new BigInteger("9223372036854775808");
+    BigInteger lowId = BigInteger.valueOf(7L);
+
+    String jdbcUrl = JdbcTypedChangeEventSink.h2JdbcUrl(tempDir.resolve("typed-bigint-unsigned"));
+    List<Map.Entry<Integer, Integer>> recordedSetNullCalls = new ArrayList<>();
+    JdbcTypedChangeEventSink.SqlConnectionSource spyingSource =
+        () -> wrapConnectionRecordingSetNull(DriverManager.getConnection(jdbcUrl), recordedSetNullCalls);
+
+    try (JdbcTypedChangeEventSink sink =
+        new JdbcTypedChangeEventSink("org.h2.Driver", jdbcUrl, spyingSource)) {
+      sink.validateCapturedSchemas(List.of(unsignedSchema));
+
+      LinkedHashMap<String, Object> maxRow = new LinkedHashMap<>();
+      maxRow.put("id", maxUnsigned64);
+      maxRow.put("total_count", maxUnsigned64);
+      maxRow.put("zerofill_count", aboveSignedMax);
+      maxRow.put("signed_count", Long.MAX_VALUE);
+      maxRow.put("int_unsigned", 4_294_967_295L);
+
+      LinkedHashMap<String, Object> nullRow = new LinkedHashMap<>();
+      nullRow.put("id", lowId);
+      nullRow.put("total_count", null);
+      nullRow.put("zerofill_count", null);
+      nullRow.put("signed_count", null);
+      nullRow.put("int_unsigned", null);
+
+      sink.appendEvents(
+          List.of(
+              insertRow(unsignedTable, Map.of("id", maxUnsigned64), maxRow),
+              insertRow(unsignedTable, Map.of("id", lowId), nullRow)));
+
+      assertThat(recordedSetNullCalls)
+          .containsExactly(
+              Map.entry(2, Types.DECIMAL),
+              Map.entry(3, Types.DECIMAL),
+              Map.entry(4, Types.BIGINT),
+              Map.entry(5, Types.BIGINT));
+
+      Map<String, Object> storedMax =
+          sink.loadCurrentRow(unsignedTable, primaryKey("id", maxUnsigned64)).orElseThrow();
+      assertThat(storedMax)
+          .containsEntry("id", new BigDecimal(maxUnsigned64))
+          .containsEntry("total_count", new BigDecimal(maxUnsigned64))
+          .containsEntry("zerofill_count", new BigDecimal(aboveSignedMax))
+          .containsEntry("signed_count", Long.MAX_VALUE)
+          .containsEntry("int_unsigned", 4_294_967_295L);
+
+      assertThat(sink.loadFirstNonNullAfterValue(unsignedTable, "total_count"))
+          .contains(new BigDecimal(maxUnsigned64));
+
+      LinkedHashMap<String, Object> updatedMaxRow = new LinkedHashMap<>(maxRow);
+      updatedMaxRow.put("total_count", new BigDecimal(aboveSignedMax));
+      sink.appendEvents(
+          List.of(
+              ChangeEventTestFixtures.fromRowMaps(
+                  unsignedTable,
+                  OperationType.UPDATE,
+                  CaptureOrigin.LOG,
+                  new LinkedHashMap<>(Map.of("id", maxUnsigned64)),
+                  maxRow,
+                  updatedMaxRow,
+                  new OpaqueSourcePosition("unsigned:update"),
+                  "tx-u1",
+                  null)));
+      assertThat(
+              sink.loadCurrentRow(unsignedTable, primaryKey("id", maxUnsigned64))
+                  .orElseThrow()
+                  .get("total_count"))
+          .isEqualTo(new BigDecimal(aboveSignedMax));
+
+      sink.appendEvents(
+          List.of(
+              ChangeEventTestFixtures.fromRowMaps(
+                  unsignedTable,
+                  OperationType.DELETE,
+                  CaptureOrigin.LOG,
+                  new LinkedHashMap<>(Map.of("id", maxUnsigned64)),
+                  updatedMaxRow,
+                  null,
+                  new OpaqueSourcePosition("unsigned:delete"),
+                  "tx-d1",
+                  null)));
+      assertThat(sink.loadCurrentRow(unsignedTable, primaryKey("id", maxUnsigned64))).isEmpty();
+      assertThat(sink.countRows(unsignedTable)).isEqualTo(1L);
+    }
+
+    String mirrorTableName = MirrorTableNaming.deriveMirrorTableName(unsignedTable);
+    try (Connection connection = DriverManager.getConnection(jdbcUrl);
+        PreparedStatement statement =
+            connection.prepareStatement(
+                "SELECT COLUMN_NAME, DATA_TYPE, NUMERIC_PRECISION, NUMERIC_SCALE "
+                    + "FROM INFORMATION_SCHEMA.COLUMNS "
+                    + "WHERE TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
+      statement.setString(1, mirrorTableName);
+      try (ResultSet rs = statement.executeQuery()) {
+        List<String> actualTypes = new ArrayList<>();
+        while (rs.next()) {
+          actualTypes.add(
+              rs.getString("COLUMN_NAME")
+                  + ":"
+                  + rs.getString("DATA_TYPE")
+                  + "("
+                  + rs.getInt("NUMERIC_PRECISION")
+                  + ","
+                  + rs.getInt("NUMERIC_SCALE")
+                  + ")");
+        }
+        assertThat(actualTypes)
+            .containsExactly(
+                "id:NUMERIC(20,0)",
+                "total_count:NUMERIC(20,0)",
+                "zerofill_count:NUMERIC(20,0)",
+                "signed_count:BIGINT(64,0)",
+                "int_unsigned:BIGINT(64,0)");
+      }
+    }
+  }
+
+  private static Connection wrapConnectionRecordingSetNull(
+      Connection delegate, List<Map.Entry<Integer, Integer>> recordedSetNullCalls) {
+    return (Connection)
+        Proxy.newProxyInstance(
+            Connection.class.getClassLoader(),
+            new Class<?>[] {Connection.class},
+            (proxy, method, args) -> {
+              Object result = method.invoke(delegate, args);
+              if ("prepareStatement".equals(method.getName()) && result instanceof PreparedStatement ps) {
+                return Proxy.newProxyInstance(
+                    PreparedStatement.class.getClassLoader(),
+                    new Class<?>[] {PreparedStatement.class},
+                    (psProxy, psMethod, psArgs) -> {
+                      if ("setNull".equals(psMethod.getName()) && psArgs != null && psArgs.length >= 2) {
+                        recordedSetNullCalls.add(
+                            Map.entry((Integer) psArgs[0], (Integer) psArgs[1]));
+                      }
+                      return psMethod.invoke(ps, psArgs);
+                    });
+              }
+              return result;
+            });
+  }
+
+  private static ChangeEvent insertRow(
+      TableId tableId, Map<String, Object> primaryKey, Map<String, Object> afterRow) {
+    return ChangeEventTestFixtures.fromRowMaps(
+        tableId,
+        OperationType.INSERT,
+        CaptureOrigin.LOG,
+        new LinkedHashMap<>(primaryKey),
+        null,
+        new LinkedHashMap<>(afterRow),
+        new OpaqueSourcePosition(tableId.displayName() + ":insert"),
+        "tx-row",
+        null);
   }
 
   @Test

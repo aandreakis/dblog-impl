@@ -33,6 +33,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * First true stream-fed PostgreSQL runtime path.
@@ -58,6 +61,9 @@ public final class PostgresLiveStreamingRuntime
     implements WatermarkWindowRuntime<PostgresPgoutputTransaction>,
         RuntimeStatusInspectable,
         MeterBinder {
+  private static final Logger log = LoggerFactory.getLogger(PostgresLiveStreamingRuntime.class);
+  private static final Duration DEFAULT_KEEPALIVE_INTERVAL = Duration.ofSeconds(5);
+
   private final String runId;
   private final Connection sqlConnection;
   private final Connection replicationConnection;
@@ -69,6 +75,7 @@ public final class PostgresLiveStreamingRuntime
   private final PostgresTransactionStreamingSession session;
   private final PostgresVisibilityGuard visibilityGuard;
   private final Tap tap;
+  private final Duration keepaliveInterval;
   private boolean metadataInitialized;
 
   /**
@@ -119,6 +126,34 @@ public final class PostgresLiveStreamingRuntime
       PostgresTransactionStreamingSession session,
       PostgresVisibilityGuard visibilityGuard,
       Tap tap) {
+    this(
+        runId,
+        sqlConnection,
+        replicationConnection,
+        sourceId,
+        sourceStreamId,
+        checkpointStore,
+        watermarkWriter,
+        heartbeatWriter,
+        session,
+        visibilityGuard,
+        tap,
+        DEFAULT_KEEPALIVE_INTERVAL);
+  }
+
+  public PostgresLiveStreamingRuntime(
+      String runId,
+      Connection sqlConnection,
+      Connection replicationConnection,
+      String sourceId,
+      String sourceStreamId,
+      PostgresSourceCheckpointStore checkpointStore,
+      WatermarkMetadataWriter watermarkWriter,
+      HeartbeatMetadataWriter heartbeatWriter,
+      PostgresTransactionStreamingSession session,
+      PostgresVisibilityGuard visibilityGuard,
+      Tap tap,
+      Duration keepaliveInterval) {
     this.runId = requireNonBlank(runId, "runId");
     this.sqlConnection = Objects.requireNonNull(sqlConnection, "sqlConnection");
     this.replicationConnection = Objects.requireNonNull(replicationConnection, "replicationConnection");
@@ -130,6 +165,10 @@ public final class PostgresLiveStreamingRuntime
     this.session = Objects.requireNonNull(session, "session");
     this.visibilityGuard = Objects.requireNonNull(visibilityGuard, "visibilityGuard");
     this.tap = Objects.requireNonNull(tap, "tap");
+    this.keepaliveInterval = Objects.requireNonNull(keepaliveInterval, "keepaliveInterval");
+    if (keepaliveInterval.isNegative()) {
+      throw new IllegalArgumentException("keepaliveInterval must not be negative");
+    }
   }
 
   /** Runs SQL on the runtime's connection without the commit-visibility check. */
@@ -160,14 +199,16 @@ public final class PostgresLiveStreamingRuntime
       watermarkWriter.writeWatermark(sqlConnection, runId, window.low());
       tap.onWatermarkWritten(Tap.WatermarkLevel.LOW, window.low());
       // Nothing to wait for: the check passes without a query; this also resets its failure count.
-      visibilityGuard.awaitVisible(sqlConnection, null, readTables);
+      visibilityGuard.awaitVisible(
+          sqlConnection, null, readTables, session::sendKeepaliveStatus);
     } else {
       String lowWatermarkSnapshot =
           visibilityGuard.writeWatermarkReturningSnapshot(sqlConnection, runId, window.low());
       tap.onWatermarkWritten(Tap.WatermarkLevel.LOW, window.low());
-      visibilityGuard.awaitVisible(sqlConnection, lowWatermarkSnapshot, readTables);
+      visibilityGuard.awaitVisible(
+          sqlConnection, lowWatermarkSnapshot, readTables, session::sendKeepaliveStatus);
     }
-    T value = work.execute(sqlConnection, window);
+    T value = executeWithReplicationKeepalive(() -> work.execute(sqlConnection, window));
     watermarkWriter.writeWatermark(sqlConnection, runId, window.high());
     tap.onWatermarkWritten(Tap.WatermarkLevel.HIGH, window.high());
     return new WatermarkWindowResult<>(value, window);
@@ -184,9 +225,93 @@ public final class PostgresLiveStreamingRuntime
       throws SQLException {
     Objects.requireNonNull(table, "table");
     ensureCaptured();
-    visibilityGuard.awaitVisible(sqlConnection, null, Set.of(table));
-    return executeSqlWork(
-        connection -> work.execute(new ConnectionBoundChunkReader(connection, reader)));
+    visibilityGuard.awaitVisible(
+        sqlConnection, null, Set.of(table), session::sendKeepaliveStatus);
+    return executeWithReplicationKeepalive(
+        () ->
+            executeSqlWork(
+                connection -> work.execute(new ConnectionBoundChunkReader(connection, reader))));
+  }
+
+  private <T> T executeWithReplicationKeepalive(SqlCallable<T> action) throws SQLException {
+    AtomicBoolean keepaliveHealthy = new AtomicBoolean(session.sendKeepaliveStatus());
+    Thread keepaliveThread = null;
+    AtomicBoolean finished = new AtomicBoolean(false);
+    if (keepaliveHealthy.get() && !keepaliveInterval.isZero()) {
+      long intervalMillis = Math.max(1L, keepaliveInterval.toMillis());
+      keepaliveThread =
+          Thread.ofVirtual()
+              .name("dblog-pg-keepalive-" + sourceId)
+              .start(
+                  () -> {
+                    while (!finished.get()) {
+                      try {
+                        Thread.sleep(intervalMillis);
+                      } catch (InterruptedException interrupted) {
+                        return;
+                      }
+                      if (finished.get()) {
+                        return;
+                      }
+                      try {
+                        if (!session.sendKeepaliveStatus()) {
+                          keepaliveHealthy.set(false);
+                          return;
+                        }
+                      } catch (RuntimeException keepaliveFailure) {
+                        keepaliveHealthy.set(false);
+                        log.warn(
+                            "PostgreSQL replication keepalive background tick failed sourceId={}",
+                            sourceId,
+                            keepaliveFailure);
+                        return;
+                      }
+                    }
+                  });
+    }
+    Throwable primaryFailure = null;
+    try {
+      return action.call();
+    } catch (Throwable ex) {
+      primaryFailure = ex;
+      throw ex;
+    } finally {
+      finished.set(true);
+      if (keepaliveThread != null) {
+        keepaliveThread.interrupt();
+        joinUninterruptibly(keepaliveThread);
+      }
+      if (keepaliveHealthy.get()) {
+        try {
+          session.sendKeepaliveStatus();
+        } catch (RuntimeException postWorkFailure) {
+          if (primaryFailure != null) {
+            primaryFailure.addSuppressed(postWorkFailure);
+          } else {
+            throw postWorkFailure;
+          }
+        }
+      }
+    }
+  }
+
+  private static void joinUninterruptibly(Thread thread) {
+    boolean interrupted = false;
+    while (thread.isAlive()) {
+      try {
+        thread.join();
+      } catch (InterruptedException ex) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  @FunctionalInterface
+  private interface SqlCallable<T> {
+    T call() throws SQLException;
   }
 
   @Override
@@ -218,11 +343,15 @@ public final class PostgresLiveStreamingRuntime
     return transaction;
   }
 
-  /** Maps tracked ids to 64 bits while the slot still protects them, then acknowledges. */
+  /**
+   * Persists the local durable checkpoint first, maps tracked IDs to 64 bits while the slot still
+   * protects them, and sends slot feedback only after mapping succeeds on this handle.
+   */
   @Override
   public void acknowledge(PostgresPgoutputTransaction transaction) throws SQLException {
+    PostgresLsn durableCheckpoint = session.persistDurableCheckpoint(transaction);
     visibilityGuard.mapBeforeAcknowledge(sqlConnection);
-    session.acknowledge(transaction);
+    session.sendSlotFeedback(durableCheckpoint);
   }
 
   /**

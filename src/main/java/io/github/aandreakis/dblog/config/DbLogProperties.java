@@ -226,6 +226,10 @@ public class DbLogProperties {
   }
 
   public static final class Runtime {
+    public static final Duration DEFAULT_TRANSACTION_WAIT_TIMEOUT = Duration.ofSeconds(30);
+    public static final Duration DEFAULT_MAX_WINDOW_DURATION = Duration.ofMinutes(5);
+    public static final int DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS = 5;
+
     /**
      * H2 database-file <strong>prefix</strong>, not a directory. H2 writes
      * {@code <state-path>.mv.db} (data) and {@code <state-path>.trace.db} (trace) next to this
@@ -234,6 +238,12 @@ public class DbLogProperties {
      */
     private Path statePath;
     private boolean retainTransactionHistory = false;
+    @NotNull
+    private Duration transactionWaitTimeout = DEFAULT_TRANSACTION_WAIT_TIMEOUT;
+    @NotNull
+    private Duration maxWindowDuration = DEFAULT_MAX_WINDOW_DURATION;
+    @Min(0)
+    private int maxConsecutiveWindowTimeouts = DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS;
 
     public Path getStatePath() {
       return statePath;
@@ -249,6 +259,30 @@ public class DbLogProperties {
 
     public void setRetainTransactionHistory(boolean retainTransactionHistory) {
       this.retainTransactionHistory = retainTransactionHistory;
+    }
+
+    public Duration getTransactionWaitTimeout() {
+      return transactionWaitTimeout;
+    }
+
+    public void setTransactionWaitTimeout(Duration transactionWaitTimeout) {
+      this.transactionWaitTimeout = transactionWaitTimeout;
+    }
+
+    public Duration getMaxWindowDuration() {
+      return maxWindowDuration;
+    }
+
+    public void setMaxWindowDuration(Duration maxWindowDuration) {
+      this.maxWindowDuration = maxWindowDuration;
+    }
+
+    public int getMaxConsecutiveWindowTimeouts() {
+      return maxConsecutiveWindowTimeouts;
+    }
+
+    public void setMaxConsecutiveWindowTimeouts(int maxConsecutiveWindowTimeouts) {
+      this.maxConsecutiveWindowTimeouts = maxConsecutiveWindowTimeouts;
     }
   }
 

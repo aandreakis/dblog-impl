@@ -8,6 +8,7 @@ import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import io.github.aandreakis.dblog.core.schema.NeutralValueNormalizer;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -45,10 +46,17 @@ final class MySqlMetadataRows {
       throw new IllegalStateException(
           adapterLabel + " heartbeat metadata row is missing a non-blank heartbeat timestamp");
     }
-    Object normalizedTimestamp =
-        timestampValue == null
-            ? null
-            : NeutralValueNormalizer.normalize(HeartbeatMetadataColumns.LAST_BEAT_AT, timestampValue);
+    Object normalizedTimestamp;
+    if (timestampValue == null) {
+      normalizedTimestamp = null;
+    } else if (timestampValue instanceof Long epochMicros) {
+      long epochSecond = Math.floorDiv(epochMicros, 1_000_000L);
+      long nanoAdjustment = Math.floorMod(epochMicros, 1_000_000L) * 1_000L;
+      normalizedTimestamp = Instant.ofEpochSecond(epochSecond, nanoAdjustment);
+    } else {
+      normalizedTimestamp =
+          NeutralValueNormalizer.normalize(HeartbeatMetadataColumns.LAST_BEAT_AT, timestampValue);
+    }
     if (normalizedTimestamp instanceof String) {
       throw new IllegalStateException(
           adapterLabel + " heartbeat metadata row does not contain a parseable heartbeat timestamp");

@@ -12,6 +12,7 @@ import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.sink.api.ChangeEventBatchContext;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
+import io.github.aandreakis.dblog.sink.api.ContextualChangeEventSink;
 import io.github.aandreakis.dblog.sink.api.SinkSchemaValidator;
 import io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures;
 import java.time.Instant;
@@ -37,6 +38,36 @@ class RecordingChangeEventSinkTests {
     assertThat(eventStore.recentEvents(10)).singleElement()
         .extracting(io.github.aandreakis.dblog.controlplane.service.ControlPlaneEventStore.RecordedEvent::stageLabel)
         .isEqualTo("request-batch-42");
+  }
+
+  @Test
+  void preservesChangeEventBatchContextWhenDelegatingToContextualSink() {
+    InMemoryControlPlaneEventStore eventStore = new InMemoryControlPlaneEventStore(10);
+    AtomicReference<ChangeEventBatchContext> capturedContext = new AtomicReference<>();
+    List<ChangeEvent> delegated = new ArrayList<>();
+    ContextualChangeEventSink contextualDelegate =
+        new ContextualChangeEventSink() {
+          @Override
+          public void appendEvents(List<ChangeEvent> events) {
+            capturedContext.set(new ChangeEventBatchContext("dropped", null));
+            delegated.addAll(events);
+          }
+
+          @Override
+          public void appendEvents(ChangeEventBatchContext context, List<ChangeEvent> events) {
+            capturedContext.set(context);
+            delegated.addAll(events);
+          }
+        };
+    RecordingChangeEventSink sink = new RecordingChangeEventSink(contextualDelegate, eventStore);
+
+    Instant commitTimestamp = Instant.parse("2026-04-10T12:34:56Z");
+    ChangeEventBatchContext expected =
+        new ChangeEventBatchContext("request-batch-99", commitTimestamp);
+    sink.appendEvents(expected, List.of(event(1)));
+
+    assertThat(delegated).hasSize(1);
+    assertThat(capturedContext.get()).isEqualTo(expected);
   }
 
   @Test

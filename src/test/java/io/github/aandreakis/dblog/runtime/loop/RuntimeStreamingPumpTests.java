@@ -213,6 +213,88 @@ class RuntimeStreamingPumpTests {
     assertThat(fourth).isEqualTo(Duration.ofMillis(5));
   }
 
+  @Test
+  void streamingOnlyPathEmitsCdcAndSinkEventsToTapWithoutDuplication() throws Exception {
+    List<String> observed = new ArrayList<>();
+    io.github.aandreakis.dblog.tap.Tap spyTap =
+        new io.github.aandreakis.dblog.tap.Tap() {
+          @Override public void onSinkBatchStart() { observed.add("batch-start"); }
+          @Override public void onSinkBatchCommit() { observed.add("batch-commit"); }
+          @Override public void onSinkEvent(ChangeEvent event, String sinkName) {
+            observed.add("sink:" + event.primaryKey().get("id"));
+          }
+          @Override public void onCdcBatch(List<ChangeEvent> events) {
+            for (ChangeEvent event : events) {
+              observed.add("cdc:" + event.primaryKey().get("id"));
+            }
+          }
+          @Override public void onWatermarkWritten(WatermarkLevel level, io.github.aandreakis.dblog.core.model.WatermarkToken token) {}
+          @Override public void onWatermarkReceived(WatermarkLevel level, io.github.aandreakis.dblog.core.model.WatermarkToken token, SourcePosition lsn) {}
+          @Override public void onChunkSelected(String requestId, io.github.aandreakis.dblog.core.reconcile.Chunk chunk) {}
+          @Override public void onChunkCollision(io.github.aandreakis.dblog.core.schema.TableSchema schema, io.github.aandreakis.dblog.core.model.ImmutableRowImage removedRow, ChangeEvent cause) {}
+          @Override public void onChunkCompleted(String requestId, io.github.aandreakis.dblog.core.reconcile.Chunk chunk, List<ChangeEvent> emittedEvents, SourcePosition hwLsn) {}
+          @Override public void onCheckpointAdvanced(SourcePosition position, int bufferedEvents, String reason) {
+            observed.add("checkpoint:" + reason);
+          }
+          @Override public void onRequestTransition(String requestId, io.github.aandreakis.dblog.core.request.DumpScope scope, TableId table, io.github.aandreakis.dblog.core.request.DumpRequestState previous, io.github.aandreakis.dblog.core.request.DumpRequestState current, String reason) {}
+          @Override public void onError(String exceptionClass, String message, Map<String, Object> context) {}
+        };
+    FakeRuntime runtime =
+        new FakeRuntime(
+            List.of(new TestTransaction("tx-spy-1", new ComparablePosition(2), List.of(userEvent(2)))));
+    RuntimeStreamingPump<TestTransaction> pump =
+        new RuntimeStreamingPump<>(
+            runtime,
+            new io.github.aandreakis.dblog.tap.TappingChangeEventSink(events -> {}, "ndjson", spyTap),
+            new BufferedCheckpointDispatcher<>(
+                runtime,
+                new CheckpointFlushPolicy(100, Duration.ofMinutes(5)),
+                RuntimeLoopObserver.noop(),
+                spyTap),
+            RuntimeLoopObserver.noop(),
+            Duration.ofMillis(1),
+            Duration.ofSeconds(5),
+            new AtomicBoolean(false),
+            spyTap);
+
+    assertThat(pump.drainOneTransaction("streaming-only")).isTrue();
+    pump.forceFlush("streaming-only", "stage-end");
+    assertThat(observed)
+        .containsExactly("batch-start", "cdc:2", "sink:2", "batch-commit", "checkpoint:stage-end");
+  }
+
+  @Test
+  void drainStreamingDrainsTransactionsAcrossNanoTimeWraparound() throws Exception {
+    TestTransaction tx =
+        new TestTransaction("tx-wrap", new ComparablePosition(1), List.of(userEvent(1)));
+    FakeRuntime runtime = new FakeRuntime(List.of(tx));
+    RecordingSink sink = new RecordingSink();
+    long startNanos = Long.MAX_VALUE - Duration.ofMillis(5).toNanos();
+    java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(startNanos);
+    java.util.function.LongSupplier advancingClock = () -> clock.getAndAdd(Duration.ofMillis(4).toNanos());
+    RuntimeStreamingPump<TestTransaction> pump =
+        new RuntimeStreamingPump<>(
+            runtime,
+            sink,
+            new BufferedCheckpointDispatcher<>(
+                runtime,
+                new CheckpointFlushPolicy(100, Duration.ofMinutes(5)),
+                RuntimeLoopObserver.noop(),
+                NoopTap.INSTANCE),
+            RuntimeLoopObserver.noop(),
+            Duration.ofMillis(1),
+            Duration.ofSeconds(5),
+            new AtomicBoolean(false),
+            NoopTap.INSTANCE,
+            advancingClock);
+
+    int drained = pump.drainStreaming("wrap-drain", Duration.ofMillis(20));
+
+    assertThat(drained).isEqualTo(1);
+    assertThat(sink.batches).hasSize(1);
+    assertThat(runtime.acknowledgedTransactions).containsExactly(tx);
+  }
+
   private static ChangeEvent userEvent(int id) {
     return ChangeEventTestFixtures.fromRowMaps(
         new TableId("source", "appdb", "widgets"),

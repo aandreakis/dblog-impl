@@ -6,6 +6,7 @@ import io.github.aandreakis.dblog.config.DbLogControlPlaneProperties;
 import io.github.aandreakis.dblog.config.DbLogMysqlProperties;
 import io.github.aandreakis.dblog.config.DbLogPostgresProperties;
 import io.github.aandreakis.dblog.config.DbLogProperties;
+import io.github.aandreakis.dblog.runtime.bootstrap.RuntimeTuningSupport;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -24,6 +25,11 @@ final class NextPrimaryLaunchPlanner {
         parseSourceConfig(boundProperties),
         statePath,
         boundProperties.getChunk().getSize(),
+        RuntimeTuningSupport.transactionWaitTimeout(boundProperties),
+        RuntimeTuningSupport.maxWindowDuration(boundProperties),
+        RuntimeTuningSupport.maxConsecutiveWindowTimeouts(boundProperties),
+        RuntimeTuningSupport.checkpointFlushPolicy(boundProperties),
+        RuntimeTuningSupport.heartbeatInterval(boundProperties),
         parseControlPlaneConfig(boundProperties));
   }
 
@@ -98,7 +104,21 @@ final class NextPrimaryLaunchPlanner {
 
   private Map<String, String> mysqlOptions(DbLogMysqlProperties mysql) {
     LinkedHashMap<String, String> options = new LinkedHashMap<>();
-    options.put("mysql.serverId", Long.toString(mysql.getServerId()));
+    copyIfPresent(
+        options,
+        "mysql.hostname",
+        NextPrimaryApplication.trimToNull(mysql.getHostname()));
+    if (mysql.getPort() != null) {
+      if (mysql.getPort() <= 0 || mysql.getPort() > 65535) {
+        throw new IllegalArgumentException("dblog.source.mysql.port must be between 1 and 65535");
+      }
+      options.put("mysql.port", Integer.toString(mysql.getPort()));
+    }
+    Long serverId = mysql.getServerId();
+    if (serverId == null || serverId <= 0L) {
+      throw new IllegalArgumentException("dblog.source.mysql.server-id must be > 0");
+    }
+    options.put("mysql.serverId", Long.toString(serverId));
     options.put("mysql.connectTimeout", mysql.getConnectTimeout().toString());
     options.put("mysql.heartbeatInterval", mysql.getHeartbeatInterval().toString());
     options.put("mysql.keepAliveInterval", mysql.getKeepAliveInterval().toString());

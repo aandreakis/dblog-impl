@@ -47,7 +47,13 @@ final class SpringBootPrimaryRunner {
               stateStore,
               sinkResources.sink(),
               sinkResources.meterRegistry(),
+              sinkResources.observability(),
               plan.chunkSize(),
+              plan.transactionWaitTimeout(),
+              plan.maxWindowDuration(),
+              plan.maxConsecutiveWindowTimeouts(),
+              plan.checkpointFlushPolicy(),
+              plan.heartbeatInterval(),
               plan.controlPlane()));
     }
     return 0;

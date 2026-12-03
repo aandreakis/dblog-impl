@@ -14,20 +14,30 @@ import com.github.shyiko.mysql.binlog.event.TableMapEventData;
 import com.github.shyiko.mysql.binlog.event.TableMapEventMetadata;
 import com.github.shyiko.mysql.binlog.event.UpdateRowsEventData;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
+import com.github.shyiko.mysql.binlog.event.XAPrepareEventData;
 import com.github.shyiko.mysql.binlog.event.XidEventData;
+import com.github.shyiko.mysql.binlog.event.deserialization.EventDataDeserializationException;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
+import com.github.shyiko.mysql.binlog.event.deserialization.MissingTableMapEventException;
+import com.github.shyiko.mysql.binlog.network.IdentityVerificationException;
+import com.github.shyiko.mysql.binlog.network.ServerException;
+import com.github.shyiko.mysql.binlog.network.SocketFactory;
+import io.github.aandreakis.dblog.adapter.api.SourceRequiresFullDumpException;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlSourcePosition;
 import io.github.aandreakis.dblog.runtime.sql.BoundedSourceEventQueue;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
 import java.io.IOException;
 import java.io.Serializable;
+import java.net.Socket;
 import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -42,6 +52,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * MySqlBinlogMessage} hierarchy before the rest of the adapter sees them.
  */
 public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFactory {
+  private static final int MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG = 1236;
+
   @Override
   public MySqlBinlogStream open(MySqlBinlogStreamRequest request) throws SQLException {
     Objects.requireNonNull(request, "request");
@@ -52,43 +64,45 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
             request.databaseName(),
             request.username(),
             request.password());
-    EventDeserializer eventDeserializer = new EventDeserializer();
-    eventDeserializer.setCompatibilityMode(
-        EventDeserializer.CompatibilityMode.CHAR_AND_BINARY_AS_BYTE_ARRAY);
-    client.setEventDeserializer(eventDeserializer);
+    client.setEventDeserializer(createEventDeserializer());
     configureClientConnectionOptions(client, request);
     configureStartPosition(client, request);
 
     BoundedSourceEventQueue<MySqlBinlogMessage> queue =
         new BoundedSourceEventQueue<>("mysql", request.sourceEventQueueCapacity());
-    AtomicReference<SQLException> failure = new AtomicReference<>();
+    AtomicReference<Exception> failure = new AtomicReference<>();
     AtomicBoolean closedByCaller = new AtomicBoolean();
     AtomicReference<String> currentBinlogFilename =
         new AtomicReference<>(
             request.startPosition() == null ? null : request.startPosition().binlogFilename());
     AtomicReference<GtidSet> currentGtidSet =
         new AtomicReference<>(initialGtidSet(request.startPosition()));
+    final Object gtidSetLock = new Object();
     AtomicReference<MySqlSourcePosition> currentPosition =
         new AtomicReference<>(request.startPosition());
+    AtomicReference<MySqlSourcePosition> initialConnectedPosition = new AtomicReference<>();
 
     client.registerLifecycleListener(
         new BinaryLogClient.AbstractLifecycleListener() {
           @Override
+          public void onConnect(BinaryLogClient connectedClient) {
+            recordInitialConnectedPosition(
+                connectedClient,
+                currentBinlogFilename,
+                currentGtidSet,
+                gtidSetLock,
+                currentPosition,
+                initialConnectedPosition);
+          }
+
+          @Override
           public void onCommunicationFailure(BinaryLogClient ignored, Exception ex) {
-            SQLException wrapped =
-                new SQLException("MySQL binlog stream communication failure", ex);
-            if (failure.compareAndSet(null, wrapped)) {
-              queue.markFailed(wrapped);
-            }
+            handleCommunicationFailure(failure, queue, ex);
           }
 
           @Override
           public void onEventDeserializationFailure(BinaryLogClient ignored, Exception ex) {
-            SQLException wrapped =
-                new SQLException("MySQL binlog stream event deserialization failure", ex);
-            if (failure.compareAndSet(null, wrapped)) {
-              queue.markFailed(wrapped);
-            }
+            handleEventDeserializationFailure(client, closedByCaller, failure, queue, ex);
           }
 
           @Override
@@ -97,9 +111,7 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
               SQLTransientConnectionException wrapped =
                   new SQLTransientConnectionException(
                       "MySQL binlog stream disconnected unexpectedly");
-              if (failure.compareAndSet(null, wrapped)) {
-                queue.markFailed(wrapped);
-              }
+              recordStreamFailure(failure, queue, wrapped, false);
             }
           }
         });
@@ -108,38 +120,35 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
         event -> {
           try {
             MySqlBinlogMessage translated =
-                translate(event, client, currentBinlogFilename, currentGtidSet, currentPosition);
+                translate(
+                    event,
+                    client,
+                    currentBinlogFilename,
+                    currentGtidSet,
+                    currentPosition,
+                    gtidSetLock);
             if (translated != null) {
               queue.enqueue(translated);
             }
           } catch (RuntimeException ex) {
-            SQLException wrapped =
-                new SQLException(
-                    "Failed to translate MySQL binlog event into the message shape",
-                    ex);
-            if (failure.compareAndSet(null, wrapped)) {
-              queue.markFailed(wrapped);
-            }
-            try {
-              closedByCaller.set(true);
-              client.disconnect();
-            } catch (IOException disconnectEx) {
-              failure.get().addSuppressed(disconnectEx);
-            }
+            handleEventTranslationFailure(client, closedByCaller, failure, queue, ex);
           }
         });
 
     try {
       long timeoutMillis = request.connectTimeout() == null ? 3000L : request.connectTimeout().toMillis();
       client.connect(timeoutMillis);
-      currentBinlogFilename.set(client.getBinlogFilename());
-      currentPosition.set(
-          new MySqlSourcePosition(
-              currentBinlogFilename.get(),
-              client.getBinlogPosition(),
-              gtidStateValue(currentGtidSet.get())));
+      if (initialConnectedPosition.get() == null) {
+        recordInitialConnectedPosition(
+            client,
+            currentBinlogFilename,
+            currentGtidSet,
+            gtidSetLock,
+            currentPosition,
+            initialConnectedPosition);
+      }
       return new QueueingMySqlBinlogStream(
-          client, queue, failure, closedByCaller, currentPosition);
+          client, queue, failure, closedByCaller, currentPosition, initialConnectedPosition);
     } catch (IOException | TimeoutException ex) {
       try {
         closedByCaller.set(true);
@@ -147,8 +156,262 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       } catch (IOException disconnectEx) {
         ex.addSuppressed(disconnectEx);
       }
-      throw new SQLException("Failed to open MySQL binlog stream", ex);
+      Exception directFailure = classifyStreamFailure(ex, "Failed to open MySQL binlog stream");
+      Exception recordedFailure = failure.get();
+      Exception classified =
+          findServerException(ex) != null
+                  || recordedFailure == null
+                  || recordedFailure instanceof SQLTransientConnectionException
+              ? directFailure
+              : recordedFailure;
+      throw toSqlExceptionOrRethrow(classified);
     }
+  }
+
+  static EventDeserializer createEventDeserializer() {
+    EventDeserializer eventDeserializer = new EventDeserializer();
+    eventDeserializer.setCompatibilityMode(
+        EventDeserializer.CompatibilityMode.CHAR_AND_BINARY_AS_BYTE_ARRAY,
+        EventDeserializer.CompatibilityMode.DATE_AND_TIME_AS_LONG_MICRO);
+    return eventDeserializer;
+  }
+
+  static void recordInitialConnectedPosition(
+      BinaryLogClient client,
+      AtomicReference<String> currentBinlogFilename,
+      AtomicReference<GtidSet> currentGtidSet,
+      Object gtidSetLock,
+      AtomicReference<MySqlSourcePosition> currentPosition,
+      AtomicReference<MySqlSourcePosition> initialConnectedPosition) {
+    String filename = client.getBinlogFilename();
+    if (filename == null || filename.isBlank()) {
+      filename = currentBinlogFilename.get();
+    }
+    if (filename == null || filename.isBlank()) {
+      return;
+    }
+    MySqlSourcePosition connected =
+        new MySqlSourcePosition(
+            filename, client.getBinlogPosition(), gtidStateValue(currentGtidSet, gtidSetLock));
+    if (initialConnectedPosition.compareAndSet(null, connected)) {
+      currentBinlogFilename.set(filename);
+      currentPosition.set(connected);
+    }
+  }
+
+  static void handleCommunicationFailure(
+      AtomicReference<Exception> failure,
+      BoundedSourceEventQueue<MySqlBinlogMessage> queue,
+      Exception ex) {
+    Exception classified = classifyStreamFailure(ex, "MySQL binlog stream error");
+    recordStreamFailure(
+        failure, queue, classified, !(classified instanceof SQLTransientConnectionException));
+  }
+
+  static void handleEventTranslationFailure(
+      BinaryLogClient client,
+      AtomicBoolean closedByCaller,
+      AtomicReference<Exception> failure,
+      BoundedSourceEventQueue<MySqlBinlogMessage> queue,
+      RuntimeException ex) {
+    SQLException wrapped =
+        new SQLException("Failed to translate MySQL binlog event into the message shape", ex);
+    recordStreamFailure(failure, queue, wrapped, true);
+    disconnectAfterStreamFailure(client, closedByCaller, failure);
+  }
+
+  static void handleEventDeserializationFailure(
+      BinaryLogClient client,
+      AtomicBoolean closedByCaller,
+      AtomicReference<Exception> failure,
+      BoundedSourceEventQueue<MySqlBinlogMessage> queue,
+      Exception ex) {
+    Exception classified =
+        classifyStreamFailure(ex, "MySQL binlog stream event deserialization failure");
+    recordStreamFailure(
+        failure, queue, classified, !(classified instanceof SQLTransientConnectionException));
+    disconnectAfterStreamFailure(client, closedByCaller, failure);
+  }
+
+  private static void disconnectAfterStreamFailure(
+      BinaryLogClient client,
+      AtomicBoolean closedByCaller,
+      AtomicReference<Exception> failure) {
+    try {
+      closedByCaller.set(true);
+      client.disconnect();
+    } catch (IOException disconnectEx) {
+      Exception recorded = failure.get();
+      if (recorded != null) {
+        recorded.addSuppressed(disconnectEx);
+      }
+    }
+  }
+
+  static void recordStreamFailure(
+      AtomicReference<Exception> failure,
+      BoundedSourceEventQueue<MySqlBinlogMessage> queue,
+      Exception candidate,
+      boolean upgradeGenericDisconnect) {
+    while (true) {
+      Exception existing = failure.get();
+      if (existing == null) {
+        if (failure.compareAndSet(null, candidate)) {
+          queue.markFailed(candidate);
+          return;
+        }
+        continue;
+      }
+      if (upgradeGenericDisconnect
+          && existing instanceof SQLTransientConnectionException
+          && !(candidate instanceof SQLTransientConnectionException)) {
+        if (failure.compareAndSet(existing, candidate)) {
+          queue.markFailed(candidate);
+          return;
+        }
+        continue;
+      }
+      return;
+    }
+  }
+
+  static Exception classifyStreamFailure(Exception ex, String fallbackMessage) {
+    Objects.requireNonNull(ex, "ex");
+    Objects.requireNonNull(fallbackMessage, "fallbackMessage");
+    ServerException serverException = findServerException(ex);
+    if (serverException != null) {
+      int errorCode = serverException.getErrorCode();
+      String sqlState = serverException.getSqlState();
+      if (errorCode == MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG) {
+        return classifyError1236(serverException, sqlState);
+      }
+      return new SQLException(
+          "MySQL binlog server error " + errorCode + ": " + serverException.getMessage(),
+          sqlState,
+          errorCode,
+          serverException);
+    }
+    if (isTransientTransportFailure(ex)) {
+      return new SQLTransientConnectionException(fallbackMessage, ex);
+    }
+    IdentityVerificationException identityException = findIdentityVerificationException(ex);
+    if (identityException != null) {
+      return new SQLException(
+          "MySQL binlog TLS identity verification failed: " + identityException.getMessage(),
+          identityException);
+    }
+    return new SQLException(fallbackMessage, ex);
+  }
+
+  private static IdentityVerificationException findIdentityVerificationException(
+      Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof IdentityVerificationException identityException) {
+        return identityException;
+      }
+      current = current.getCause();
+    }
+    return null;
+  }
+
+  private static Exception classifyError1236(ServerException serverException, String sqlState) {
+    String message = serverException.getMessage();
+    String lower = message == null ? "" : message.toLowerCase(Locale.ROOT);
+    if (isError1236TransientConnectionEviction(lower)) {
+      return new SQLTransientConnectionException(
+          "MySQL binlog server error "
+              + MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG
+              + (sqlState == null || sqlState.isBlank() ? "" : " (SQLState=" + sqlState + ")")
+              + ": "
+              + message,
+          sqlState,
+          MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG,
+          serverException);
+    }
+    if (isError1236BinlogHistoryUnavailable(lower)) {
+      return SourceRequiresFullDumpException.sourceLevel(
+          "MySQL binlog server reported fatal binlog error "
+              + MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG
+              + (sqlState == null || sqlState.isBlank() ? "" : " (SQLState=" + sqlState + ")")
+              + ": "
+              + message
+              + ", full dump required because required binlog history is unavailable",
+          serverException);
+    }
+    return new SQLException(
+        "MySQL binlog server error "
+            + MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG
+            + ": "
+            + message,
+        sqlState,
+        MYSQL_ERR_MASTER_FATAL_ERROR_READING_BINLOG,
+        serverException);
+  }
+
+  private static boolean isError1236TransientConnectionEviction(String lowerMessage) {
+    return lowerMessage.contains("same server_uuid")
+        || lowerMessage.contains("same server_id")
+        || lowerMessage.contains("same server id")
+        || lowerMessage.contains("duplicate server_id")
+        || lowerMessage.contains("killed the dump thread")
+        || lowerMessage.contains("killed dump thread");
+  }
+
+  private static boolean isError1236BinlogHistoryUnavailable(String lowerMessage) {
+    return lowerMessage.contains("purged")
+        || lowerMessage.contains("could not find first log file")
+        || lowerMessage.contains("position > file size")
+        || lowerMessage.contains("impossible position")
+        || lowerMessage.contains("could not open log file")
+        || lowerMessage.contains("binlog truncated")
+        || lowerMessage.contains("binlog is corrupted")
+        || lowerMessage.contains("bogus data in log event")
+        || (lowerMessage.contains("binary log")
+            && (lowerMessage.contains("not found")
+                || lowerMessage.contains("missing")
+                || lowerMessage.contains("cannot find")
+                || lowerMessage.contains("does not exist")));
+  }
+
+  private static boolean isTransientTransportFailure(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof EventDataDeserializationException) {
+        current = current.getCause();
+        continue;
+      }
+      if (current instanceof MissingTableMapEventException
+          || current instanceof IdentityVerificationException) {
+        return false;
+      }
+      if (current instanceof IOException || current instanceof TimeoutException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
+  private static ServerException findServerException(Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof ServerException serverException) {
+        return serverException;
+      }
+      current = current.getCause();
+    }
+    return null;
+  }
+
+  private static SQLException toSqlExceptionOrRethrow(Exception streamFailure) {
+    if (streamFailure instanceof SQLException sqlException) {
+      return sqlException;
+    }
+    if (streamFailure instanceof RuntimeException runtimeException) {
+      throw runtimeException;
+    }
+    return new SQLException("MySQL binlog stream failed", streamFailure);
   }
 
   static void configureStartPosition(BinaryLogClient client, MySqlBinlogStreamRequest request) {
@@ -170,19 +433,38 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
     Objects.requireNonNull(client, "client");
     Objects.requireNonNull(request, "request");
     client.setServerId(request.serverId());
-    client.setKeepAlive(true);
+    // Disable BinaryLogClient's internal blc-keepalive auto-reconnect loop. Our onDisconnect
+    // listener permanently poisons BoundedSourceEventQueue so DBLog's RetryingWatermarkWindowRuntime
+    // owns the full reopen lifecycle; letting blc-keepalive reconnect silently behind DBLog's back
+    // drops events into the poisoned queue and races on server-id. Server-side binlog heartbeats
+    // (SET @master_heartbeat_period via setHeartbeatInterval) remain active independently of
+    // setKeepAlive(false), and socket TCP keepalive + SO_TIMEOUT surface dead connections cleanly.
+    client.setKeepAlive(false);
     if (request.connectTimeout() != null) {
       client.setConnectTimeout(request.connectTimeout().toMillis());
     }
     if (request.heartbeatInterval() != null) {
       client.setHeartbeatInterval(Math.max(1L, request.heartbeatInterval().toMillis()));
     }
-    if (request.keepAliveInterval() != null) {
-      client.setKeepAliveInterval(Math.max(1L, request.keepAliveInterval().toMillis()));
-    }
     if (request.netWriteTimeout() != null) {
       client.setNetWriteTimeout(Math.max(1L, request.netWriteTimeout().toSeconds()));
     }
+    int socketReadTimeoutMillis =
+        request.heartbeatInterval() != null && request.keepAliveInterval() != null
+            ? (int) Math.max(1L, Math.min(Integer.MAX_VALUE, request.keepAliveInterval().toMillis()))
+            : 0;
+    client.setSocketFactory(createKeepAliveSocketFactory(socketReadTimeoutMillis));
+  }
+
+  private static SocketFactory createKeepAliveSocketFactory(int socketReadTimeoutMillis) {
+    return () -> {
+      Socket socket = new Socket();
+      socket.setKeepAlive(true);
+      if (socketReadTimeoutMillis > 0) {
+        socket.setSoTimeout(socketReadTimeoutMillis);
+      }
+      return socket;
+    };
   }
 
   static MySqlBinlogMessage translate(
@@ -191,10 +473,22 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       AtomicReference<String> currentBinlogFilename,
       AtomicReference<GtidSet> currentGtidSet,
       AtomicReference<MySqlSourcePosition> currentPosition) {
+    return translate(
+        event, client, currentBinlogFilename, currentGtidSet, currentPosition, currentGtidSet);
+  }
+
+  static MySqlBinlogMessage translate(
+      Event event,
+      BinaryLogClient client,
+      AtomicReference<String> currentBinlogFilename,
+      AtomicReference<GtidSet> currentGtidSet,
+      AtomicReference<MySqlSourcePosition> currentPosition,
+      Object gtidSetLock) {
     Objects.requireNonNull(event, "event");
     Objects.requireNonNull(client, "client");
     Objects.requireNonNull(currentBinlogFilename, "currentBinlogFilename");
     Objects.requireNonNull(currentGtidSet, "currentGtidSet");
+    Objects.requireNonNull(gtidSetLock, "gtidSetLock");
 
     EventData data = event.getData();
     if (data == null) {
@@ -209,7 +503,7 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
           new MySqlSourcePosition(
               rotateEventData.getBinlogFilename(),
               rotateEventData.getBinlogPosition(),
-              gtidStateValue(currentGtidSet.get()));
+              gtidStateValue(currentGtidSet, gtidSetLock));
       return new MySqlBinlogMessage.Rotate(
           rotateEventData.getBinlogFilename(),
           rotateEventData.getBinlogPosition(),
@@ -229,10 +523,12 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
 
     MySqlSourcePosition position =
         new MySqlSourcePosition(
-            binlogFilename, header.getNextPosition(), gtidStateValue(currentGtidSet.get()));
+            binlogFilename,
+            header.getNextPosition(),
+            gtidStateValue(currentGtidSet, gtidSetLock));
     currentPosition.set(position);
     if (data instanceof GtidEventData gtidEventData) {
-      updateGtidSet(gtidString(gtidEventData), currentGtidSet);
+      updateGtidSet(gtidString(gtidEventData), currentGtidSet, gtidSetLock);
       return new MySqlBinlogMessage.Gtid(gtidString(gtidEventData), position, eventTimestamp);
     }
     if (data instanceof QueryEventData queryEventData) {
@@ -251,7 +547,8 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
           metadata == null ? List.of() : copyStrings(metadata.getColumnNames()),
           primaryKeyColumnIndexes(metadata),
           metadata == null ? null : metadata.getSignedness(),
-          metadata == null ? List.of() : copyEnumValues(metadata.getEnumStrValues()),
+          metadata == null ? List.of() : copyStringArrays(metadata.getEnumStrValues()),
+          metadata == null ? List.of() : copyStringArrays(metadata.getSetStrValues()),
           position,
           eventTimestamp);
     }
@@ -259,6 +556,7 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       return MySqlBinlogMessage.trustedWriteRows(
           writeRowsEventData.getTableId(),
           rowViews(writeRowsEventData.getRows()),
+          writeRowsEventData.getIncludedColumns(),
           position,
           eventTimestamp);
     }
@@ -266,6 +564,8 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       return MySqlBinlogMessage.trustedUpdateRows(
           updateRowsEventData.getTableId(),
           rowChanges(updateRowsEventData.getRows()),
+          updateRowsEventData.getIncludedColumnsBeforeUpdate(),
+          updateRowsEventData.getIncludedColumns(),
           position,
           eventTimestamp);
     }
@@ -273,6 +573,7 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       return MySqlBinlogMessage.trustedDeleteRows(
           deleteRowsEventData.getTableId(),
           rowViews(deleteRowsEventData.getRows()),
+          deleteRowsEventData.getIncludedColumns(),
           position,
           eventTimestamp);
     }
@@ -280,19 +581,42 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       return new MySqlBinlogMessage.Commit(
           Long.toString(xidEventData.getXid()), position, eventTimestamp);
     }
+    if (data instanceof XAPrepareEventData xaPrepareEventData) {
+      byte[] raw = xaPrepareEventData.getData();
+      int gtridLength = xaPrepareEventData.getGtridLength();
+      int bqualLength = xaPrepareEventData.getBqualLength();
+      if (raw == null
+          || gtridLength < 0
+          || bqualLength < 0
+          || gtridLength + bqualLength > raw.length) {
+        throw new IllegalStateException("MySQL XA_PREPARE event contained invalid XID lengths");
+      }
+      byte[] gtrid = Arrays.copyOfRange(raw, 0, gtridLength);
+      byte[] bqual = Arrays.copyOfRange(raw, gtridLength, gtridLength + bqualLength);
+      return new MySqlBinlogMessage.XaPrepare(
+          xaPrepareEventData.isOnePhase(),
+          xaPrepareEventData.getFormatID(),
+          gtrid,
+          bqual,
+          position,
+          eventTimestamp);
+    }
     return null;
   }
 
-  private static void updateGtidSet(String observedGtid, AtomicReference<GtidSet> currentGtidSet) {
+  private static void updateGtidSet(
+      String observedGtid, AtomicReference<GtidSet> currentGtidSet, Object gtidSetLock) {
     if (observedGtid == null) {
       return;
     }
-    GtidSet existing = currentGtidSet.get();
-    if (existing == null) {
-      currentGtidSet.set(new GtidSet(observedGtid));
-      return;
+    synchronized (gtidSetLock) {
+      GtidSet existing = currentGtidSet.get();
+      if (existing == null) {
+        currentGtidSet.set(new GtidSet(observedGtid));
+        return;
+      }
+      existing.add(observedGtid);
     }
-    existing.add(observedGtid);
   }
 
   private static GtidSet initialGtidSet(MySqlSourcePosition startPosition) {
@@ -302,8 +626,11 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
     return new GtidSet(startPosition.gtidSet());
   }
 
-  private static String gtidStateValue(GtidSet currentGtidSet) {
-    return currentGtidSet == null ? null : currentGtidSet.toString();
+  static String gtidStateValue(AtomicReference<GtidSet> currentGtidSet, Object gtidSetLock) {
+    synchronized (gtidSetLock) {
+      GtidSet current = currentGtidSet.get();
+      return current == null ? null : current.toString();
+    }
   }
 
   private static List<Object[]> rowViews(List<Serializable[]> rows) {
@@ -333,13 +660,13 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
     return values == null ? List.of() : List.copyOf(values);
   }
 
-  private static List<String[]> copyEnumValues(List<String[]> values) {
+  private static List<String[]> copyStringArrays(List<String[]> values) {
     if (values == null) {
       return List.of();
     }
     List<String[]> copied = new ArrayList<>(values.size());
     for (String[] value : values) {
-      copied.add(value == null ? null : value.clone());
+      copied.add(value == null ? new String[0] : value.clone());
     }
     return List.copyOf(copied);
   }
@@ -361,28 +688,32 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
   private static final class QueueingMySqlBinlogStream implements MySqlBinlogStream {
     private final BinaryLogClient client;
     private final BoundedSourceEventQueue<MySqlBinlogMessage> queue;
-    private final AtomicReference<SQLException> failure;
+    private final AtomicReference<Exception> failure;
     private final AtomicBoolean closedByCaller;
     private final AtomicReference<MySqlSourcePosition> currentPosition;
+    private final AtomicReference<MySqlSourcePosition> initialConnectedPosition;
 
     private QueueingMySqlBinlogStream(
         BinaryLogClient client,
         BoundedSourceEventQueue<MySqlBinlogMessage> queue,
-        AtomicReference<SQLException> failure,
+        AtomicReference<Exception> failure,
         AtomicBoolean closedByCaller,
-        AtomicReference<MySqlSourcePosition> currentPosition) {
+        AtomicReference<MySqlSourcePosition> currentPosition,
+        AtomicReference<MySqlSourcePosition> initialConnectedPosition) {
       this.client = Objects.requireNonNull(client, "client");
       this.queue = Objects.requireNonNull(queue, "queue");
       this.failure = Objects.requireNonNull(failure, "failure");
       this.closedByCaller = Objects.requireNonNull(closedByCaller, "closedByCaller");
       this.currentPosition = Objects.requireNonNull(currentPosition, "currentPosition");
+      this.initialConnectedPosition =
+          Objects.requireNonNull(initialConnectedPosition, "initialConnectedPosition");
     }
 
     @Override
     public Optional<MySqlBinlogMessage> readMessage() throws SQLException {
-      SQLException streamFailure = failure.get();
+      Exception streamFailure = failure.get();
       if (streamFailure != null && queue.depth() == 0) {
-        throw streamFailure;
+        throw toSqlExceptionOrRethrow(streamFailure);
       }
       Optional<MySqlBinlogMessage> message = queue.pollNow();
       if (message.isPresent()) {
@@ -390,7 +721,7 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
       }
       streamFailure = failure.get();
       if (streamFailure != null && queue.depth() == 0) {
-        throw streamFailure;
+        throw toSqlExceptionOrRethrow(streamFailure);
       }
       return Optional.empty();
     }
@@ -414,6 +745,11 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
     @Override
     public Optional<MySqlSourcePosition> connectedPosition() {
       return Optional.ofNullable(currentPosition.get());
+    }
+
+    @Override
+    public Optional<MySqlSourcePosition> initialConnectedPosition() {
+      return Optional.ofNullable(initialConnectedPosition.get());
     }
   }
 }

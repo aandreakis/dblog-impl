@@ -3,26 +3,18 @@ package io.github.aandreakis.dblog.adapter.postgres.internal;
 import io.github.aandreakis.dblog.adapter.api.HeartbeatMetadataWriter;
 import io.github.aandreakis.dblog.adapter.api.OpenedSourceRuntime;
 import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig;
-import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfigValidator;
 import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
 import io.github.aandreakis.dblog.adapter.api.WatermarkMetadataWriter;
-import io.github.aandreakis.dblog.adapter.postgres.PostgresDialect;
 import io.github.aandreakis.dblog.adapter.postgres.PostgresLiveStreamingRuntime;
 import io.github.aandreakis.dblog.adapter.postgres.PostgresLsn;
 import io.github.aandreakis.dblog.adapter.postgres.PostgresPgoutputTransaction;
 import io.github.aandreakis.dblog.adapter.postgres.PostgresSourceCheckpointStore;
-import io.github.aandreakis.dblog.config.PostgresResourceOwnership;
 import io.github.aandreakis.dblog.core.model.TableId;
-import io.github.aandreakis.dblog.core.reconcile.HeartbeatMetadata;
-import io.github.aandreakis.dblog.core.reconcile.WatermarkMetadata;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.tap.Tap;
 import java.sql.Connection;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -32,7 +24,6 @@ import org.slf4j.LoggerFactory;
 /** Builds the first real stream-fed PostgreSQL runtime path. */
 public final class PostgresLiveRuntimeFactory {
   private static final Logger log = LoggerFactory.getLogger(PostgresLiveRuntimeFactory.class);
-  private static final int POSTGRES_IDENTIFIER_MAX_LENGTH = 63;
 
   private final PostgresPgoutputStreamFactory streamFactory;
   private final PostgresReplicationResourcesPreflight replicationResourcesPreflight;
@@ -111,30 +102,13 @@ public final class PostgresLiveRuntimeFactory {
     Objects.requireNonNull(tap, "tap");
     PostgresPrimaryKeyPolicy.requireSupportedForCapture(contractSchemas);
 
-    String databaseName =
-        config.databaseName() == null
-            ? RelationalSourceConfigValidator.databaseNameFromJdbcUrl(
-                config.jdbcUrl(), PostgresDialect.JDBC_PREFIX, PostgresDialect.DISPLAY_NAME)
-            : config.databaseName();
-    String publicationName =
-        stringOption(
-            config.options(),
-            "postgres.publicationName",
-            "pub_" + sanitizeIdentifier(config.sourceId()));
-    String slotName =
-        stringOption(
-            config.options(),
-            "postgres.slotName",
-            "slot_" + sanitizeIdentifier(config.sourceId()));
+    PostgresReplicationResourcesRequest resourcesRequest =
+        PostgresReplicationResourcesRequestFactory.build(config, contractSchemas);
+    String databaseName = resourcesRequest.databaseName();
+    String publicationName = resourcesRequest.publication().publicationName();
+    String slotName = resourcesRequest.slot().slotName();
     Duration statusInterval =
         durationOption(config.options(), "postgres.statusInterval", Duration.ofSeconds(10));
-    PostgresResourceOwnership publicationOwnership =
-        ownershipOption(
-            config.options(), "postgres.publicationOwnership", PostgresResourceOwnership.DBLOG_MANAGED);
-    PostgresResourceOwnership slotOwnership =
-        ownershipOption(
-            config.options(), "postgres.slotOwnership", PostgresResourceOwnership.DBLOG_MANAGED);
-    boolean slotFailover = booleanOption(config.options(), "postgres.slotFailover", false);
 
     // PostgreSQL does not need a separate bootstrap-resume position: if the slot was created
     // successfully, its own restart_lsn is the durable first-run position. Contrast MySQL, where
@@ -164,23 +138,7 @@ public final class PostgresLiveRuntimeFactory {
     watermarkWriter.ensureMetadataTable(sqlConnection);
     heartbeatWriter.ensureHeartbeatTable(sqlConnection);
     PostgresReplicationResourcesResult replicationResources =
-        replicationResourcesPreflight.inspectAndEnsure(
-            sqlConnection,
-            new PostgresReplicationResourcesRequest(
-                databaseName,
-                new PostgresPublicationConfig(
-                    databaseName,
-                    publicationName,
-                    publicationTables(databaseName, contractSchemas),
-                    publicationOwnership),
-                new PostgresReplicationSlotConfig(
-                    slotName,
-                    databaseName,
-                    "pgoutput",
-                    false,
-                    false,
-                    slotFailover,
-                    slotOwnership)));
+        replicationResourcesPreflight.inspectAndEnsure(sqlConnection, resourcesRequest);
     validateStartLsnAvailability(loadedCheckpoint, replicationResources.slot(), config.sourceId(), checkpointStore);
     if (loadedCheckpoint != null) {
       validateStartLsnAgainstServer(
@@ -220,7 +178,8 @@ public final class PostgresLiveRuntimeFactory {
               heartbeatWriter,
               session,
               new PostgresVisibilityGuard(visibilityProbe, statusInterval),
-              tap),
+              tap,
+              keepaliveIntervalFor(statusInterval)),
           chunkReader,
           loadedCheckpoint == null ? null : loadedCheckpoint.displayValue());
     } catch (Throwable failure) {
@@ -233,14 +192,6 @@ public final class PostgresLiveRuntimeFactory {
     }
   }
 
-  private static String stringOption(Map<String, String> options, String key, String defaultValue) {
-    String raw = options.get(key);
-    if (raw == null || raw.isBlank()) {
-      return defaultValue;
-    }
-    return raw.trim();
-  }
-
   private static Duration durationOption(
       Map<String, String> options, String key, Duration defaultValue) {
     String raw = options.get(key);
@@ -250,31 +201,13 @@ public final class PostgresLiveRuntimeFactory {
     return Duration.parse(raw.trim());
   }
 
-  private static boolean booleanOption(Map<String, String> options, String key, boolean defaultValue) {
-    String raw = options.get(key);
-    if (raw == null || raw.isBlank()) {
-      return defaultValue;
+  private static Duration keepaliveIntervalFor(Duration statusInterval) {
+    if (statusInterval.isZero() || statusInterval.isNegative()) {
+      return Duration.ZERO;
     }
-    return Boolean.parseBoolean(raw.trim());
-  }
-
-  private static PostgresResourceOwnership ownershipOption(
-      Map<String, String> options, String key, PostgresResourceOwnership defaultValue) {
-    String raw = options.get(key);
-    if (raw == null || raw.isBlank()) {
-      return defaultValue;
-    }
-    return PostgresResourceOwnership.valueOf(raw.trim().toUpperCase(Locale.ROOT));
-  }
-
-  private static List<TableId> publicationTables(String databaseName, List<TableSchema> contractSchemas) {
-    LinkedHashSet<TableId> tables = new LinkedHashSet<>();
-    for (TableSchema schema : contractSchemas) {
-      tables.add(schema.tableId());
-    }
-    tables.add(WatermarkMetadata.tableIdFor(databaseName));
-    tables.add(HeartbeatMetadata.tableIdFor(databaseName));
-    return List.copyOf(new ArrayList<>(tables));
+    Duration half = statusInterval.dividedBy(2);
+    Duration capped = half.compareTo(Duration.ofSeconds(5)) > 0 ? Duration.ofSeconds(5) : half;
+    return capped.compareTo(Duration.ofMillis(100)) < 0 ? Duration.ofMillis(100) : capped;
   }
 
   private static void validateStartLsnAvailability(
@@ -341,28 +274,5 @@ public final class PostgresLiveRuntimeFactory {
             + " a standby that was behind); full dump required because data loss was detected";
     checkpointStore.saveFullDumpRequiredSignal(sourceId, null, reason);
     throw new IllegalStateException(reason);
-  }
-
-  private static String sanitizeIdentifier(String value) {
-    String sanitized =
-        requireNonBlank(value, "value")
-            .trim()
-            .toLowerCase(Locale.ROOT)
-            .replaceAll("[^a-z0-9_]", "_");
-    if (sanitized.isBlank()) {
-      return "runtime";
-    }
-    if (sanitized.length() > POSTGRES_IDENTIFIER_MAX_LENGTH) {
-      return sanitized.substring(0, POSTGRES_IDENTIFIER_MAX_LENGTH);
-    }
-    return sanitized;
-  }
-
-  private static String requireNonBlank(String value, String name) {
-    Objects.requireNonNull(value, name);
-    if (value.isBlank()) {
-      throw new IllegalArgumentException(name + " must not be blank");
-    }
-    return value;
   }
 }

@@ -8,7 +8,11 @@ import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.reconcile.HeartbeatMetadata;
 import io.github.aandreakis.dblog.core.reconcile.WatermarkMetadata;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -22,6 +26,9 @@ import java.util.Objects;
  * exactly one place.
  */
 final class PostgresReplicationResourcesRequestFactory {
+  static final int POSTGRES_IDENTIFIER_MAX_LENGTH = 63;
+  private static final int TRUNCATION_HASH_HEX_LENGTH = 10;
+
   private PostgresReplicationResourcesRequestFactory() {}
 
   static PostgresReplicationResourcesRequest build(
@@ -38,12 +45,12 @@ final class PostgresReplicationResourcesRequestFactory {
         stringOption(
             config.options(),
             "postgres.publicationName",
-            "pub_" + sanitizeIdentifier(config.sourceId()));
+            derivePrefixedIdentifier("pub_", config.sourceId()));
     String slotName =
         stringOption(
             config.options(),
             "postgres.slotName",
-            "slot_" + sanitizeIdentifier(config.sourceId()));
+            derivePrefixedIdentifier("slot_", config.sourceId()));
     PostgresResourceOwnership publicationOwnership =
         ownershipOption(
             config.options(),
@@ -102,23 +109,46 @@ final class PostgresReplicationResourcesRequestFactory {
   }
 
   /**
-   * Mirrors {@code PostgresLiveRuntimeFactory#sanitizeIdentifier} so that preflight derives the
-   * same publication and slot names the runtime factory would. Keep behavior in lockstep.
+   * Builds a PostgreSQL identifier with {@code prefix} that stays within the 63-byte
+   * {@code NAMEDATALEN - 1} limit. Short clean ASCII identifiers preserve {@code prefix + sanitized}.
+   * Identifiers that contain characters outside {@code [A-Za-z0-9_]} or exceed 63 bytes append a
+   * deterministic SHA-256 suffix derived from the original trimmed source identifier so distinct
+   * names do not collide.
    */
-  private static final int POSTGRES_IDENTIFIER_MAX_LENGTH = 63;
-
-  private static String sanitizeIdentifier(String value) {
+  static String derivePrefixedIdentifier(String prefix, String value) {
+    Objects.requireNonNull(prefix, "prefix");
     Objects.requireNonNull(value, "value");
     if (value.isBlank()) {
       throw new IllegalArgumentException("value must not be blank");
     }
-    String sanitized = value.trim().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
+    String trimmed = value.trim();
+    boolean hasNonIdentifierChars = !trimmed.matches("[A-Za-z0-9_]+");
+    String sanitized = trimmed.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
     if (sanitized.isBlank()) {
-      return "runtime";
+      sanitized = "runtime";
     }
-    if (sanitized.length() > POSTGRES_IDENTIFIER_MAX_LENGTH) {
-      return sanitized.substring(0, POSTGRES_IDENTIFIER_MAX_LENGTH);
+    if (!hasNonIdentifierChars
+        && prefix.length() + sanitized.length() <= POSTGRES_IDENTIFIER_MAX_LENGTH) {
+      return prefix + sanitized;
     }
-    return sanitized;
+    String hashSuffix = shortSha256Hex(trimmed);
+    int maxBaseLength =
+        POSTGRES_IDENTIFIER_MAX_LENGTH - prefix.length() - 1 - hashSuffix.length();
+    if (maxBaseLength <= 0) {
+      throw new IllegalArgumentException("prefix is too long for PostgreSQL identifier limit");
+    }
+    String base =
+        sanitized.length() > maxBaseLength ? sanitized.substring(0, maxBaseLength) : sanitized;
+    return prefix + base + "_" + hashSuffix;
+  }
+
+  private static String shortSha256Hex(String value) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      byte[] hash = digest.digest(value.getBytes(StandardCharsets.UTF_8));
+      return HexFormat.of().formatHex(hash, 0, TRUNCATION_HASH_HEX_LENGTH / 2);
+    } catch (NoSuchAlgorithmException ex) {
+      throw new IllegalStateException("SHA-256 digest algorithm is unavailable", ex);
+    }
   }
 }

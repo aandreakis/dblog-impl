@@ -55,8 +55,8 @@ def main() -> None:
         "--dblog.target.enabled=true",
         "--dblog.target.dialect=POSTGRES",
         "--dblog.target.jdbc-url=jdbc:postgresql://127.0.0.1:5432/app",
-        "--dblog.target.username=postgres",
-        "--dblog.target.password=postgres",
+        "--dblog.target.username=dblog",
+        "--dblog.target.password=dblog",
         "--dblog.target.maximum-pool-size=4",
     ]
 
@@ -65,6 +65,7 @@ def main() -> None:
         lib.wait_for_demo_databases("mysql", "postgres")
         lib.reset_mysql_sample_orders()
         lib.reset_postgres_app_sample_orders()
+        lib.ensure_postgres_dblog_runtime_privileges()
 
         # Seed source rows before startup so the demo can prove the explicit dump
         # path first and then prove later live-stream convergence separately.
@@ -94,9 +95,32 @@ def main() -> None:
             request_id = lib.extract_request_id(request_response)
             print(f"ALL_TABLES dump request submitted: {request_id}.")
 
-            lib.wait_for_sql_value(
-                lambda: lib.postgres_exec("SELECT COUNT(*) FROM app.sample_orders"),
-                expected="2",
+            lib.wait_for_request_completed(
+                control_plane_port,
+                request_id,
+                timeout=60,
+                runtime_proc=runtime_proc,
+                log_path=log_file,
+            )
+            lib.wait_for_sample_orders_rows(
+                lambda: lib.postgres_exec(
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM app.sample_orders ORDER BY id;"
+                ),
+                [
+                    (1, "seed-one", "PENDING"),
+                    (2, "seed-two", "READY"),
+                ],
+                delimiter="|",
+                source_count_query=lambda: lib.mysql_exec(
+                    "USE app; SELECT COUNT(*) FROM sample_orders;"
+                ),
+                source_rows_query=lambda: lib.mysql_exec(
+                    "USE app; SET SESSION time_zone = '+00:00'; "
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM sample_orders ORDER BY id;"
+                ),
+                source_delimiter="\t",
                 timeout=60,
             )
             print("Initial dump converged.")
@@ -113,31 +137,32 @@ def main() -> None:
             )
             lib.mysql_exec("USE app; DELETE FROM sample_orders WHERE id=2;")
 
-            lib.wait_for_sql_value(
+            verified_rows = lib.wait_for_sample_orders_rows(
                 lambda: lib.postgres_exec(
-                    "SELECT status FROM app.sample_orders WHERE id = 1"
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM app.sample_orders ORDER BY id;"
                 ),
-                expected="SYNCED",
-                timeout=60,
-            )
-            lib.wait_for_sql_value(
-                lambda: lib.postgres_exec(
-                    "SELECT COUNT(*) FROM app.sample_orders WHERE id = 3"
+                [
+                    (1, "seed-one", "SYNCED"),
+                    (3, "live-three", "NEW"),
+                ],
+                delimiter="|",
+                source_count_query=lambda: lib.mysql_exec(
+                    "USE app; SELECT COUNT(*) FROM sample_orders;"
                 ),
-                expected="1",
-                timeout=60,
-            )
-            lib.wait_for_sql_value(
-                lambda: lib.postgres_exec(
-                    "SELECT COUNT(*) FROM app.sample_orders WHERE id = 2"
+                source_rows_query=lambda: lib.mysql_exec(
+                    "USE app; SET SESSION time_zone = '+00:00'; "
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM sample_orders ORDER BY id;"
                 ),
-                expected="0",
+                source_delimiter="\t",
                 timeout=60,
             )
             print("Live changes converged.")
 
-            target_rows = lib.postgres_exec(
-                "SELECT id, customer_name, status FROM app.sample_orders ORDER BY id;"
+            target_rows = "\n".join(
+                f"{row_id}|{customer_name}|{status}"
+                for row_id, customer_name, status, _ in verified_rows
             )
 
             print("Demo succeeded.")

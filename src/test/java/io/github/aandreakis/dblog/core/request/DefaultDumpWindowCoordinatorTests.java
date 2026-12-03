@@ -35,6 +35,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
@@ -146,6 +147,111 @@ class DefaultDumpWindowCoordinatorTests {
           .isInstanceOf(SchemaDriftException.class)
           .hasMessageContaining("selected-column contract changed")
           .hasMessageContaining("full dump required");
+    }
+  }
+
+  @Test
+  void rollsBackFreshProgressWhenErrorIsThrownBeforeActiveChunkOrDuringRemainingWorkCheck()
+      throws Exception {
+    TableSchema schema = schema();
+    WatermarkWindowRuntime<TestTransaction> errorOnWindowOpenRuntime =
+        new WatermarkWindowRuntime<>() {
+          @Override
+          public <T> T executeChunkRead(
+              TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T bound = (T) Optional.of(schema.primaryKeyTupleFromLiteral("10"));
+            return bound;
+          }
+
+          @Override
+          public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+              TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+            throw new AssertionError("simulated fatal error opening window");
+          }
+
+          @Override
+          public Optional<TestTransaction> readPendingTransaction() {
+            return Optional.empty();
+          }
+
+          @Override
+          public void acknowledge(TestTransaction transaction) {}
+        };
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("rollback-on-error-state"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "MySQL",
+              "transaction",
+              errorOnWindowOpenRuntime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(null, Optional.of("10")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-err-window", schema, 100))
+          .isInstanceOf(AssertionError.class)
+          .hasMessageContaining("simulated fatal error opening window");
+      assertThat(stateStore.dumpProgress().load("job-err-window", schema.tableId().displayName()))
+          .as("fresh progress row must be deleted when Error aborts before active chunk save")
+          .isEmpty();
+
+      WatermarkWindowRuntime<TestTransaction> errorOnRemainingCheckRuntime =
+          new WatermarkWindowRuntime<>() {
+            private int calls;
+
+            @Override
+            public <T> T executeChunkRead(
+                TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
+              if (++calls == 1) {
+                @SuppressWarnings("unchecked")
+                T bound = (T) Optional.of(schema.primaryKeyTupleFromLiteral("10"));
+                return bound;
+              }
+              throw new AssertionError("simulated fatal error checking remaining work");
+            }
+
+            @Override
+            public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+                TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+              throw new AssertionError("unexpected");
+            }
+
+            @Override
+            public Optional<TestTransaction> readPendingTransaction() {
+              return Optional.empty();
+            }
+
+            @Override
+            public void acknowledge(TestTransaction transaction) {}
+          };
+
+      DefaultDumpWindowCoordinator<TestTransaction> remainingCoordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "MySQL",
+              "transaction",
+              errorOnRemainingCheckRuntime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(null, Optional.of("10")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(
+              () -> remainingCoordinator.hasRemainingTableWork("job-err-remaining", schema, 100))
+          .isInstanceOf(AssertionError.class)
+          .hasMessageContaining("simulated fatal error checking remaining work");
+      assertThat(
+              stateStore.dumpProgress().load("job-err-remaining", schema.tableId().displayName()))
+          .as("fresh progress row must be deleted when Error aborts hasRemainingTableWork")
+          .isEmpty();
     }
   }
 
@@ -919,6 +1025,546 @@ class DefaultDumpWindowCoordinatorTests {
     }
   }
 
+  @Test
+  void windowWaitTimeoutThrowsRetryableCoreRequestExecutionExceptionNotIllegalStateException()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-timeout-retryable",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-to"), new WatermarkToken("hw-to"));
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of());
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("dump-window-timeout-retryable"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(20),
+              Duration.ofMillis(2),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-timeout-retryable", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("Timed out waiting");
+    }
+  }
+
+  @Test
+  void windowWaitPollsAtLeastOnceEvenWithSubMicrosecondTimeoutWhenWatermarkIsAlreadyQueued()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-zero-poll",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-zp"), new WatermarkToken("hw-zp"));
+    TestTransaction readyTransaction =
+        new TestTransaction(
+            "tx-ready",
+            new ComparablePosition(1),
+            List.of(watermark(schema.tableId(), "lw-zp"), watermark(schema.tableId(), "hw-zp")));
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of(readyTransaction));
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("dump-window-zero-poll"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofNanos(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      DumpWindowBatch<TestTransaction> batch =
+          (DumpWindowBatch<TestTransaction>)
+              coordinator.coordinateNextTableChunk("job-zero-poll", schema, 100).orElseThrow();
+
+      assertThat(runtime.reads).isEqualTo(1);
+      assertThat(batch.emittedEvents()).hasSize(1);
+    }
+  }
+
+  @Test
+  void windowWaitBoundsTotalWindowDurationWhenNonHighTransactionsStreamWithoutHighWatermark()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-unbounded-window",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-stuck"), new WatermarkToken("hw-stuck"));
+    List<TestTransaction> endlessNonHigh = new java.util.ArrayList<>();
+    endlessNonHigh.add(
+        new TestTransaction(
+            "tx-lw", new ComparablePosition(1), List.of(watermark(schema.tableId(), "lw-stuck"))));
+    for (int i = 2; i <= 80; i++) {
+      endlessNonHigh.add(
+          new TestTransaction(
+              "tx-noise-" + i,
+              new ComparablePosition(i),
+              List.of(logInsert(schema.tableId(), Integer.toString(1000 + i), "noise-" + i, i))));
+    }
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            endlessNonHigh);
+    // Each transaction arrives every 10ms (< 30ms idle timeout), so idle wait resets repeatedly,
+    // but HIGH never arrives. Total window wait must still fail bounded before draining all 80 txs.
+    runtime.onRead = () -> sleepQuietly(10);
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("dump-window-bounded-ceiling"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(30),
+              Duration.ofMillis(2),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(
+              () -> coordinator.coordinateNextTableChunk("job-unbounded-window", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("window");
+      assertThat(runtime.reads).isLessThan(70);
+    }
+  }
+
+  @Test
+  void windowWaitExtendsProgressivelyWhileTransactionsArriveBeyondSingleIdleTimeout()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-progressive-wait",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-prog"), new WatermarkToken("hw-prog"));
+    TestTransaction tx1 =
+        new TestTransaction(
+            "tx-1", new ComparablePosition(1), List.of(watermark(schema.tableId(), "lw-prog")));
+    TestTransaction tx2 =
+        new TestTransaction(
+            "tx-2",
+            new ComparablePosition(2),
+            List.of(logInsert(schema.tableId(), "99", "in-window", 2)));
+    TestTransaction tx3 =
+        new TestTransaction(
+            "tx-3", new ComparablePosition(3), List.of(watermark(schema.tableId(), "hw-prog")));
+    // Clock advances by 40ms across polls for each tx (3 * 40ms = 120ms > 50ms idle timeout).
+    long[] nowNanos = {1_000_000_000L};
+    int[] pollsSinceLastTx = {0};
+    Deque<TestTransaction> pending = new ArrayDeque<>(List.of(tx1, tx2, tx3));
+    WatermarkWindowRuntime<TestTransaction> progressiveRuntime =
+        new WatermarkWindowRuntime<>() {
+          @Override
+          public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T bound = (T) Optional.of(schema.primaryKeyTupleFromLiteral("1"));
+            return bound;
+          }
+
+          @Override
+          public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+              TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T value = (T) Optional.of(chunk);
+            return new WatermarkWindowResult<>(value, window);
+          }
+
+          @Override
+          public Optional<TestTransaction> readPendingTransaction() {
+            pollsSinceLastTx[0]++;
+            if (pollsSinceLastTx[0] < 5) {
+              return Optional.empty();
+            }
+            pollsSinceLastTx[0] = 0;
+            return Optional.ofNullable(pending.pollFirst());
+          }
+
+          @Override
+          public void acknowledge(TestTransaction transaction) {}
+        };
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("dump-window-progressive"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              progressiveRuntime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(50),
+              Duration.ofMillis(10),
+              NoopTap.INSTANCE,
+              () -> nowNanos[0],
+              sleepNanos -> nowNanos[0] += sleepNanos);
+
+      DumpWindowBatch<TestTransaction> batch =
+          (DumpWindowBatch<TestTransaction>)
+              coordinator.coordinateNextTableChunk("job-progressive-wait", schema, 100).orElseThrow();
+
+      assertThat(Duration.ofNanos(nowNanos[0] - 1_000_000_000L))
+          .isGreaterThan(Duration.ofMillis(100));
+      assertThat(batch.emittedEvents())
+          .extracting(e -> e.captureOrigin() + ":" + e.primaryKey().get("id"))
+          .containsExactly("LOG:99", "SELECT:1");
+    }
+  }
+
+  @Test
+  void windowPollCheckedSqlExceptionWithoutReopenPreservesConsumedLogEventsAndTimestamp()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-poll-sql-same-run",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-sql"), new WatermarkToken("hw-sql"));
+    Instant tx1Timestamp = Instant.parse("2026-03-25T12:34:56Z");
+    TestTransaction tx1 =
+        new TestTransaction(
+            "tx-live-1",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "99", "live-before-sql-error", 1)),
+            tx1Timestamp);
+    java.sql.SQLException readFailure = new java.sql.SQLException("transient stream error", "08006");
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of(tx1));
+    runtime.throwAtRead = 2;
+    runtime.readFailure = readFailure;
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("poll-sql-same-run"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(
+              () -> coordinator.coordinateNextTableChunk("job-poll-sql-same-run", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasCause(readFailure)
+          .satisfies(
+              thrown -> {
+                CoreRequestExecutionException failure = (CoreRequestExecutionException) thrown;
+                assertThat(failure.consumedLogEvents())
+                    .extracting(e -> String.valueOf(e.primaryKey().get("id")))
+                    .containsExactly("99");
+                assertThat(failure.lastConsumedCommitTimestamp()).isEqualTo(tx1Timestamp);
+              });
+    }
+  }
+
+  @Test
+  void windowPollCheckedSqlExceptionAfterReopenLeavesConsumedLogEventsEmpty() throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-poll-sql-reopened",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-sql-ro"), new WatermarkToken("hw-sql-ro"));
+    TestTransaction tx1 =
+        new TestTransaction(
+            "tx-live-1",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "99", "live-before-reopen-fail", 1)),
+            Instant.parse("2026-03-25T12:34:56Z"));
+    java.sql.SQLException readFailure = new java.sql.SQLException("auth failed on reopen", "28P01");
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of(tx1));
+    runtime.throwAtRead = 2;
+    runtime.readFailure = readFailure;
+    runtime.reopenRunIdOnThrow = "run-after-reopen";
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("poll-sql-reopened"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofSeconds(1),
+              Duration.ofMillis(1),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(
+              () -> coordinator.coordinateNextTableChunk("job-poll-sql-reopened", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasCause(readFailure)
+          .satisfies(
+              thrown -> {
+                CoreRequestExecutionException failure = (CoreRequestExecutionException) thrown;
+                assertThat(failure.consumedLogEvents()).isEmpty();
+                assertThat(failure.lastConsumedCommitTimestamp()).isNull();
+              });
+    }
+  }
+
+  @Test
+  void windowWaitDoesNotClobberLastConsumedCommitTimestampWithNull() throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-null-ts",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a")),
+            "1",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-null-ts"), new WatermarkToken("hw-null-ts"));
+    Instant liveTimestamp = Instant.parse("2026-03-25T15:00:00Z");
+    TestTransaction tx1 =
+        new TestTransaction(
+            "tx-live",
+            new ComparablePosition(1),
+            List.of(logInsert(schema.tableId(), "99", "live-with-ts", 1)),
+            liveTimestamp);
+    TestTransaction tx2WithNullTimestamp =
+        new TestTransaction(
+            "tx-lw-null-ts",
+            new ComparablePosition(2),
+            List.of(watermark(schema.tableId(), "lw-null-ts")),
+            null);
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("1"))),
+            Optional.of(chunk),
+            List.of(tx1, tx2WithNullTimestamp));
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("null-commit-ts"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("1")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(20),
+              Duration.ofMillis(2),
+              NoopTap.INSTANCE);
+
+      assertThatThrownBy(() -> coordinator.coordinateNextTableChunk("job-null-ts", schema, 100))
+          .isInstanceOf(CoreRequestExecutionException.class)
+          .hasMessageContaining("Timed out waiting")
+          .satisfies(
+              thrown -> {
+                CoreRequestExecutionException failure = (CoreRequestExecutionException) thrown;
+                assertThat(failure.consumedLogEvents())
+                    .extracting(e -> String.valueOf(e.primaryKey().get("id")))
+                    .containsExactly("99");
+                assertThat(failure.lastConsumedCommitTimestamp()).isEqualTo(liveTimestamp);
+              });
+    }
+  }
+
+  @Test
+  void streamingConsumerReceivesPreHighLogTransactionsForChunkAndDrainAndAbortActiveChunkClearsProgress()
+      throws Exception {
+    TableSchema schema = schema();
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "job-stream",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a"), Map.of("id", "2", "name", "b")),
+            "2",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-st"), new WatermarkToken("hw-st"));
+    TestTransaction txLw =
+        new TestTransaction("tx-lw", new ComparablePosition(1), List.of(watermark(schema.tableId(), "lw-st")));
+    TestTransaction txMid =
+        new TestTransaction(
+            "tx-mid",
+            new ComparablePosition(2),
+            List.of(logInsert(schema.tableId(), "1", "updated-1", 2)));
+    TestTransaction txHw =
+        new TestTransaction("tx-hw", new ComparablePosition(3), List.of(watermark(schema.tableId(), "hw-st")));
+    ScriptedRuntime<TestTransaction> runtime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("2"))),
+            Optional.of(chunk),
+            List.of(txLw, txMid, txHw));
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("stream-chunk"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              runtime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(chunk, Optional.of("2")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(50),
+              Duration.ofMillis(200),
+              Duration.ofMillis(2),
+              NoopTap.INSTANCE);
+
+      List<String> streamedPks = new ArrayList<>();
+      DumpWindowOutcome<TestTransaction> outcome =
+          coordinator
+              .coordinateNextTableChunk(
+                  "job-stream",
+                  schema,
+                  100,
+                  (reqId, tableId, tx, events) ->
+                      events.forEach(e -> streamedPks.add(String.valueOf(e.primaryKey().get("id")))))
+              .orElseThrow();
+
+      assertThat(streamedPks).containsExactly("1");
+      assertThat(outcome.emittedEvents())
+          .extracting(e -> e.captureOrigin() + ":" + e.primaryKey().get("id"))
+          .containsExactly("SELECT:2");
+      assertThat(stateStore.dumpProgress().load("job-stream", schema.tableId().displayName()))
+          .isPresent()
+          .get()
+          .satisfies(progress -> assertThat(progress.hasActiveChunk()).isTrue());
+
+      // abortActiveChunk clears hasActiveChunk while retaining the last completed boundary.
+      coordinator.abortActiveChunk("job-stream", schema);
+      assertThat(stateStore.dumpProgress().load("job-stream", schema.tableId().displayName()))
+          .isPresent()
+          .get()
+          .satisfies(progress -> assertThat(progress.hasActiveChunk()).isFalse());
+    }
+
+    // Drain-only (0-row) window streams pre-HIGH LOG events and returns empty drain batch at HIGH.
+    ScriptedRuntime<TestTransaction> drainRuntime =
+        new ScriptedRuntime<>(
+            window,
+            List.of(Optional.of(schema.primaryKeyTupleFromLiteral("2"))),
+            Optional.empty(),
+            List.of(txLw, txMid, txHw));
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("stream-drain"))) {
+      DefaultDumpWindowCoordinator<TestTransaction> coordinator =
+          new DefaultDumpWindowCoordinator<>(
+              "PostgreSQL",
+              "transaction",
+              drainRuntime,
+              stateStore.dumpProgress(),
+              stateStore.schemas(),
+              new FakeChunkReader(null, Optional.of("2")),
+              new WindowReconciler(NoopTap.INSTANCE),
+              Duration.ofMillis(50),
+              Duration.ofMillis(200),
+              Duration.ofMillis(2),
+              NoopTap.INSTANCE);
+
+      List<String> drainedStreamPks = new ArrayList<>();
+      DumpWindowOutcome<TestTransaction> drainOutcome =
+          coordinator
+              .coordinateNextTableChunk(
+                  "job-drain",
+                  schema,
+                  100,
+                  (reqId, tableId, tx, events) ->
+                      events.forEach(e -> drainedStreamPks.add(String.valueOf(e.primaryKey().get("id")))))
+              .orElseThrow();
+
+      assertThat(drainOutcome).isInstanceOf(DumpWindowDrainBatch.class);
+      assertThat(drainedStreamPks).containsExactly("1");
+      assertThat(drainOutcome.emittedEvents()).isEmpty();
+    }
+  }
+
   private static TableSchema schema() {
     return TableSchema.create(
         new TableId("source", "appdb", "widgets"),
@@ -989,11 +1635,14 @@ class DefaultDumpWindowCoordinatorTests {
   }
 
   private record TestTransaction(
-      String transactionId, ComparablePosition checkpointPosition, List<ChangeEvent> events)
+      String transactionId,
+      ComparablePosition checkpointPosition,
+      List<ChangeEvent> events,
+      Instant commitTimestamp)
       implements io.github.aandreakis.dblog.adapter.api.SourceTransaction<ComparablePosition> {
-    @Override
-    public Instant commitTimestamp() {
-      return Instant.parse("2026-03-25T00:00:00Z");
+    private TestTransaction(
+        String transactionId, ComparablePosition checkpointPosition, List<ChangeEvent> events) {
+      this(transactionId, checkpointPosition, events, Instant.parse("2026-03-25T00:00:00Z"));
     }
   }
 
@@ -1087,6 +1736,9 @@ class DefaultDumpWindowCoordinatorTests {
     private int reopenAtRead = -1;
     /** How long that reopening read takes (a slow reconnect). */
     private long reopenMillis;
+    private int throwAtRead = -1;
+    private java.sql.SQLException readFailure;
+    private String reopenRunIdOnThrow;
 
     private ScriptedRuntime(
         WatermarkWindow window,
@@ -1117,9 +1769,15 @@ class DefaultDumpWindowCoordinatorTests {
     }
 
     @Override
-    public Optional<TX> readPendingTransaction() {
+    public Optional<TX> readPendingTransaction() throws java.sql.SQLException {
       calls.add("read");
       reads++;
+      if (reads == throwAtRead) {
+        if (reopenRunIdOnThrow != null) {
+          runId = reopenRunIdOnThrow;
+        }
+        throw readFailure;
+      }
       if (reads == reopenAtRead) {
         // As RetryingWatermarkWindowRuntime: a read that reopens the runtime consumes nothing.
         sleepQuietly(reopenMillis);

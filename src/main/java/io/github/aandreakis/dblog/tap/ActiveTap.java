@@ -16,6 +16,7 @@ import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.tap.generated.CdcEvent;
 import io.github.aandreakis.dblog.tap.generated.CheckpointAdvanced;
+import io.github.aandreakis.dblog.tap.generated.ChunkAborted;
 import io.github.aandreakis.dblog.tap.generated.ChunkCollision;
 import io.github.aandreakis.dblog.tap.generated.ChunkCompleted;
 import io.github.aandreakis.dblog.tap.generated.ChunkSelected;
@@ -25,10 +26,13 @@ import io.github.aandreakis.dblog.tap.generated.SinkEvent;
 import io.github.aandreakis.dblog.tap.generated.StreamHeartbeat;
 import io.github.aandreakis.dblog.tap.generated.StreamResumed;
 import io.github.aandreakis.dblog.tap.generated.StreamStandby;
+import io.github.aandreakis.dblog.tap.generated.TapDisplaced;
 import io.github.aandreakis.dblog.tap.generated.WatermarkReceived;
 import io.github.aandreakis.dblog.tap.generated.WatermarkWritten;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,6 +70,8 @@ public final class ActiveTap implements Tap {
   // All mutable fields below are only touched from the single pump thread
   // (see "Single-producer invariant" in the class javadoc).
   private final List<byte[]> pendingBuffer = new ArrayList<>(64);
+  private boolean inSinkBatch = false;
+  private Instant lastTimestamp = Instant.EPOCH;
   private long sequence = 0L;
   private int chunkIdCounter = 0;
   private int currentChunkId = -1;
@@ -77,14 +83,19 @@ public final class ActiveTap implements Tap {
     this.config = Objects.requireNonNull(config, "config");
     this.runId = requireNonBlank(runId, "runId");
     this.sourceId = requireNonBlank(sourceId, "sourceId");
-    this.heartbeatIntervalNanos = config.getHeartbeatInterval().toNanos();
+    Duration heartbeatInterval = config.getHeartbeatInterval();
+    if (heartbeatInterval == null || heartbeatInterval.isZero() || heartbeatInterval.isNegative()) {
+      throw new IllegalArgumentException(
+          "heartbeatInterval must be > 0, got " + heartbeatInterval);
+    }
+    this.heartbeatIntervalNanos = saturatingNanos(heartbeatInterval);
     this.standbyThresholdNanos =
         Math.multiplyExact((long) config.getStandbyThresholdMs(), 1_000_000L);
     this.lastHeartbeatNanos = System.nanoTime();
     this.queue = new TapQueue(config.getQueueCapacity());
     log.warn(
         "DBLog tap is enabled (run_id={}, source_id={}). This is an educational observer that"
-            + " BLOCKS the pump when a slow subscriber is attached — never enable in production.",
+            + " BLOCKS the pump when a slow subscriber is attached; never enable in production.",
         runId,
         sourceId);
   }
@@ -123,21 +134,15 @@ public final class ActiveTap implements Tap {
     // seq order and then clears. Matches the flush-before-write pattern used by
     // onRequestTransition and onError.
     flushPendingBuffer();
+    inSinkBatch = true;
   }
 
   @Override
   public void onSinkBatchCommit() {
-    if (pendingBuffer.isEmpty()) {
-      return;
-    }
     try {
-      for (byte[] line : pendingBuffer) {
-        queue.put(line);
-      }
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
+      flushPendingBuffer();
     } finally {
-      pendingBuffer.clear();
+      inSinkBatch = false;
     }
     maybeEmitHeartbeat();
   }
@@ -163,7 +168,7 @@ public final class ActiveTap implements Tap {
     SinkEvent payload =
         new SinkEvent.SinkEventBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 SinkEvent.Kind.SINK_EVENT,
@@ -187,29 +192,34 @@ public final class ActiveTap implements Tap {
       return;
     }
     for (ChangeEvent event : events) {
-      if (event.captureOrigin() != CaptureOrigin.LOG) {
-        continue;
-      }
-      OperationType operation = event.operationType();
-      if (operation == OperationType.WATERMARK || operation == OperationType.HEARTBEAT) {
-        continue;
-      }
-      CdcEvent payload =
-          new CdcEvent.CdcEventBuilder(
-                  TAP_SCHEMA_VERSION,
-                  Instant.now(),
-                  runId,
-                  sourceId,
-                  CdcEvent.Kind.CDC,
-                  sourcePositionDisplay(event.sourcePosition()),
-                  CdcEvent.Op.fromValue(operation.name()),
-                  tableDisplay(event.tableId()),
-                  primaryKeyLiteral(event.primaryKey()))
-              .withSeq(++sequence)
-              .withTxId(event.transactionId())
-              .build();
-      bufferEnvelope(payload);
+      onCdcEvent(event);
     }
+  }
+
+  @Override
+  public void onCdcEvent(ChangeEvent event) {
+    if (event == null || event.captureOrigin() != CaptureOrigin.LOG) {
+      return;
+    }
+    OperationType operation = event.operationType();
+    if (operation == OperationType.WATERMARK || operation == OperationType.HEARTBEAT) {
+      return;
+    }
+    CdcEvent payload =
+        new CdcEvent.CdcEventBuilder(
+                TAP_SCHEMA_VERSION,
+                nextTimestamp(),
+                runId,
+                sourceId,
+                CdcEvent.Kind.CDC,
+                sourcePositionDisplay(event.sourcePosition()),
+                CdcEvent.Op.fromValue(operation.name()),
+                tableDisplay(event.tableId()),
+                primaryKeyLiteral(event.primaryKey()))
+            .withSeq(++sequence)
+            .withTxId(event.transactionId())
+            .build();
+    bufferEnvelope(payload);
   }
 
   @Override
@@ -220,13 +230,20 @@ public final class ActiveTap implements Tap {
     if (level == WatermarkLevel.LOW) {
       currentChunkId = ++chunkIdCounter;
       lwWrittenAtNanos = System.nanoTime();
+      hwWrittenAtNanos = -1L;
     } else {
+      if (currentChunkId < 0) {
+        log.warn(
+            "onWatermarkWritten(HIGH) fired with no active chunk (token={}); dropping.",
+            token.value());
+        return;
+      }
       hwWrittenAtNanos = System.nanoTime();
     }
     WatermarkWritten payload =
         new WatermarkWritten.WatermarkWrittenBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 WatermarkWritten.Kind.WATERMARK_WRITTEN,
@@ -244,7 +261,7 @@ public final class ActiveTap implements Tap {
       return;
     }
     // `chunk_id` is required >= 0 in the schema. In the normal control flow
-    // (LW-written → LW-received → HW-written → HW-received → chunk.completed)
+    // (LW-written -> LW-received -> HW-written -> HW-received -> chunk.completed)
     // `currentChunkId` is always the in-flight chunk when this fires, but a
     // bug or reorder in a future caller could land here with -1. Dropping the
     // event is preferable to emitting a schema-violating `-1` that every
@@ -260,7 +277,7 @@ public final class ActiveTap implements Tap {
     WatermarkReceived payload =
         new WatermarkReceived.WatermarkReceivedBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 WatermarkReceived.Kind.WATERMARK_RECEIVED,
@@ -270,7 +287,9 @@ public final class ActiveTap implements Tap {
                 sourcePositionDisplay(lsn))
             .withSeq(++sequence)
             .withLatencyMs(
-                writtenAtNanos > 0L ? (System.nanoTime() - writtenAtNanos) / 1_000_000L : null)
+                writtenAtNanos > 0L
+                    ? Math.max(0L, System.nanoTime() - writtenAtNanos) / 1_000_000L
+                    : null)
             .build();
     bufferEnvelope(payload);
   }
@@ -278,6 +297,13 @@ public final class ActiveTap implements Tap {
   @Override
   public void onChunkSelected(String requestId, Chunk chunk) {
     if (chunk == null) {
+      return;
+    }
+    if (currentChunkId < 0) {
+      log.warn(
+          "onChunkSelected fired with no active chunk (requestId={}, table={}); dropping.",
+          requestId,
+          tableDisplay(chunk.schema().tableId()));
       return;
     }
     TableSchema schema = chunk.schema();
@@ -294,7 +320,7 @@ public final class ActiveTap implements Tap {
     ChunkSelected payload =
         new ChunkSelected.ChunkSelectedBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 ChunkSelected.Kind.CHUNK_SELECTED,
@@ -319,16 +345,22 @@ public final class ActiveTap implements Tap {
     if (removedRow == null || cause == null) {
       return;
     }
+    if (currentChunkId < 0) {
+      log.warn(
+          "onChunkCollision fired with no active chunk (cause_lsn={}); dropping.",
+          sourcePositionDisplay(cause.sourcePosition()));
+      return;
+    }
     // Use the schema's canonical literal routine so the pk we emit here matches the shape
-    // produced by TableSchema.primaryKeyLiteralFor — same form the core uses for collision
-    // matching. Consumers correlating chunk.collision with the triggering cdc / sink.event
-    // must see identical pk strings across all three.
+    // produced by TableSchema.primaryKeyLiteralFor, matching the core collision key form.
+    // Consumers correlating chunk.collision with the triggering cdc / sink.event must see
+    // identical pk strings across all three.
     String excludedPk =
         schema == null ? null : schema.primaryKeyLiteralFor(removedRow.asMap());
     ChunkCollision payload =
         new ChunkCollision.ChunkCollisionBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 ChunkCollision.Kind.CHUNK_COLLISION,
@@ -348,18 +380,25 @@ public final class ActiveTap implements Tap {
     if (chunk == null || emittedEvents == null) {
       return;
     }
+    if (currentChunkId < 0) {
+      log.warn(
+          "onChunkCompleted fired with no active chunk (requestId={}, table={}); dropping.",
+          requestId,
+          tableDisplay(chunk.schema().tableId()));
+      return;
+    }
     int selectRowCount = 0;
     for (ChangeEvent event : emittedEvents) {
       if (event.captureOrigin() == CaptureOrigin.SELECT) {
         selectRowCount++;
       }
     }
-    int excluded = chunk.rowImages().size() - selectRowCount;
-    long durationNanos = lwWrittenAtNanos > 0L ? System.nanoTime() - lwWrittenAtNanos : 0L;
+    int excluded = Math.max(0, chunk.rowImages().size() - selectRowCount);
+    long durationNanos = lwWrittenAtNanos > 0L ? Math.max(0L, System.nanoTime() - lwWrittenAtNanos) : 0L;
     ChunkCompleted payload =
         new ChunkCompleted.ChunkCompletedBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 ChunkCompleted.Kind.CHUNK_COMPLETED,
@@ -374,10 +413,45 @@ public final class ActiveTap implements Tap {
             .withSeq(++sequence)
             .withLastPk(chunk.lastPrimaryKey())
             .build();
-    bufferEnvelope(payload);
     currentChunkId = -1;
     lwWrittenAtNanos = -1L;
     hwWrittenAtNanos = -1L;
+    if (inSinkBatch) {
+      bufferEnvelope(payload);
+    } else {
+      flushPendingBuffer();
+      writeEnvelopeDirect(payload);
+    }
+  }
+
+  @Override
+  public void onChunkAborted() {
+    if (currentChunkId < 0) {
+      return;
+    }
+    int abortedChunkId = currentChunkId;
+    try {
+      flushPendingBuffer();
+      long candidateSeq = sequence + 1L;
+      ChunkAborted payload =
+          new ChunkAborted.ChunkAbortedBuilder(
+                  TAP_SCHEMA_VERSION,
+                  nextTimestamp(),
+                  runId,
+                  sourceId,
+                  ChunkAborted.Kind.CHUNK_ABORTED,
+                  (long) abortedChunkId)
+              .withSeq(candidateSeq)
+              .build();
+      if (queue.offer(serialize(payload))) {
+        sequence = candidateSeq;
+      }
+    } finally {
+      currentChunkId = -1;
+      lwWrittenAtNanos = -1L;
+      hwWrittenAtNanos = -1L;
+      inSinkBatch = false;
+    }
   }
 
   @Override
@@ -385,7 +459,7 @@ public final class ActiveTap implements Tap {
     CheckpointAdvanced payload =
         new CheckpointAdvanced.CheckpointAdvancedBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 CheckpointAdvanced.Kind.CHECKPOINT_ADVANCED,
@@ -394,7 +468,24 @@ public final class ActiveTap implements Tap {
                 normaliseCheckpointReason(reason))
             .withSeq(++sequence)
             .build();
-    bufferEnvelope(payload);
+    if ("shutdown".equals(reason)) {
+      inSinkBatch = false;
+      bufferEnvelope(payload);
+      flushPendingBufferBestEffort();
+      return;
+    }
+    if (inSinkBatch) {
+      bufferEnvelope(payload);
+      return;
+    }
+    flushPendingBuffer();
+    writeEnvelopeDirect(payload);
+  }
+
+  @Override
+  public void onShutdownFlush() {
+    inSinkBatch = false;
+    flushPendingBufferBestEffort();
   }
 
   @Override
@@ -411,7 +502,7 @@ public final class ActiveTap implements Tap {
     RequestTransition payload =
         new RequestTransition.RequestTransitionBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 RequestTransition.Kind.REQUEST_TRANSITION,
@@ -429,7 +520,7 @@ public final class ActiveTap implements Tap {
     // reaches the subscriber without waiting for an onSinkBatchCommit that may never come.
     //
     // Flush any buffered events FIRST so the monotonic seq order seen by the subscriber matches
-    // assignment order — otherwise a transition firing mid-batch would leapfrog its pending
+    // assignment order; otherwise a transition firing mid-batch would leapfrog its pending
     // predecessors. Mirrors the onError contract below.
     flushPendingBuffer();
     writeEnvelopeDirect(payload);
@@ -438,8 +529,9 @@ public final class ActiveTap implements Tap {
   @Override
   public void onError(String exceptionClass, String message, Map<String, Object> context) {
     // Fail-closed paths typically don't reach {@link #onSinkBatchCommit()}, so flush whatever
-    // context the pump already buffered for this work unit before writing the error — the
+    // context the pump already buffered for this work unit before writing the error; the
     // subscriber sees the events that led up to the failure, and then the error itself.
+    inSinkBatch = false;
     flushPendingBuffer();
     // jsonschema2pojo generates raw-typed fluent builders (see generated
     // ErrorEvent.ErrorEventBuilderBase). withContext takes Map<String,Object>,
@@ -448,7 +540,7 @@ public final class ActiveTap implements Tap {
     ErrorEvent payload =
         new ErrorEvent.ErrorEventBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 ErrorEvent.Kind.ERROR,
@@ -470,6 +562,21 @@ public final class ActiveTap implements Tap {
       }
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+    } finally {
+      pendingBuffer.clear();
+    }
+  }
+
+  private void flushPendingBufferBestEffort() {
+    if (pendingBuffer.isEmpty()) {
+      return;
+    }
+    try {
+      for (byte[] line : pendingBuffer) {
+        if (!queue.offer(line)) {
+          break;
+        }
+      }
     } finally {
       pendingBuffer.clear();
     }
@@ -506,6 +613,19 @@ public final class ActiveTap implements Tap {
     return serialize(payload);
   }
 
+  byte[] buildDisplacedPayload() {
+    TapDisplaced payload =
+        new TapDisplaced.TapDisplacedBuilder(
+                TAP_SCHEMA_VERSION,
+                Instant.now(),
+                runId,
+                sourceId,
+                TapDisplaced.Kind.TAP_DISPLACED,
+                "displaced by newer subscriber")
+            .build();
+    return serialize(payload);
+  }
+
   // --- Internals -------------------------------------------------------------
 
   private void maybeEmitHeartbeat() {
@@ -514,20 +634,36 @@ public final class ActiveTap implements Tap {
       return;
     }
     lastHeartbeatNanos = now;
+    long candidateSeq = sequence + 1L;
     StreamHeartbeat payload =
         new StreamHeartbeat.StreamHeartbeatBuilder(
                 TAP_SCHEMA_VERSION,
-                Instant.now(),
+                nextTimestamp(),
                 runId,
                 sourceId,
                 StreamHeartbeat.Kind.STREAM_HEARTBEAT,
                 (long) queue.depth(),
                 (long) queue.capacity())
-            .withSeq(++sequence)
+            .withSeq(candidateSeq)
             .build();
     byte[] line = serialize(payload);
-    // heartbeat drops on contention rather than blocking the pump; it's informational.
-    queue.offer(line);
+    // Heartbeat drops on contention rather than blocking the pump; only commit seq if accepted.
+    if (queue.offer(line)) {
+      sequence = candidateSeq;
+    }
+  }
+
+  /**
+   * Returns a non-decreasing UTC timestamp for single-thread pump events so backward wall-clock
+   * steps cannot invert causal event ordering (e.g. {@code lw_rx <= cdc.ts <= hw_rx}).
+   */
+  private Instant nextTimestamp() {
+    Instant now = Instant.now();
+    if (now.isBefore(lastTimestamp)) {
+      return lastTimestamp;
+    }
+    lastTimestamp = now;
+    return now;
   }
 
   private void bufferEnvelope(Object payload) {
@@ -678,6 +814,14 @@ public final class ActiveTap implements Tap {
               + "'; extend ActiveTap.normaliseCheckpointReason and the reason enum in"
               + " checkpoint-advanced.schema.json.");
     };
+  }
+
+  private static long saturatingNanos(Duration duration) {
+    try {
+      return duration.toNanos();
+    } catch (ArithmeticException overflow) {
+      return Long.MAX_VALUE;
+    }
   }
 
   private static String requireNonBlank(String value, String name) {

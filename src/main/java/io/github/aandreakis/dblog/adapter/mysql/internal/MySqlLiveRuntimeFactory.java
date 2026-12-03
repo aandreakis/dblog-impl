@@ -5,6 +5,7 @@ import io.github.aandreakis.dblog.adapter.api.OpenedSourceRuntime;
 import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig;
 import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfigValidator;
 import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
+import io.github.aandreakis.dblog.adapter.api.SourceRequiresFullDumpException;
 import io.github.aandreakis.dblog.adapter.api.WatermarkMetadataWriter;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlBinlogTransaction;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlDialect;
@@ -15,11 +16,13 @@ import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.tap.Tap;
 import java.net.URI;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -27,6 +30,10 @@ import java.util.UUID;
 
 /** Builds the first real stream-fed MySQL runtime path. */
 public final class MySqlLiveRuntimeFactory {
+  private static final String GTID_AVAILABILITY_SQL =
+      "SELECT @@GLOBAL.gtid_purged, GTID_SUBSET(@@GLOBAL.gtid_purged, ?),"
+          + " @@GLOBAL.gtid_executed, GTID_SUBSET(?, @@GLOBAL.gtid_executed)";
+
   private final JdbcMySqlSourceSchemaInspector schemaInspector;
   private final MySqlBinlogStreamFactory streamFactory;
 
@@ -63,12 +70,19 @@ public final class MySqlLiveRuntimeFactory {
     Objects.requireNonNull(checkpointStore, "checkpointStore");
     Objects.requireNonNull(tap, "tap");
 
+    MySqlSessionTimeZone.pinSessionToUtcIfMysql(sqlConnection);
+
     String databaseName =
         config.databaseName() == null
             ? RelationalSourceConfigValidator.databaseNameFromJdbcUrl(
                 config.jdbcUrl(), MySqlDialect.JDBC_PREFIX, MySqlDialect.DISPLAY_NAME)
             : config.databaseName();
-    schemaInspector.readServerCapabilities(sqlConnection).requireStreamingPrerequisites();
+    MySqlServerCapabilities capabilities = schemaInspector.readServerCapabilities(sqlConnection);
+    capabilities.requireStreamingPrerequisites();
+    JdbcMySqlSourceSchemaInspector.validateConfiguredTableDatabaseCasing(
+        databaseName, config.capturedTables(), capabilities.lowerCaseTableNames());
+    JdbcMySqlSourceSchemaInspector.validateContractSchemaDatabaseCasing(
+        databaseName, contractSchemas, capabilities.lowerCaseTableNames());
     // Global settings cover user DML; session settings cover DBLog's own watermark writes. Both
     // must agree that row-shaped events reach the binlog.
     schemaInspector.requireSessionBinlogSettings(sqlConnection);
@@ -99,31 +113,52 @@ public final class MySqlLiveRuntimeFactory {
             durationOption(config.options(), "mysql.netWriteTimeout", Duration.ofMinutes(10)),
             intOption(config.options(), "mysql.sourceEventQueueCapacity", 50_000));
 
-    MySqlBinlogStream stream = streamFactory.open(streamRequest);
-    if (bootstrapResume == null && loadedCheckpoint == null) {
-      stream.connectedPosition()
-          .ifPresent(position -> checkpointStore.saveBootstrapResumePosition(config.sourceId(), position));
+    MySqlBinlogStream stream;
+    try {
+      stream = streamFactory.open(streamRequest);
+    } catch (SourceRequiresFullDumpException ex) {
+      persistFullDumpSignalAsSuppressed(checkpointStore, config.sourceId(), ex);
+      throw ex;
     }
-    String runId = UUID.randomUUID().toString();
-    String sourceStreamId = "mysql-binlog";
-    MySqlBinlogSession binlogSession =
-        new MySqlBinlogSession(runId, sourceStreamId, config.sourceId(), contractSchemas, stream);
-    MySqlTransactionStreamingSession session =
-        new MySqlTransactionStreamingSession(
-            config.sourceId(), contractSchemas, binlogSession, checkpointStore);
-    return new OpenedSourceRuntime<>(
-        new MySqlLiveStreamingRuntime(
-            runId,
-            sqlConnection,
-            config.sourceId(),
-            sourceStreamId,
-            checkpointStore,
-            watermarkWriter,
-            heartbeatWriter,
-            session,
-            tap),
-        chunkReader,
-        loadedCheckpoint == null ? null : loadedCheckpoint.displayValue());
+    try {
+      if (bootstrapResume == null && loadedCheckpoint == null) {
+        stream.initialConnectedPosition()
+            .ifPresent(position -> checkpointStore.saveBootstrapResumePosition(config.sourceId(), position));
+      }
+      String runId = UUID.randomUUID().toString();
+      String sourceStreamId = "mysql-binlog";
+      MySqlBinlogSession binlogSession =
+          new MySqlBinlogSession(
+              runId,
+              sourceStreamId,
+              config.sourceId(),
+              contractSchemas,
+              stream,
+              capabilities.lowerCaseTableNames());
+      MySqlTransactionStreamingSession session =
+          new MySqlTransactionStreamingSession(
+              config.sourceId(), contractSchemas, binlogSession, checkpointStore);
+      return new OpenedSourceRuntime<>(
+          new MySqlLiveStreamingRuntime(
+              runId,
+              sqlConnection,
+              config.sourceId(),
+              sourceStreamId,
+              checkpointStore,
+              watermarkWriter,
+              heartbeatWriter,
+              session,
+              tap),
+          chunkReader,
+          loadedCheckpoint == null ? null : loadedCheckpoint.displayValue());
+    } catch (Throwable failure) {
+      try {
+        stream.close();
+      } catch (Exception closeFailure) {
+        failure.addSuppressed(closeFailure);
+      }
+      throw failure;
+    }
   }
 
   private static HostPort parseHostPort(String jdbcUrl) {
@@ -166,7 +201,12 @@ public final class MySqlLiveRuntimeFactory {
     return Duration.parse(raw.trim());
   }
 
-  private static MySqlSourcePosition currentBinaryLogStatus(Connection sqlConnection) {
+  private static final int MYSQL_ERR_PARSE_ERROR = 1064;
+  private static final int MYSQL_ERR_UNKNOWN_COM_ERROR = 1047;
+  private static final int MYSQL_ERR_NOT_SUPPORTED_YET = 1235;
+
+  private static MySqlSourcePosition currentBinaryLogStatus(Connection sqlConnection)
+      throws SQLException {
     Objects.requireNonNull(sqlConnection, "sqlConnection");
     try (Statement statement = sqlConnection.createStatement()) {
       try (ResultSet resultSet = statement.executeQuery("SHOW BINARY LOG STATUS")) {
@@ -174,8 +214,11 @@ public final class MySqlLiveRuntimeFactory {
           return sourcePositionFromStatusRow(
               resultSet.getString(1), resultSet.getLong(2), resultSet.getString(5));
         }
-      } catch (SQLException ignored) {
-        // Fall through to older syntax below.
+        return null;
+      } catch (SQLException ex) {
+        if (!isUnsupportedBinaryLogStatusSyntax(ex)) {
+          throw ex;
+        }
       }
       try (ResultSet resultSet = statement.executeQuery("SHOW MASTER STATUS")) {
         if (resultSet.next()) {
@@ -183,10 +226,36 @@ public final class MySqlLiveRuntimeFactory {
               resultSet.getString(1), resultSet.getLong(2), resultSet.getString(5));
         }
       }
-    } catch (SQLException ignored) {
-      return null;
     }
     return null;
+  }
+
+  private static boolean isUnsupportedBinaryLogStatusSyntax(SQLException ex) {
+    SQLException current = ex;
+    while (current != null) {
+      int errorCode = current.getErrorCode();
+      if (errorCode == MYSQL_ERR_PARSE_ERROR
+          || errorCode == MYSQL_ERR_UNKNOWN_COM_ERROR
+          || errorCode == MYSQL_ERR_NOT_SUPPORTED_YET) {
+        return true;
+      }
+      if (errorCode == 0) {
+        String message = current.getMessage();
+        if (message != null) {
+          String lower = message.toLowerCase(Locale.ROOT);
+          if (!lower.contains("access denied")
+              && !lower.contains("privilege")
+              && !lower.contains("permission")
+              && (lower.contains("syntax")
+                  || lower.contains("unknown command")
+                  || lower.contains("not supported"))) {
+            return true;
+          }
+        }
+      }
+      current = current.getNextException();
+    }
+    return false;
   }
 
   private static MySqlSourcePosition sourcePositionFromStatusRow(
@@ -206,6 +275,10 @@ public final class MySqlLiveRuntimeFactory {
     if (startPosition == null) {
       return;
     }
+    if (startPosition.gtidSet() != null) {
+      validateGtidPurgedAvailability(sqlConnection, startPosition, sourceId, checkpointStore);
+      return;
+    }
     try (Statement statement = sqlConnection.createStatement();
         ResultSet resultSet = statement.executeQuery("SHOW BINARY LOGS")) {
       while (resultSet.next()) {
@@ -214,15 +287,78 @@ public final class MySqlLiveRuntimeFactory {
         }
       }
     }
-    if (startPosition.gtidSet() != null) {
-      return;
-    }
     String reason =
         "MySQL binlog history no longer contains required checkpoint file "
             + startPosition.binlogFilename()
             + "; full dump required because data loss was detected";
     checkpointStore.saveFullDumpRequiredSignal(sourceId, null, reason);
-    throw new IllegalStateException(reason);
+    throw SourceRequiresFullDumpException.sourceLevel(reason);
+  }
+
+  private static void validateGtidPurgedAvailability(
+      Connection sqlConnection,
+      MySqlSourcePosition startPosition,
+      String sourceId,
+      MySqlSourceCheckpointStore checkpointStore)
+      throws SQLException {
+    try (PreparedStatement statement = sqlConnection.prepareStatement(GTID_AVAILABILITY_SQL)) {
+      statement.setString(1, startPosition.gtidSet());
+      statement.setString(2, startPosition.gtidSet());
+      try (ResultSet resultSet = statement.executeQuery()) {
+        if (!resultSet.next()) {
+          return;
+        }
+        String gtidPurged = resultSet.getString(1);
+        Object subsetValue = resultSet.getObject(2);
+        if (gtidPurged != null && !gtidPurged.isBlank() && !isTruthyGtidSubset(subsetValue)) {
+          String reason =
+              "MySQL gtid_purged ("
+                  + gtidPurged
+                  + ") is not a subset of required checkpoint GTID set ("
+                  + startPosition.gtidSet()
+                  + "), full dump required because required binlog history was purged";
+          checkpointStore.saveFullDumpRequiredSignal(sourceId, null, reason);
+          throw SourceRequiresFullDumpException.sourceLevel(reason);
+        }
+        String gtidExecuted = resultSet.getString(3);
+        Object checkpointSubsetOfExecuted = resultSet.getObject(4);
+        if (!isTruthyGtidSubset(checkpointSubsetOfExecuted)) {
+          String reason =
+              "MySQL checkpoint GTID set ("
+                  + startPosition.gtidSet()
+                  + ") is not a subset of server gtid_executed ("
+                  + (gtidExecuted == null ? "" : gtidExecuted)
+                  + "), full dump required because the server is missing checkpointed transactions";
+          checkpointStore.saveFullDumpRequiredSignal(sourceId, null, reason);
+          throw SourceRequiresFullDumpException.sourceLevel(reason);
+        }
+      }
+    }
+  }
+
+  private static boolean isTruthyGtidSubset(Object value) {
+    if (value instanceof Boolean bool) {
+      return bool;
+    }
+    if (value instanceof Number number) {
+      return number.longValue() != 0L;
+    }
+    if (value instanceof String text) {
+      String trimmed = text.trim();
+      return "1".equals(trimmed) || "true".equalsIgnoreCase(trimmed);
+    }
+    return false;
+  }
+
+  private static void persistFullDumpSignalAsSuppressed(
+      MySqlSourceCheckpointStore checkpointStore,
+      String sourceId,
+      SourceRequiresFullDumpException ex) {
+    try {
+      checkpointStore.saveFullDumpRequiredSignal(sourceId, ex.tableId(), ex.getMessage());
+    } catch (RuntimeException | Error saveFailure) {
+      ex.addSuppressed(saveFailure);
+    }
   }
 
   private record HostPort(String host, int port) {}

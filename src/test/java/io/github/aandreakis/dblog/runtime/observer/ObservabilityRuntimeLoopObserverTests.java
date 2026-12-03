@@ -218,8 +218,274 @@ class ObservabilityRuntimeLoopObserverTests {
     assertThat(registry.find("dblog.source.queue.depth").gauge().value()).isEqualTo(0.0d);
   }
 
-  private record TestTx(String transactionId, int eventCount)
+  @Test
+  void onInWindowLogBatchIncrementsTransactionEventAndPerTableLogRowCounters() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    ObservabilityRuntimeLoopObserver<TestTx> observer =
+        new ObservabilityRuntimeLoopObserver<>(new DbLogRuntimeObservability(), "postgres", registry);
+
+    TableId widgets = new TableId("app", "public", "widgets");
+    TableId orders = new TableId("app", "public", "orders");
+    TableId heartbeats = new TableId("app", "dblog_meta", "heartbeats");
+    ChangeEvent w1 =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            widgets,
+            io.github.aandreakis.dblog.core.model.OperationType.UPDATE,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("id", 1),
+            new OpaqueSourcePosition("lsn:1"),
+            "tx-in-win",
+            null);
+    ChangeEvent o1 =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            orders,
+            io.github.aandreakis.dblog.core.model.OperationType.INSERT,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 2),
+            null,
+            Map.of("id", 2),
+            new OpaqueSourcePosition("lsn:2"),
+            "tx-in-win",
+            null);
+    ChangeEvent hb =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            heartbeats,
+            io.github.aandreakis.dblog.core.model.OperationType.HEARTBEAT,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("id", 1),
+            new OpaqueSourcePosition("lsn:3"),
+            "tx-in-win",
+            null);
+
+    observer.onInWindowLogBatch("req-42", widgets, new TestTx("tx-in-win", 3), List.of(w1, o1, hb));
+
+    assertThat(
+            registry
+                .counter("dblog.transactions.processed", "adapter", "postgres", "stage", "request-batch")
+                .count())
+        .isEqualTo(1.0d);
+    assertThat(
+            registry
+                .counter("dblog.events.processed", "adapter", "postgres", "stage", "request-batch")
+                .count())
+        .isEqualTo(3.0d);
+    assertThat(
+            registry
+                .counter(
+                    "dblog.dump.rows.emitted.total",
+                    "adapter",
+                    "postgres",
+                    "origin",
+                    "LOG",
+                    "table",
+                    widgets.displayName())
+                .count())
+        .isEqualTo(1.0d);
+    assertThat(
+            registry
+                .counter(
+                    "dblog.dump.rows.emitted.total",
+                    "adapter",
+                    "postgres",
+                    "origin",
+                    "LOG",
+                    "table",
+                    orders.displayName())
+                .count())
+        .isEqualTo(1.0d);
+    assertThat(
+            registry
+                .find("dblog.dump.rows.emitted.total")
+                .tag("table", heartbeats.displayName())
+                .counter())
+        .isNull();
+  }
+
+  @Test
+  void sinkApplySucceededPreservesLastAppliedSourcePositionWhenNullAndPopulatesFromPump()
+      throws Exception {
+    DbLogRuntimeObservability observability = new DbLogRuntimeObservability();
+    observability.sinkUp();
+    observability.sinkApplySucceeded("lsn:42", "2026-04-01T00:00:00Z");
+    observability.sinkApplySucceeded(null, "2026-04-01T00:00:01Z");
+    assertThat(observability.sinkStatus().lastAppliedSourcePosition()).isEqualTo("lsn:42");
+    assertThat(observability.sinkStatus().lastApplySuccessAt()).isEqualTo("2026-04-01T00:00:01Z");
+
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    ObservabilityRuntimeLoopObserver<TestTx> observer =
+        new ObservabilityRuntimeLoopObserver<>(observability, "postgres", registry);
+    TableId widgets = new TableId("app", "public", "widgets");
+    TableId heartbeats = new TableId("app", "dblog_meta", "heartbeats");
+    ChangeEvent userEvent =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            widgets,
+            io.github.aandreakis.dblog.core.model.OperationType.UPDATE,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("id", 1),
+            new OpaqueSourcePosition("lsn:100"),
+            "tx-1",
+            null);
+    ChangeEvent heartbeatEvent =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            heartbeats,
+            io.github.aandreakis.dblog.core.model.OperationType.HEARTBEAT,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("id", 1),
+            new OpaqueSourcePosition("lsn:101"),
+            "tx-2",
+            null);
+
+    java.util.ArrayDeque<TestTx> queue =
+        new java.util.ArrayDeque<>(
+            List.of(
+                new TestTx("tx-1", 1, List.of(userEvent)),
+                new TestTx("tx-2", 1, List.of(heartbeatEvent))));
+    io.github.aandreakis.dblog.adapter.api.SourceRuntime<TestTx> runtime =
+        new io.github.aandreakis.dblog.adapter.api.SourceRuntime<>() {
+          @Override
+          public java.util.Optional<TestTx> readPendingTransaction() {
+            return java.util.Optional.ofNullable(queue.pollFirst());
+          }
+
+          @Override
+          public void acknowledge(TestTx transaction) {}
+        };
+    io.github.aandreakis.dblog.runtime.loop.RuntimeStreamingPump<TestTx> pump =
+        new io.github.aandreakis.dblog.runtime.loop.RuntimeStreamingPump<>(
+            runtime,
+            events -> {},
+            io.github.aandreakis.dblog.core.checkpoint.CheckpointFlushPolicy.defaults(),
+            observer,
+            io.github.aandreakis.dblog.tap.NoopTap.INSTANCE);
+
+    pump.drainStreaming("streaming", Duration.ofMillis(20));
+
+    assertThat(observability.sinkStatus().lastAppliedSourcePosition()).isEqualTo("lsn:100");
+    String appliedAfterUserEvent = observability.sinkStatus().lastApplySuccessAt();
+    assertThat(appliedAfterUserEvent).isNotNull();
+
+    // Control-only batch must preserve lastAppliedSourcePosition and not overwrite apply time.
+    queue.add(new TestTx("tx-3", 1, List.of(heartbeatEvent)));
+    Thread.sleep(5L);
+    pump.drainStreaming("streaming", Duration.ofMillis(20));
+    assertThat(observability.sinkStatus().lastAppliedSourcePosition()).isEqualTo("lsn:100");
+    assertThat(observability.sinkStatus().lastApplySuccessAt()).isEqualTo(appliedAfterUserEvent);
+  }
+
+  @Test
+  void onRequestBatchSkipsChunkCounterForDrainOnlyBatchIgnoresControlEventsAndGroupsLogRowsByTable() {
+    SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    ObservabilityRuntimeLoopObserver<TestTx> observer =
+        new ObservabilityRuntimeLoopObserver<>(new DbLogRuntimeObservability(), "postgres", registry);
+
+    TableId widgets = new TableId("app", "public", "widgets");
+    TableId orders = new TableId("app", "public", "orders");
+    TableId meta = new TableId("app", "dblog_meta", "watermarks");
+    DumpRequest request = new DumpRequest("req-drain", DumpScope.TABLE, widgets, List.of());
+
+    ChangeEvent widgetLog =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            widgets,
+            io.github.aandreakis.dblog.core.model.OperationType.UPDATE,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("id", 1),
+            new OpaqueSourcePosition("lsn:1"),
+            "tx-1",
+            null);
+    ChangeEvent orderLog =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            orders,
+            io.github.aandreakis.dblog.core.model.OperationType.INSERT,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 2),
+            null,
+            Map.of("id", 2),
+            new OpaqueSourcePosition("lsn:2"),
+            "tx-1",
+            null);
+    ChangeEvent watermark =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            meta,
+            io.github.aandreakis.dblog.core.model.OperationType.WATERMARK,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("token", "hw"),
+            new OpaqueSourcePosition("lsn:3"),
+            "tx-1",
+            null);
+    ChangeEvent heartbeat =
+        io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures.fromRowMaps(
+            meta,
+            io.github.aandreakis.dblog.core.model.OperationType.HEARTBEAT,
+            io.github.aandreakis.dblog.core.model.CaptureOrigin.LOG,
+            Map.of("id", 1),
+            null,
+            Map.of("token", "hb"),
+            new OpaqueSourcePosition("lsn:4"),
+            "tx-1",
+            null);
+
+    var drainOutcome =
+        new io.github.aandreakis.dblog.core.request.DumpWindowDrainBatch<>(
+            "req-drain",
+            widgets,
+            new WatermarkWindow(new WatermarkToken("lw"), new WatermarkToken("hw")),
+            List.of(widgetLog, orderLog, watermark, heartbeat),
+            new TestTx("tx-hw", 4));
+    ScheduledRequestBatch<TestTx> batch = ScheduledRequestBatch.table(request, drainOutcome);
+
+    observer.onRequestBatch(batch);
+
+    assertThat(registry.find("dblog.dump.chunks.completed.total").counter()).isNull();
+    assertThat(
+            registry
+                .counter(
+                    "dblog.dump.rows.emitted.total",
+                    "adapter",
+                    "postgres",
+                    "origin",
+                    "LOG",
+                    "table",
+                    widgets.displayName())
+                .count())
+        .isEqualTo(1.0d);
+    assertThat(
+            registry
+                .counter(
+                    "dblog.dump.rows.emitted.total",
+                    "adapter",
+                    "postgres",
+                    "origin",
+                    "LOG",
+                    "table",
+                    orders.displayName())
+                .count())
+        .isEqualTo(1.0d);
+    assertThat(
+            registry
+                .find("dblog.dump.rows.emitted.total")
+                .tag("table", meta.displayName())
+                .counter())
+        .isNull();
+  }
+
+  private record TestTx(String transactionId, int eventCount, List<ChangeEvent> events)
       implements SourceTransaction<SourcePosition> {
+    private TestTx(String transactionId, int eventCount) {
+      this(transactionId, eventCount, List.of());
+    }
+
     @Override
     public SourcePosition checkpointPosition() {
       return new OpaqueSourcePosition("lsn:" + transactionId);
@@ -228,11 +494,6 @@ class ObservabilityRuntimeLoopObserverTests {
     @Override
     public Instant commitTimestamp() {
       return Instant.parse("2026-03-01T00:00:00Z");
-    }
-
-    @Override
-    public List<ChangeEvent> events() {
-      return List.of();
     }
   }
 }

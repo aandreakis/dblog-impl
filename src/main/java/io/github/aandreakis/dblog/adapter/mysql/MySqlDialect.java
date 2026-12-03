@@ -11,6 +11,7 @@ import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.OptionalInt;
 
 /** MySQL implementation of the {@link SourceDialect} port. */
 public final class MySqlDialect implements SourceDialect {
@@ -71,11 +72,13 @@ public final class MySqlDialect implements SourceDialect {
     return switch (normalized) {
       case "bool", "boolean" -> NeutralColumnType.BOOLEAN;
       case "tinyint" ->
-          normalizedColumnType.startsWith("tinyint(1")
+          declaredTypeWidth(normalizedColumnType, "tinyint").orElse(-1) == 1
+                  && !normalizedColumnType.contains("unsigned")
+                  && !normalizedColumnType.contains("zerofill")
               ? NeutralColumnType.BOOLEAN
               : NeutralColumnType.INTEGER;
       case "bit" ->
-          normalizedColumnType.startsWith("bit(1")
+          declaredTypeWidth(normalizedColumnType, "bit").orElse(-1) == 1
               ? NeutralColumnType.BOOLEAN
               : NeutralColumnType.BINARY;
       case "smallint", "mediumint", "int", "integer", "bigint", "year" ->
@@ -98,6 +101,9 @@ public final class MySqlDialect implements SourceDialect {
 
   public String canonicalSourceType(String dataType, String columnType) {
     String normalizedType = normalize(dataType);
+    if ("enum".equals(normalizedType) || "set".equals(normalizedType)) {
+      return canonicalEnumOrSetSourceType(normalizedType, columnType);
+    }
     String raw = normalize(columnType == null || columnType.isBlank() ? dataType : columnType);
 
     return switch (normalizedType) {
@@ -105,6 +111,78 @@ public final class MySqlDialect implements SourceDialect {
           canonicalIntegerLikeSourceType(normalizedType, raw);
       default -> raw;
     };
+  }
+
+  /**
+   * Parses the declared numeric width from a MySQL {@code baseType(n)} column type (for example
+   * {@code bit(16)} or {@code tinyint(1) unsigned}), requiring exact parenthesized digits.
+   */
+  public static OptionalInt declaredTypeWidth(String columnType, String baseType) {
+    if (columnType == null || baseType == null) {
+      return OptionalInt.empty();
+    }
+    String normalizedColumn = columnType.trim().toLowerCase(Locale.ROOT);
+    String normalizedBase = baseType.trim().toLowerCase(Locale.ROOT);
+    if (normalizedBase.isEmpty() || !normalizedColumn.startsWith(normalizedBase)) {
+      return OptionalInt.empty();
+    }
+    int index = normalizedBase.length();
+    int length = normalizedColumn.length();
+    while (index < length && Character.isWhitespace(normalizedColumn.charAt(index))) {
+      index++;
+    }
+    if (index >= length || normalizedColumn.charAt(index) != '(') {
+      return OptionalInt.empty();
+    }
+    index++;
+    while (index < length && Character.isWhitespace(normalizedColumn.charAt(index))) {
+      index++;
+    }
+    int digitsStart = index;
+    while (index < length && Character.isDigit(normalizedColumn.charAt(index))) {
+      index++;
+    }
+    int digitsEnd = index;
+    if (digitsStart == digitsEnd) {
+      return OptionalInt.empty();
+    }
+    while (index < length && Character.isWhitespace(normalizedColumn.charAt(index))) {
+      index++;
+    }
+    if (index >= length || normalizedColumn.charAt(index) != ')') {
+      return OptionalInt.empty();
+    }
+    index++;
+    if (index < length && !Character.isWhitespace(normalizedColumn.charAt(index))) {
+      return OptionalInt.empty();
+    }
+    try {
+      return OptionalInt.of(Integer.parseInt(normalizedColumn.substring(digitsStart, digitsEnd)));
+    } catch (NumberFormatException ignored) {
+      return OptionalInt.empty();
+    }
+  }
+
+  public static OptionalInt bitWidth(String sourceType) {
+    return declaredTypeWidth(sourceType, "bit");
+  }
+
+  private static String canonicalEnumOrSetSourceType(String normalizedType, String columnType) {
+    if (columnType == null || columnType.isBlank()) {
+      return normalizedType;
+    }
+    String trimmed = columnType.trim();
+    int openParen = trimmed.indexOf('(');
+    if (openParen < 0) {
+      return trimmed.toLowerCase(Locale.ROOT);
+    }
+    String prefix = trimmed.substring(0, openParen).trim().toLowerCase(Locale.ROOT);
+    if (!normalizedType.equals(prefix)) {
+      return trimmed;
+    }
+    // Preserve exact member label casing inside ENUM(...)/SET(...) so live binlog decoding can
+    // fall back to schema metadata when binlog_row_metadata=MINIMAL omits label arrays.
+    return normalizedType + trimmed.substring(openParen);
   }
 
   private static String canonicalIntegerLikeSourceType(String normalizedType, String raw) {

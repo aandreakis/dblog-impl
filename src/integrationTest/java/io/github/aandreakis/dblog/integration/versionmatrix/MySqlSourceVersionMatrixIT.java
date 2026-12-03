@@ -3,17 +3,48 @@ package io.github.aandreakis.dblog.integration.versionmatrix;
 import static io.github.aandreakis.dblog.testsupport.DockerAvailabilityGate.assumeDockerIsAvailable;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.github.aandreakis.dblog.adapter.api.OpenedSourceRuntime;
+import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig;
+import io.github.aandreakis.dblog.adapter.api.SourceAdapter;
+import io.github.aandreakis.dblog.adapter.api.SourceChunkReader;
+import io.github.aandreakis.dblog.adapter.api.SourceConnections;
+import io.github.aandreakis.dblog.adapter.api.SourceDialect;
+import io.github.aandreakis.dblog.adapter.api.SourcePreflight;
+import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
+import io.github.aandreakis.dblog.adapter.mysql.MySqlSourceAdapter;
+import io.github.aandreakis.dblog.core.model.CaptureOrigin;
+import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.model.TableId;
+import io.github.aandreakis.dblog.core.reconcile.Chunk;
+import io.github.aandreakis.dblog.core.request.DumpRequest;
+import io.github.aandreakis.dblog.core.request.DumpRequestState;
+import io.github.aandreakis.dblog.core.request.DumpScope;
+import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
+import io.github.aandreakis.dblog.core.schema.TableSchema;
+import io.github.aandreakis.dblog.runtime.bootstrap.DbLogApplication;
+import io.github.aandreakis.dblog.state.api.RuntimeStateStore;
+import io.github.aandreakis.dblog.state.h2.H2RuntimeStateStore;
+import io.github.aandreakis.dblog.tap.NoopTap;
+import io.github.aandreakis.dblog.tap.Tap;
 import io.github.aandreakis.dblog.testsupport.LiveMySqlTestContainers;
 import io.github.aandreakis.dblog.testsupport.MySqlTestUserGrants;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DynamicTest;
@@ -93,6 +124,7 @@ class MySqlSourceVersionMatrixIT {
 
       assertSinkRowsForVersion(image);
       harness.assertSinkSchemaStableAcrossVersions();
+      verifyCrossOriginDatatypeParityInProcess(mysql, label);
     }
   }
 
@@ -225,4 +257,451 @@ class MySqlSourceVersionMatrixIT {
     assertThat(TypedSinkReader.countRows(harness.sinkPath(), THINGS)).isEqualTo(1L);
   }
 
+  /**
+   * Exercises real MySQL SELECT-vs-binlog parity on the already-running server container:
+   * DATETIME PK collision suppression, BIT(16) big-endian byte parity, INT UNSIGNED and BIGINT
+   * UNSIGNED MAX PK/non-PK parity, and ENUM/SET PK and non-PK string parity.
+   */
+  private static void verifyCrossOriginDatatypeParityInProcess(
+      MySQLContainer mysql, String versionLabel) throws Exception {
+    String paritySourceId = SOURCE_ID + "-parity";
+    TableId datetimePkTable = new TableId(paritySourceId, DATABASE_NAME, "datetime_pk_events");
+    TableId bit16Table = new TableId(paritySourceId, DATABASE_NAME, "bit16_parity");
+    TableId unsignedTable = new TableId(paritySourceId, DATABASE_NAME, "unsigned_parity");
+    TableId enumSetTable = new TableId(paritySourceId, DATABASE_NAME, "enum_set_parity");
+
+    LocalDateTime collidingDt = LocalDateTime.parse("2026-03-29T02:30:00.123");
+    LocalDateTime survivingDt = LocalDateTime.parse("2026-03-29T04:15:00.456");
+    byte[] bit512 = new byte[] {0x02, 0x00};
+    byte[] bitOne = new byte[] {0x00, 0x01};
+    byte[] bitZero = new byte[] {0x00, 0x00};
+    BigInteger uint64Max = new BigInteger("18446744073709551615");
+    BigInteger uint64HighBit = new BigInteger("9223372036854775808");
+    BigInteger uint64Live = new BigInteger("18446744073709551614");
+
+    try (Connection admin =
+            DriverManager.getConnection(
+                mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+        Statement statement = admin.createStatement()) {
+      statement.execute(
+          "CREATE TABLE appdb.datetime_pk_events ("
+              + "event_at DATETIME(3) PRIMARY KEY, "
+              + "label VARCHAR(64) NOT NULL)");
+      statement.execute(
+          "INSERT INTO appdb.datetime_pk_events (event_at, label) VALUES "
+              + "('2026-03-29 02:30:00.123', 'snapshot-v1'), "
+              + "('2026-03-29 04:15:00.456', 'surviving-v1')");
+
+      statement.execute(
+          "CREATE TABLE appdb.bit16_parity ("
+              + "mask BIT(16) PRIMARY KEY, "
+              + "flags BIT(16) NOT NULL, "
+              + "label VARCHAR(64) NOT NULL)");
+      statement.execute(
+          "INSERT INTO appdb.bit16_parity (mask, flags, label) VALUES "
+              + "(b'0000001000000000', b'0000001000000000', 'bit-512-v1'), "
+              + "(b'0000000000000001', b'0000000000000000', 'bit-one-v1')");
+
+      statement.execute(
+          "CREATE TABLE appdb.unsigned_parity ("
+              + "id BIGINT UNSIGNED PRIMARY KEY, "
+              + "counter INT UNSIGNED NOT NULL, "
+              + "label VARCHAR(64) NOT NULL)");
+      statement.execute(
+          "INSERT INTO appdb.unsigned_parity (id, counter, label) VALUES "
+              + "(18446744073709551615, 4294967295, 'max-unsigned-v1'), "
+              + "(9223372036854775808, 3000000000, 'above-signed-v1')");
+
+      statement.execute(
+          "CREATE TABLE appdb.enum_set_parity ("
+              + "status ENUM('active','pending','closed') PRIMARY KEY, "
+              + "tags SET('alpha','beta','gamma') NOT NULL, "
+              + "label VARCHAR(64) NOT NULL)");
+      statement.execute(
+          "INSERT INTO appdb.enum_set_parity (status, tags, label) VALUES "
+              + "('active', 'alpha,gamma', 'enum-active-v1'), "
+              + "('pending', 'beta', 'enum-pending-v1')");
+    }
+
+    AtomicBoolean injectedDtCollision = new AtomicBoolean(false);
+    AtomicBoolean injectedBitCollision = new AtomicBoolean(false);
+    AtomicBoolean injectedUnsignedCollision = new AtomicBoolean(false);
+    AtomicBoolean injectedEnumCollision = new AtomicBoolean(false);
+    SourceAdapter hookingAdapter =
+        wrapChunkReaderHook(
+            new MySqlSourceAdapter(),
+            (schema, chunk) -> {
+              if (chunk.isEmpty()) {
+                return;
+              }
+              if (schema.tableId().equals(datetimePkTable)
+                  && chunk.get().rows().stream()
+                      .anyMatch(row -> collidingDt.equals(row.get("event_at")))
+                  && injectedDtCollision.compareAndSet(false, true)) {
+                executeAdminUpdate(
+                    mysql,
+                    "UPDATE appdb.datetime_pk_events SET label = 'in-window-live-v2' "
+                        + "WHERE event_at = '2026-03-29 02:30:00.123'");
+              } else if (schema.tableId().equals(bit16Table)
+                  && chunk.get().rows().stream()
+                      .anyMatch(
+                          row ->
+                              row.get("mask") instanceof byte[] bytes
+                                  && Arrays.equals(bit512, bytes))
+                  && injectedBitCollision.compareAndSet(false, true)) {
+                executeAdminUpdate(
+                    mysql,
+                    "UPDATE appdb.bit16_parity SET label = 'bit-512-live-v2' "
+                        + "WHERE mask = b'0000001000000000'");
+              } else if (schema.tableId().equals(unsignedTable)
+                  && chunk.get().rows().stream()
+                      .anyMatch(row -> uint64Max.equals(row.get("id")))
+                  && injectedUnsignedCollision.compareAndSet(false, true)) {
+                executeAdminUpdate(
+                    mysql,
+                    "UPDATE appdb.unsigned_parity SET label = 'max-unsigned-live-v2' "
+                        + "WHERE id = 18446744073709551615");
+              } else if (schema.tableId().equals(enumSetTable)
+                  && chunk.get().rows().stream()
+                      .anyMatch(row -> "active".equals(row.get("status")))
+                  && injectedEnumCollision.compareAndSet(false, true)) {
+                executeAdminUpdate(
+                    mysql,
+                    "UPDATE appdb.enum_set_parity "
+                        + "SET tags = 'alpha,beta,gamma', label = 'enum-active-live-v2' "
+                        + "WHERE status = 'active'");
+              }
+            });
+
+    RelationalSourceConfig config =
+        new RelationalSourceConfig(
+            paritySourceId,
+            mysql.getJdbcUrl(),
+            "dblog",
+            "dblog",
+            DATABASE_NAME,
+            List.of(
+                DATABASE_NAME + ".datetime_pk_events",
+                DATABASE_NAME + ".bit16_parity",
+                DATABASE_NAME + ".unsigned_parity",
+                DATABASE_NAME + ".enum_set_parity"),
+            Map.of("mysql.serverId", "223392"),
+            false);
+
+    List<ChangeEvent> captured = new CopyOnWriteArrayList<>();
+    try (H2RuntimeStateStore stateStore =
+            new H2RuntimeStateStore(harness.statePathFor(versionLabel + "-parity"));
+        DbLogApplication<?> app =
+            DbLogApplication.open(hookingAdapter, config, stateStore, null, captured::addAll, 1)) {
+      for (TableId table : List.of(datetimePkTable, bit16Table, unsignedTable, enumSetTable)) {
+        DumpRequest req = app.submit(DumpScope.TABLE, table, List.of());
+        app.processPendingRequests(Duration.ofMillis(50));
+        assertThat(stateStore.dumpRequests().loadStatus(req.requestId()).orElseThrow().state())
+            .isEqualTo(DumpRequestState.COMPLETED);
+      }
+
+      try (Connection writer =
+              DriverManager.getConnection(
+                  mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+          Statement stmt = writer.createStatement()) {
+        stmt.execute(
+            "INSERT INTO appdb.bit16_parity (mask, flags, label) VALUES "
+                + "(b'0000000000000000', b'0000001000000000', 'bit-zero-live')");
+        stmt.execute(
+            "INSERT INTO appdb.unsigned_parity (id, counter, label) VALUES "
+                + "(18446744073709551614, 4000000000, 'live-unsigned')");
+        stmt.execute(
+            "INSERT INTO appdb.enum_set_parity (status, tags, label) VALUES "
+                + "('closed', 'beta,gamma', 'enum-closed-live')");
+      }
+
+      drainUntil(
+          app,
+          () ->
+              captured.stream()
+                      .anyMatch(
+                          e ->
+                              e.tableId().equals(bit16Table)
+                                  && e.captureOrigin() == CaptureOrigin.LOG
+                                  && e.primaryKey().get("mask") instanceof byte[] bytes
+                                  && Arrays.equals(bitZero, bytes))
+                  && captured.stream()
+                      .anyMatch(
+                          e ->
+                              e.tableId().equals(unsignedTable)
+                                  && e.captureOrigin() == CaptureOrigin.LOG
+                                  && uint64Live.equals(e.primaryKey().get("id")))
+                  && captured.stream()
+                      .anyMatch(
+                          e ->
+                              e.tableId().equals(enumSetTable)
+                                  && e.captureOrigin() == CaptureOrigin.LOG
+                                  && "closed".equals(e.primaryKey().get("status"))),
+          Duration.ofSeconds(15));
+    }
+
+    // 1) DATETIME(3) PK collision evicted stale SELECT row and preserved surviving SELECT row.
+    List<ChangeEvent> dtEvents =
+        captured.stream().filter(e -> e.tableId().equals(datetimePkTable)).toList();
+    assertThat(
+            dtEvents.stream()
+                .filter(e -> collidingDt.equals(e.primaryKey().get("event_at")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat(e.afterRow().get("label")).isEqualTo("in-window-live-v2");
+            });
+    assertThat(
+            dtEvents.stream()
+                .filter(e -> survivingDt.equals(e.primaryKey().get("event_at")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.SELECT);
+              assertThat(e.afterRow().get("label")).isEqualTo("surviving-v1");
+            });
+
+    // 2) BIT(16) exact 2-byte big-endian parity across SELECT and binlog LOG + collision eviction.
+    List<ChangeEvent> bitEvents =
+        captured.stream().filter(e -> e.tableId().equals(bit16Table)).toList();
+    assertThat(
+            bitEvents.stream()
+                .filter(
+                    e ->
+                        e.primaryKey().get("mask") instanceof byte[] bytes
+                            && Arrays.equals(bit512, bytes))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat((byte[]) e.afterRow().get("flags")).containsExactly(bit512);
+              assertThat(e.afterRow().get("label")).isEqualTo("bit-512-live-v2");
+            });
+    assertThat(
+            bitEvents.stream()
+                .filter(
+                    e ->
+                        e.primaryKey().get("mask") instanceof byte[] bytes
+                            && Arrays.equals(bitOne, bytes))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.SELECT);
+              assertThat((byte[]) e.afterRow().get("flags")).containsExactly(bitZero);
+            });
+    assertThat(
+            bitEvents.stream()
+                .filter(
+                    e ->
+                        e.primaryKey().get("mask") instanceof byte[] bytes
+                            && Arrays.equals(bitZero, bytes))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat((byte[]) e.afterRow().get("flags")).containsExactly(bit512);
+              assertThat(e.afterRow().get("label")).isEqualTo("bit-zero-live");
+            });
+
+    // 3) INT UNSIGNED and BIGINT UNSIGNED MAX PK + non-PK parity and collision eviction.
+    List<ChangeEvent> unsignedEvents =
+        captured.stream().filter(e -> e.tableId().equals(unsignedTable)).toList();
+    assertThat(
+            unsignedEvents.stream()
+                .filter(e -> uint64Max.equals(e.primaryKey().get("id")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat(e.afterRow().get("counter")).isEqualTo(4294967295L);
+              assertThat(e.afterRow().get("label")).isEqualTo("max-unsigned-live-v2");
+            });
+    assertThat(
+            unsignedEvents.stream()
+                .filter(e -> uint64HighBit.equals(e.primaryKey().get("id")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.SELECT);
+              assertThat(e.afterRow().get("counter")).isEqualTo(3000000000L);
+            });
+    assertThat(
+            unsignedEvents.stream()
+                .filter(e -> uint64Live.equals(e.primaryKey().get("id")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat(e.afterRow().get("counter")).isEqualTo(4000000000L);
+            });
+
+    // 4) ENUM PK and SET non-PK label parity across SELECT and binlog LOG.
+    List<ChangeEvent> enumSetEvents =
+        captured.stream().filter(e -> e.tableId().equals(enumSetTable)).toList();
+    assertThat(
+            enumSetEvents.stream()
+                .filter(e -> "active".equals(e.primaryKey().get("status")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat(e.afterRow().get("tags")).isEqualTo("alpha,beta,gamma");
+              assertThat(e.afterRow().get("label")).isEqualTo("enum-active-live-v2");
+            });
+    assertThat(
+            enumSetEvents.stream()
+                .filter(e -> "pending".equals(e.primaryKey().get("status")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.SELECT);
+              assertThat(e.afterRow().get("tags")).isEqualTo("beta");
+            });
+    assertThat(
+            enumSetEvents.stream()
+                .filter(e -> "closed".equals(e.primaryKey().get("status")))
+                .toList())
+        .singleElement()
+        .satisfies(
+            e -> {
+              assertThat(e.captureOrigin()).isEqualTo(CaptureOrigin.LOG);
+              assertThat(e.afterRow().get("tags")).isEqualTo("beta,gamma");
+            });
+  }
+
+  private static void executeAdminUpdate(MySQLContainer mysql, String sql) throws SQLException {
+    try (Connection writer =
+            DriverManager.getConnection(
+                mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+        Statement stmt = writer.createStatement()) {
+      stmt.execute(sql);
+    }
+  }
+
+  private static void drainUntil(
+      DbLogApplication<?> app, BooleanSupplier condition, Duration timeout) throws Exception {
+    long deadline = System.nanoTime() + timeout.toNanos();
+    while (System.nanoTime() < deadline) {
+      app.drainStreaming(Duration.ofMillis(100));
+      if (condition.getAsBoolean()) {
+        return;
+      }
+      Thread.sleep(50L);
+    }
+    throw new AssertionError("Timed out waiting for expected MySQL live streaming events");
+  }
+
+  @FunctionalInterface
+  private interface ChunkHook {
+    void afterChunkRead(TableSchema schema, Optional<Chunk> chunk) throws SQLException;
+  }
+
+  private static SourceAdapter wrapChunkReaderHook(MySqlSourceAdapter delegate, ChunkHook hook) {
+    return new SourceAdapter() {
+      @Override
+      public String key() {
+        return delegate.key();
+      }
+
+      @Override
+      public String displayName() {
+        return delegate.displayName();
+      }
+
+      @Override
+      public SourceDialect dialect() {
+        return delegate.dialect();
+      }
+
+      @Override
+      public void validateSourceConfig(RelationalSourceConfig config) {
+        delegate.validateSourceConfig(config);
+      }
+
+      @Override
+      public SourcePreflight preflight() {
+        return delegate.preflight();
+      }
+
+      @Override
+      public List<TableSchema> inspectSchemas(RelationalSourceConfig config) {
+        return delegate.inspectSchemas(config);
+      }
+
+      @Override
+      public SourceConnections openConnections(RelationalSourceConfig config) {
+        return delegate.openConnections(config);
+      }
+
+      @Override
+      public OpenedSourceRuntime<? extends SourceTransaction<?>> openRuntime(
+          RelationalSourceConfig config,
+          RuntimeStateStore stateStore,
+          List<TableSchema> contractSchemas) {
+        return openRuntime(config, stateStore, contractSchemas, NoopTap.INSTANCE);
+      }
+
+      @Override
+      public OpenedSourceRuntime<? extends SourceTransaction<?>> openRuntime(
+          RelationalSourceConfig config,
+          RuntimeStateStore stateStore,
+          List<TableSchema> contractSchemas,
+          Tap tap) {
+        SourceChunkReader reader = delegate.chunkReader();
+        SourceChunkReader wrappedReader =
+            new SourceChunkReader() {
+              @Override
+              public Optional<PrimaryKeyTuple> tableScanUpperBoundPrimaryKeyTuple(
+                  Connection connection, TableSchema schema) throws SQLException {
+                return reader.tableScanUpperBoundPrimaryKeyTuple(connection, schema);
+              }
+
+              @Override
+              public Optional<Chunk> nextTableChunk(
+                  Connection connection,
+                  String jobId,
+                  TableSchema schema,
+                  PrimaryKeyTuple startAfterPrimaryKey,
+                  PrimaryKeyTuple stopAtPrimaryKey,
+                  int chunkSize)
+                  throws SQLException {
+                Optional<Chunk> chunk =
+                    reader.nextTableChunk(
+                        connection, jobId, schema, startAfterPrimaryKey, stopAtPrimaryKey, chunkSize);
+                hook.afterChunkRead(schema, chunk);
+                return chunk;
+              }
+
+              @Override
+              public Optional<Chunk> targetedPrimaryKeyTuples(
+                  Connection connection,
+                  String jobId,
+                  TableSchema schema,
+                  List<PrimaryKeyTuple> requestedPrimaryKeys)
+                  throws SQLException {
+                return reader.targetedPrimaryKeyTuples(
+                    connection, jobId, schema, requestedPrimaryKeys);
+              }
+            };
+        return delegate.openRuntime(
+            config,
+            stateStore,
+            contractSchemas,
+            delegate.openConnections(config),
+            wrappedReader,
+            tap);
+      }
+    };
+  }
 }

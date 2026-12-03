@@ -63,57 +63,92 @@ fn main() -> io::Result<()> {
             rows[0],
         );
 
-        render_variant(f, rows[1], "CURRENT — two rows (seq 9 = cdc, seq 10 = chunk-drop)", |rows_out| {
-            rows_out.push(build_row(
-                "  9", "t+0.021", "binlog.000042:1152", ("cdc", YEL), ("UPD", YEL),
-                "app.orders pk=1002", "",
-                WHITE,
-            ));
-            rows_out.push(build_row(
-                " 10", "t+0.022", "binlog.000042:1152", ("chunk-drop", YEL), ("DROP", YEL),
-                "chunk 42 · pk=1002", "UPD",
-                WHITE,
-            ));
+        render_variant(f, rows[1], "CURRENT -- two rows (seq 9 = cdc, seq 10 = chunk-drop)", |rows_out| {
+            rows_out.push(build_row(PreviewRow {
+                seq: "  9",
+                t: "t+0.021",
+                lsn: "binlog.000042:1152",
+                kind: ("cdc", YEL),
+                op: ("UPD", YEL),
+                table_pk: "app.orders pk=1002",
+                note: "",
+                row_fg: WHITE,
+            }));
+            rows_out.push(build_row(PreviewRow {
+                seq: " 10",
+                t: "t+0.022",
+                lsn: "binlog.000042:1152",
+                kind: ("chunk-drop", YEL),
+                op: ("DROP", YEL),
+                table_pk: "chunk 42 · pk=1002",
+                note: "UPD",
+                row_fg: WHITE,
+            }));
         });
 
-        render_variant(f, rows[3], "A1 — one row, kind=`excluded`, narrative note (seq shows the cdc's)", |rows_out| {
-            rows_out.push(build_row(
-                "  9", "t+0.021", "binlog.000042:1152", ("excluded", YEL), ("UPD", YEL),
-                "app.orders pk=1002", "evicted from chunk 42 buffer",
-                WHITE,
-            ));
+        render_variant(f, rows[3], "A1 -- one row, kind=`excluded`, narrative note (seq shows the cdc's)", |rows_out| {
+            rows_out.push(build_row(PreviewRow {
+                seq: "  9",
+                t: "t+0.021",
+                lsn: "binlog.000042:1152",
+                kind: ("excluded", YEL),
+                op: ("UPD", YEL),
+                table_pk: "app.orders pk=1002",
+                note: "evicted from chunk 42 buffer",
+                row_fg: WHITE,
+            }));
         });
 
-        render_variant(f, rows[5], "A2 — one row, kind=`excluded`, terser note (chunk id in table col)", |rows_out| {
-            rows_out.push(build_row(
-                "  9", "t+0.021", "binlog.000042:1152", ("excluded", YEL), ("UPD", YEL),
-                "app.orders pk=1002 · chunk 42", "LOG won",
-                WHITE,
-            ));
+        render_variant(f, rows[5], "A2 -- one row, kind=`excluded`, terser note (chunk id in table col)", |rows_out| {
+            rows_out.push(build_row(PreviewRow {
+                seq: "  9",
+                t: "t+0.021",
+                lsn: "binlog.000042:1152",
+                kind: ("excluded", YEL),
+                op: ("UPD", YEL),
+                table_pk: "app.orders pk=1002 · chunk 42",
+                note: "LOG won",
+                row_fg: WHITE,
+            }));
         });
 
-        render_variant(f, rows[7], "B1 — one row, kind stays `cdc`, YEL tint + evicted note", |rows_out| {
-            rows_out.push(build_row(
-                "  9", "t+0.021", "binlog.000042:1152", ("cdc", YEL), ("UPD", YEL),
-                "app.orders pk=1002", "evicted from chunk 42 buffer",
-                YEL,
-            ));
+        render_variant(f, rows[7], "B1 -- one row, kind stays `cdc`, YEL tint + evicted note", |rows_out| {
+            rows_out.push(build_row(PreviewRow {
+                seq: "  9",
+                t: "t+0.021",
+                lsn: "binlog.000042:1152",
+                kind: ("cdc", YEL),
+                op: ("UPD", YEL),
+                table_pk: "app.orders pk=1002",
+                note: "evicted from chunk 42 buffer",
+                row_fg: YEL,
+            }));
         });
 
-        render_variant(f, rows[9], "B2 — one row, kind=`cdc`, short note", |rows_out| {
-            rows_out.push(build_row(
-                "  9", "t+0.021", "binlog.000042:1152", ("cdc", YEL), ("UPD", YEL),
-                "app.orders pk=1002", "→ chunk 42 evict",
-                YEL,
-            ));
+        render_variant(f, rows[9], "B2 -- one row, kind=`cdc`, short note", |rows_out| {
+            rows_out.push(build_row(PreviewRow {
+                seq: "  9",
+                t: "t+0.021",
+                lsn: "binlog.000042:1152",
+                kind: ("cdc", YEL),
+                op: ("UPD", YEL),
+                table_pk: "app.orders pk=1002",
+                note: "-> chunk 42 evict",
+                row_fg: YEL,
+            }));
         });
 
-        render_variant(f, rows[11], "D — one row, compound kind `log-wins` (outcome-first)", |rows_out| {
-            rows_out.push(build_row(
-                "  9", "t+0.021", "binlog.000042:1152", ("log-wins", YEL), ("UPD", YEL),
-                "app.orders pk=1002", "vs chunk 42 SELECT refresh",
-                WHITE,
-            ));
+        render_variant(f, rows[11], "D -- one row, compound kind `log-wins` (outcome-first)", |rows_out| {
+            rows_out.push(build_row(PreviewRow {
+                seq: "  9",
+                t: "t+0.021",
+                lsn: "binlog.000042:1152",
+                kind: ("log-wins", YEL),
+                op: ("UPD", YEL),
+                table_pk: "app.orders pk=1002",
+                note: "vs chunk 42 SELECT refresh",
+                row_fg: WHITE,
+            }));
         });
     })?;
 
@@ -168,25 +203,30 @@ where
     f.render_widget(table, inner);
 }
 
-fn build_row(
-    seq: &str,
-    t: &str,
-    lsn: &str,
-    kind: (&str, Color),
-    op: (&str, Color),
-    table_pk: &str,
-    note: &str,
+struct PreviewRow<'a> {
+    seq: &'a str,
+    t: &'a str,
+    lsn: &'a str,
+    kind: (&'a str, Color),
+    op: (&'a str, Color),
+    table_pk: &'a str,
+    note: &'a str,
     row_fg: Color,
-) -> Row<'static> {
-    let (kind_text, kind_color) = kind;
-    let (op_text, op_color) = op;
+}
+
+fn build_row(row: PreviewRow<'_>) -> Row<'static> {
+    let (kind_text, kind_color) = row.kind;
+    let (op_text, op_color) = row.op;
     Row::new(vec![
-        Cell::from(Span::styled(format!(" {}", seq), body().fg(BDIM))),
-        Cell::from(Span::styled(format!(" {}", t), body().fg(WHITE))),
-        Cell::from(Span::styled(lsn.to_string(), body().fg(BDIM))),
-        Cell::from(Span::styled(kind_text.to_string(), body().fg(kind_color).add_modifier(Modifier::BOLD))),
+        Cell::from(Span::styled(format!(" {}", row.seq), body().fg(BDIM))),
+        Cell::from(Span::styled(format!(" {}", row.t), body().fg(WHITE))),
+        Cell::from(Span::styled(row.lsn.to_string(), body().fg(BDIM))),
+        Cell::from(Span::styled(
+            kind_text.to_string(),
+            body().fg(kind_color).add_modifier(Modifier::BOLD),
+        )),
         Cell::from(Span::styled(op_text.to_string(), body().fg(op_color))),
-        Cell::from(Span::styled(table_pk.to_string(), body().fg(row_fg))),
-        Cell::from(Span::styled(note.to_string(), body().fg(kind_color))),
+        Cell::from(Span::styled(row.table_pk.to_string(), body().fg(row.row_fg))),
+        Cell::from(Span::styled(row.note.to_string(), body().fg(kind_color))),
     ])
 }

@@ -6,8 +6,10 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 
 /** Decoder for the narrow PostgreSQL {@code pgoutput} protocol-1 message subset. */
 public final class PostgresPgoutputDecoder {
@@ -182,13 +184,15 @@ public final class PostgresPgoutputDecoder {
   private static TupleData readTupleData(ByteBuffer message) {
     int columnCount = Short.toUnsignedInt(message.getShort());
     List<String> values = new ArrayList<>(columnCount);
+    BitSet unchangedToastColumns = new BitSet();
     for (int index = 0; index < columnCount; index++) {
       switch (readTag(message)) {
         case 'n' -> values.add(null);
         case 't' -> values.add(readStringBytes(message.getInt(), message));
-        case 'u' ->
-            throw new IllegalStateException(
-                "pgoutput unchanged TOAST values are not supported in the current narrow slice");
+        case 'u' -> {
+          values.add(null);
+          unchangedToastColumns.set(index);
+        }
         case 'b' ->
             throw new IllegalStateException(
                 "pgoutput binary tuple values are not supported; binary mode must remain disabled");
@@ -196,7 +200,7 @@ public final class PostgresPgoutputDecoder {
             throw new IllegalStateException("pgoutput tuple contained an unknown value marker");
       }
     }
-    return new TupleData(Collections.unmodifiableList(new ArrayList<>(values)));
+    return new TupleData(values, unchangedToastColumns);
   }
 
   private static PostgresLsn readLsn(ByteBuffer message) {
@@ -328,5 +332,28 @@ public final class PostgresPgoutputDecoder {
       String gid)
       implements DecodedMessage {}
 
-  public record TupleData(List<String> values) {}
+  public record TupleData(List<String> values, BitSet unchangedToastColumns) {
+    public TupleData {
+      values = Collections.unmodifiableList(new ArrayList<>(Objects.requireNonNull(values, "values")));
+      unchangedToastColumns =
+          unchangedToastColumns == null ? new BitSet() : (BitSet) unchangedToastColumns.clone();
+    }
+
+    public TupleData(List<String> values) {
+      this(values, new BitSet());
+    }
+
+    public boolean isUnchangedToast(int index) {
+      return unchangedToastColumns.get(index);
+    }
+
+    public boolean hasUnchangedToast() {
+      return !unchangedToastColumns.isEmpty();
+    }
+
+    @Override
+    public BitSet unchangedToastColumns() {
+      return (BitSet) unchangedToastColumns.clone();
+    }
+  }
 }

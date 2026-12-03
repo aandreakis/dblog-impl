@@ -3,10 +3,19 @@ package io.github.aandreakis.dblog.runtime.sql;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.slf4j.LoggerFactory;
 
 class BoundedSourceEventQueueTests {
   @Test
@@ -222,6 +231,225 @@ class BoundedSourceEventQueueTests {
     assertThat(queue.enqueue("late")).isFalse();
     long enqueueElapsedMillis = java.time.Duration.ofNanos(System.nanoTime() - enqueueStart).toMillis();
     assertThat(enqueueElapsedMillis).isLessThan(100L);
+  }
+
+  @Test
+  @Timeout(value = 15, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void neverReportsNegativeDepthUnderConcurrentEnqueueAndPoll() throws Exception {
+    int capacity = 4;
+    int totalItems = 100_000;
+    BoundedSourceEventQueue<Integer> queue = new BoundedSourceEventQueue<>("mysql-depth", capacity);
+    AtomicBoolean done = new AtomicBoolean(false);
+    AtomicInteger minDepth = new AtomicInteger(Integer.MAX_VALUE);
+    AtomicInteger minSnapshotDepth = new AtomicInteger(Integer.MAX_VALUE);
+    AtomicInteger maxObservedDepth = new AtomicInteger(0);
+    AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+
+    Thread producer =
+        new Thread(
+            () -> {
+              try {
+                for (int i = 0; i < totalItems; i++) {
+                  if (!queue.enqueue(i)) {
+                    break;
+                  }
+                }
+              } catch (Throwable failure) {
+                workerFailure.compareAndSet(null, failure);
+              } finally {
+                done.set(true);
+              }
+            },
+            "queue-depth-producer");
+
+    Thread observer =
+        new Thread(
+            () -> {
+              try {
+                while (!done.get() || queue.depth() > 0) {
+                  int d = queue.depth();
+                  minDepth.accumulateAndGet(d, Math::min);
+                  maxObservedDepth.accumulateAndGet(d, Math::max);
+                  int sd = queue.snapshot().queueDepth();
+                  minSnapshotDepth.accumulateAndGet(sd, Math::min);
+                }
+              } catch (Throwable failure) {
+                workerFailure.compareAndSet(null, failure);
+              }
+            },
+            "queue-depth-observer");
+
+    producer.start();
+    observer.start();
+
+    int consumed = 0;
+    while (consumed < totalItems) {
+      if (queue.pollNow().isPresent()) {
+        consumed++;
+      }
+      int d = queue.depth();
+      minDepth.accumulateAndGet(d, Math::min);
+      maxObservedDepth.accumulateAndGet(d, Math::max);
+    }
+
+    producer.join(5000);
+    observer.join(5000);
+    assertThat(workerFailure.get()).isNull();
+    assertThat(minDepth.get()).as("queue.depth() must never go negative").isGreaterThanOrEqualTo(0);
+    assertThat(minSnapshotDepth.get())
+        .as("snapshot().queueDepth() must never go negative")
+        .isGreaterThanOrEqualTo(0);
+    assertThat(maxObservedDepth.get()).isLessThanOrEqualTo(capacity);
+    assertThat(queue.depth()).isZero();
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void rateLimitsBackpressureWarnAndInfoLogsDuringRapidOscillations() throws Exception {
+    Logger logger =
+        (Logger)
+            LoggerFactory.getLogger(
+                "io.github.aandreakis.dblog.runtime.mysql-ratelimit.sourceflow");
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    Level previousLevel = logger.getLevel();
+    logger.setLevel(Level.INFO);
+    logger.addAppender(appender);
+    try {
+      BoundedSourceEventQueue<String> queue = new BoundedSourceEventQueue<>("mysql-ratelimit", 1);
+      int cycles = 5;
+      for (int cycle = 0; cycle < cycles; cycle++) {
+        assertThat(queue.enqueue("seed-" + cycle)).isTrue();
+        CountDownLatch producerFinished = new CountDownLatch(1);
+        String nextItem = "blocked-" + cycle;
+        Thread producer =
+            Thread.ofVirtual()
+                .unstarted(
+                    () -> {
+                      try {
+                        queue.enqueue(nextItem);
+                      } finally {
+                        producerFinished.countDown();
+                      }
+                    });
+        producer.start();
+        awaitPaused(queue);
+        assertThat(queue.pollNow()).contains("seed-" + cycle);
+        producerFinished.await();
+        assertThat(queue.pollNow()).contains(nextItem);
+        awaitResumed(queue);
+      }
+
+      assertThat(queue.snapshot().totalPauseCount()).isEqualTo(cycles);
+      long warnCount =
+          appender.list.stream().filter(event -> event.getLevel() == Level.WARN).count();
+      long infoCount =
+          appender.list.stream().filter(event -> event.getLevel() == Level.INFO).count();
+      assertThat(warnCount)
+          .as("rapid backpressure pauses within the rate-limit window must emit only 1 WARN log")
+          .isEqualTo(1L);
+      assertThat(infoCount)
+          .as("rapid backpressure resumes within the rate-limit window must emit only 1 INFO log")
+          .isEqualTo(1L);
+    } finally {
+      logger.detachAppender(appender);
+      logger.setLevel(previousLevel);
+      appender.stop();
+    }
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void logsAgainWithSuppressedCountAfterBackpressureLogIntervalElapses() throws Exception {
+    Logger logger =
+        (Logger)
+            LoggerFactory.getLogger(
+                "io.github.aandreakis.dblog.runtime.mysql-ratelimit-clock.sourceflow");
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    Level previousLevel = logger.getLevel();
+    logger.setLevel(Level.INFO);
+    logger.addAppender(appender);
+    try {
+      java.util.concurrent.atomic.AtomicLong nowNanos = new java.util.concurrent.atomic.AtomicLong(0L);
+      BoundedSourceEventQueue<String> queue =
+          new BoundedSourceEventQueue<>(
+              "mysql-ratelimit-clock", 1, Duration.ofSeconds(10), nowNanos::get);
+
+      for (int cycle = 0; cycle < 3; cycle++) {
+        if (cycle == 2) {
+          nowNanos.addAndGet(Duration.ofSeconds(10).toNanos());
+        }
+        assertThat(queue.enqueue("seed-" + cycle)).isTrue();
+        CountDownLatch producerFinished = new CountDownLatch(1);
+        String nextItem = "blocked-" + cycle;
+        Thread producer =
+            Thread.ofVirtual()
+                .unstarted(
+                    () -> {
+                      try {
+                        queue.enqueue(nextItem);
+                      } finally {
+                        producerFinished.countDown();
+                      }
+                    });
+        producer.start();
+        awaitPaused(queue);
+        assertThat(queue.pollNow()).contains("seed-" + cycle);
+        producerFinished.await();
+        assertThat(queue.pollNow()).contains(nextItem);
+        awaitResumed(queue);
+      }
+
+      List<ILoggingEvent> warns =
+          appender.list.stream().filter(event -> event.getLevel() == Level.WARN).toList();
+      List<ILoggingEvent> infos =
+          appender.list.stream().filter(event -> event.getLevel() == Level.INFO).toList();
+      assertThat(warns).hasSize(2);
+      assertThat(warns.get(1).getFormattedMessage()).contains("suppressedPauseLogs=1");
+      assertThat(infos).hasSize(2);
+      assertThat(infos.get(1).getFormattedMessage()).contains("suppressedResumeLogs=1");
+    } finally {
+      logger.detachAppender(appender);
+      logger.setLevel(previousLevel);
+      appender.stop();
+    }
+  }
+
+  @Test
+  @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+  void clearsBlockedProducerAndBackpressureWhenBlockedEnqueueIsInterrupted() throws Exception {
+    BoundedSourceEventQueue<String> queue = new BoundedSourceEventQueue<>("mysql-interrupt", 1);
+    assertThat(queue.enqueue("first")).isTrue();
+
+    AtomicReference<Throwable> producerFailure = new AtomicReference<>();
+    CountDownLatch producerFinished = new CountDownLatch(1);
+    Thread producer =
+        new Thread(
+            () -> {
+              try {
+                queue.enqueue("second-blocked");
+              } catch (Throwable failure) {
+                producerFailure.set(failure);
+              } finally {
+                producerFinished.countDown();
+              }
+            },
+            "queue-interrupt-producer");
+    producer.start();
+    awaitPaused(queue);
+
+    producer.interrupt();
+    assertThat(producerFinished.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+    assertThat(producerFailure.get())
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Interrupted");
+
+    assertThat(queue.pollNow()).contains("first");
+    assertThat(queue.depth()).isZero();
+    assertThat(queue.snapshot().sourceFetchPaused())
+        .as("interrupting a blocked producer must not leak blockedProducers or latch backpressure")
+        .isFalse();
   }
 
   private static void awaitPaused(BoundedSourceEventQueue<?> queue) throws Exception {

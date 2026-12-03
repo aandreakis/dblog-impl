@@ -56,6 +56,9 @@ public final class NoopTap implements Tap {
       String requestId, Chunk chunk, List<ChangeEvent> emittedEvents, SourcePosition hwLsn) {}
 
   @Override
+  public void onChunkAborted() {}
+
+  @Override
   public void onCheckpointAdvanced(SourcePosition position, int bufferedEvents, String reason) {}
 
   @Override

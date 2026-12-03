@@ -4,9 +4,11 @@ import io.github.aandreakis.dblog.DbLogRuntimeException;
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
 import io.github.aandreakis.dblog.core.model.OperationType;
+import io.github.aandreakis.dblog.core.model.PrimaryKeyHash;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
 import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
+import io.github.aandreakis.dblog.core.schema.PrimaryKeyValue;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
 import io.github.aandreakis.dblog.sink.api.SinkSchemaValidator;
@@ -26,12 +28,14 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -250,7 +254,7 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
   }
 
   private void executeBatch(Connection connection, StatementKey key, List<PlannedStatement> plans) {
-    List<PlannedStatement> batchPlans = dedupeByPrimaryKeyKeepingLast(key, plans);
+    List<List<PlannedStatement>> batches = splitIntoOrderPreservingUniqueKeyBatches(key, plans);
     try {
       PreparedStatementCreatorFactory factory =
           statementFactoryCache.computeIfAbsent(
@@ -259,11 +263,13 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
           factory.newPreparedStatementCreator(List.of()),
           (PreparedStatementCallback<Void>)
               statement -> {
-                for (PlannedStatement plan : batchPlans) {
-                  bindValues(statement, plan);
-                  statement.addBatch();
+                for (List<PlannedStatement> batchPlans : batches) {
+                  for (PlannedStatement plan : batchPlans) {
+                    bindValues(statement, plan);
+                    statement.addBatch();
+                  }
+                  statement.executeBatch();
                 }
-                statement.executeBatch();
                 return null;
               });
     } catch (DataAccessException ex) {
@@ -273,39 +279,105 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
   }
 
   /**
-   * Collapses plans that share a primary key within the same batch, keeping the last
-   * event for each PK. This is required because a single sink batch can legitimately
-   * contain multiple events for the same PK (e.g. a binlog INSERT and a SELECT-origin
-   * refresh row from the active chunk), and Postgres 15+ rejects an
-   * {@code INSERT ... ON CONFLICT DO UPDATE} where the same conflict target row would
-   * be affected twice. The at-least-once delivery contract with last-write-wins
-   * semantics makes collapsing safe: only the final event per PK is observable
-   * downstream anyway.
+   * Preserves exact source causal ordering while guaranteeing no single JDBC batch affects the
+   * same primary key twice (which PostgreSQL 15+ rejects in {@code INSERT ... ON CONFLICT DO
+   * UPDATE}). Consecutive plans with the same canonical primary key collapse to the last event in
+   * place. Whenever an already-seen primary key reoccurs after an intervening distinct key, the
+   * current batch is closed and a new batch is started so self-referencing foreign keys and
+   * secondary unique constraints never observe reordered writes.
    */
-  private static List<PlannedStatement> dedupeByPrimaryKeyKeepingLast(
+  private static List<List<PlannedStatement>> splitIntoOrderPreservingUniqueKeyBatches(
       StatementKey key, List<PlannedStatement> plans) {
     if (plans.size() <= 1) {
-      return plans;
+      return List.of(plans);
     }
-    LinkedHashMap<ImmutableRowImage, PlannedStatement> byPrimaryKey =
-        new LinkedHashMap<>(plans.size());
+    List<List<PlannedStatement>> batches = new ArrayList<>();
+    List<PlannedStatement> currentBatch = new ArrayList<>();
+    Set<PrimaryKeyHash> seenInBatch = new HashSet<>();
+    PrimaryKeyHash lastKeyHash = null;
+    int collapsedCount = 0;
+
     for (PlannedStatement plan : plans) {
-      byPrimaryKey.put(plan.event().primaryKey(), plan);
+      PrimaryKeyHash primaryKeyHash = canonicalPrimaryKeyHash(plan);
+      if (primaryKeyHash.equals(lastKeyHash)) {
+        currentBatch.set(currentBatch.size() - 1, plan);
+        collapsedCount++;
+        continue;
+      }
+      if (seenInBatch.contains(primaryKeyHash)) {
+        batches.add(currentBatch);
+        currentBatch = new ArrayList<>();
+        seenInBatch = new HashSet<>();
+      }
+      currentBatch.add(plan);
+      seenInBatch.add(primaryKeyHash);
+      lastKeyHash = primaryKeyHash;
     }
-    if (byPrimaryKey.size() == plans.size()) {
-      return plans;
+    if (!currentBatch.isEmpty()) {
+      batches.add(currentBatch);
     }
-    if (BATCH_PK_DEDUP_WARNED.compareAndSet(false, true)) {
+    if (collapsedCount > 0 && BATCH_PK_DEDUP_WARNED.compareAndSet(false, true)) {
       log.warn(
-          "JDBC apply sink collapsed {} duplicate primary-key events down to {} rows in one"
-              + " batch for table {}. This is expected during the watermark window when a"
-              + " binlog event and a dump SELECT refresh row both target the same PK: the"
-              + " sink keeps the last event for each PK (last-write-wins per spec §14).",
-          plans.size() - byPrimaryKey.size(),
-          byPrimaryKey.size(),
+          "JDBC apply sink collapsed {} consecutive duplicate primary-key events in one batch"
+              + " for table {} (keeping the last event per consecutive key)",
+          collapsedCount,
           key.tableId().displayName());
     }
-    return new ArrayList<>(byPrimaryKey.values());
+    return batches;
+  }
+
+  private static PrimaryKeyHash canonicalPrimaryKeyHash(PlannedStatement plan) {
+    List<CompiledBinding> bindings = plan.compiledPlan().bindings();
+    int primaryKeyCount = 0;
+    for (CompiledBinding binding : bindings) {
+      if (binding.source() == BindingSource.PRIMARY_KEY) {
+        primaryKeyCount++;
+      }
+    }
+    Object[] normalizedValues = new Object[primaryKeyCount];
+    int primaryKeyIndex = 0;
+    for (int index = 0; index < bindings.size(); index++) {
+      CompiledBinding binding = bindings.get(index);
+      if (binding.source() != BindingSource.PRIMARY_KEY) {
+        continue;
+      }
+      normalizedValues[primaryKeyIndex++] =
+          canonicalPrimaryKeyValue(binding.targetColumn(), plan.values().get(index));
+    }
+    return PrimaryKeyHash.wrapSharedArray(normalizedValues);
+  }
+
+  private static Object canonicalPrimaryKeyValue(
+      JdbcApplyTargetSchemaInspector.TargetColumnMetadata targetColumn, Object rawValue) {
+    if (rawValue == null) {
+      return null;
+    }
+    if (PrimaryKeyValue.isSupportedPrimaryKeyType(targetColumn.neutralType())) {
+      try {
+        Object coerced = TargetValueCoercions.coerce(rawValue, targetColumn);
+        if (coerced == null) {
+          return null;
+        }
+        return PrimaryKeyValue.normalizedValueFor(targetColumn.coercionDefinition(), coerced);
+      } catch (RuntimeException ignored) {
+        // Defer coercion failures to bindValue so TargetApplyContractException semantics hold.
+        return canonicalFallbackPrimaryKeyValue(rawValue);
+      }
+    }
+    return canonicalFallbackPrimaryKeyValue(rawValue);
+  }
+
+  private static Object canonicalFallbackPrimaryKeyValue(Object rawValue) {
+    if (rawValue instanceof BigDecimal decimal) {
+      return decimal.stripTrailingZeros();
+    }
+    if (rawValue instanceof Byte
+        || rawValue instanceof Short
+        || rawValue instanceof Integer
+        || rawValue instanceof Long) {
+      return BigInteger.valueOf(((Number) rawValue).longValue());
+    }
+    return rawValue;
   }
 
   private PlannedStatement plan(Connection connection, ChangeEvent event) {
@@ -327,7 +399,8 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
     ImmutableRowImage primaryKeyImage = event.primaryKey();
     ImmutableRowImage afterRowImage = requireAfterRowImage(event);
     List<String> primaryKeyColumns = orderedPrimaryKeyColumns(primaryKeyImage);
-    List<String> nonPrimaryColumns = nonPrimaryUpsertColumns(event, primaryKeyImage, afterRowImage);
+    List<String> nonPrimaryColumns =
+        nonPrimaryUpsertColumns(event, targetSchema, primaryKeyImage, afterRowImage);
     CompiledStatementPlan compiledPlan =
         compiledUpsertPlan(targetTableId, targetSchema, primaryKeyColumns, nonPrimaryColumns);
     return new PlannedStatement(
@@ -404,25 +477,33 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
                               column,
                               targetSchema.requireColumn(column)))
                   .toList();
+          List<String> valueExpressions =
+              bindings.stream().map(binding -> valueExpression(binding.targetColumn())).toList();
           StatementKey statementKey =
               new StatementKey(
                   key.tableId(),
                   key.kind(),
                   key.primaryKeyColumns(),
-                  dialect.deleteSql(key.tableId(), key.primaryKeyColumns()));
+                  dialect.deleteSql(key.tableId(), key.primaryKeyColumns(), valueExpressions));
           return new CompiledStatementPlan(statementKey, bindings);
         });
   }
 
   private static List<String> nonPrimaryUpsertColumns(
-      ChangeEvent event, ImmutableRowImage primaryKeyImage, ImmutableRowImage afterRowImage) {
+      ChangeEvent event,
+      JdbcApplyTargetSchemaInspector.TargetTableMetadata targetSchema,
+      ImmutableRowImage primaryKeyImage,
+      ImmutableRowImage afterRowImage) {
     ArrayList<String> nonPrimaryColumns = new ArrayList<>(afterRowImage.columnNames().size());
     for (int index = 0; index < afterRowImage.columnNames().size(); index++) {
       String columnName = afterRowImage.columnNames().get(index);
       int primaryKeyIndex = primaryKeyImage.indexOf(columnName);
       if (primaryKeyIndex >= 0) {
-        if (!Objects.deepEquals(
-            primaryKeyImage.valueAt(primaryKeyIndex), afterRowImage.valueAt(index))) {
+        if (!primaryKeyColumnValuesEqual(
+            targetSchema,
+            columnName,
+            primaryKeyImage.valueAt(primaryKeyIndex),
+            afterRowImage.valueAt(index))) {
           throw new IllegalStateException(
               "Event afterRow primary key does not match event.primaryKey for "
                   + event.tableId().displayName());
@@ -432,6 +513,25 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
       nonPrimaryColumns.add(columnName);
     }
     return List.copyOf(nonPrimaryColumns);
+  }
+
+  private static boolean primaryKeyColumnValuesEqual(
+      JdbcApplyTargetSchemaInspector.TargetTableMetadata targetSchema,
+      String columnName,
+      Object primaryKeyValue,
+      Object afterRowValue) {
+    if (Objects.deepEquals(primaryKeyValue, afterRowValue)) {
+      return true;
+    }
+    if (primaryKeyValue == null || afterRowValue == null) {
+      return false;
+    }
+    JdbcApplyTargetSchemaInspector.TargetColumnMetadata targetColumn =
+        targetSchema.requireColumn(columnName);
+    Object canonicalPk = canonicalPrimaryKeyValue(targetColumn, primaryKeyValue);
+    Object canonicalAfter = canonicalPrimaryKeyValue(targetColumn, afterRowValue);
+    return PrimaryKeyHash.of(new Object[] {canonicalPk})
+        .equals(PrimaryKeyHash.of(new Object[] {canonicalAfter}));
   }
 
   private static List<String> orderedPrimaryKeyColumns(ImmutableRowImage primaryKeyImage) {

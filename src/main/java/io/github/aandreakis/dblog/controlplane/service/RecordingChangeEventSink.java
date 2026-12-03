@@ -27,7 +27,11 @@ public final class RecordingChangeEventSink
   @Override
   public void appendEvents(ChangeEventBatchContext context, List<ChangeEvent> events) {
     Objects.requireNonNull(context, "context");
-    delegate.appendEvents(events);
+    if (delegate instanceof ContextualChangeEventSink contextual) {
+      contextual.appendEvents(context, events);
+    } else {
+      delegate.appendEvents(events);
+    }
     eventStore.record(context.stageLabel(), events);
   }
 

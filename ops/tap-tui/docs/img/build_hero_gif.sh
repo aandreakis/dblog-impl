@@ -14,7 +14,7 @@
 #      frame deltas.
 #   4. gifsicle -O3 lossless final pass (typically shaves 5-20%).
 #
-# Defaults: W=1200, PAD=16. Override per invocation, e.g.:
+# Defaults: W=1200, PAD=20. Override per invocation, e.g.:
 #   W=900 PAD=0 ./build_hero_gif.sh   # bare un-framed walkthrough variant
 #
 # Re-record hero.webm first with `vhs hero.tape` if the TUI changed.
@@ -33,8 +33,10 @@ if [[ ! -f hero.webm ]]; then
   exit 1
 fi
 
-PALETTE="$(mktemp -t hero-palette.XXXXXX).png"
-trap 'rm -f "$PALETTE"' EXIT
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_DIR="$(mktemp -d "${TMP_BASE%/}/hero-palette.XXXXXX")"
+PALETTE="${TMP_DIR}/palette.png"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 ffmpeg -y -loglevel error -i hero.webm -vf \
   "scale=${W}:-2:flags=lanczos+accurate_rnd+full_chroma_int,pad=iw+${PADDED}:ih+${PADDED}:${PAD}:${PAD}:color=0xf6f8fa,palettegen=stats_mode=diff:max_colors=64" \

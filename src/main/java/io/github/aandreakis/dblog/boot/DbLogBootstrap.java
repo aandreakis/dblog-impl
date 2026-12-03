@@ -7,6 +7,14 @@ import io.github.aandreakis.dblog.verification.scenario.ScenarioHarness;
 import java.time.Duration;
 import java.util.Objects;
 
+/**
+ * Legacy/internal mode-routing abstraction retained for unit and integration test harnesses
+ * ({@code DbLogBootstrapTests}, {@code DbLogBootstrapModeIT}).
+ *
+ * <p>The production Spring Boot runtime path routes through {@link SpringBootPrimaryRunner},
+ * {@link NextPrimaryApplication}, {@link NextPrimaryLaunchPlanner},
+ * {@link NextPrimaryRuntimeSupport}, and {@code DbLogApplication}.
+ */
 public final class DbLogBootstrap {
   private final SourceAdapterRegistry adapterRegistry;
 

@@ -11,6 +11,8 @@ import io.github.aandreakis.dblog.core.model.WatermarkToken;
 import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.tap.Tap;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,8 +51,10 @@ import java.util.Objects;
  *       change the chunk read saw committed before the high watermark, so its event is emitted
  *       no later than the high watermark (before the pause position, or in this window in log
  *       order); the key's last emitted state at the high watermark is therefore at least as new
- *       as the selected row. A collision suppresses at most one {@code SELECT}-origin refresh
- *       row. Changes for other tables never suppress chunk rows.
+ *       as the selected row. For a primary-key-mutating {@code UPDATE} whose {@code beforeRow} or
+ *       {@code afterRow} carries a key distinct from {@code event.primaryKey()}, both keys are
+ *       evicted so neither the old nor the new stale snapshot row can be resurrected at the high
+ *       watermark. Changes for other tables never suppress chunk rows.
  *   <li><b>after high</b> — the remaining buffered chunk rows are emitted as {@code UPDATE} events
  *       with {@code captureOrigin=SELECT} at the high watermark, and later events pass through.
  *       If the high watermark has not yet arrived, the chunk remains incomplete and the
@@ -75,8 +79,13 @@ import java.util.Objects;
  *
  * <h2>Memory shape</h2>
  *
- * <p>The reconciler never caches a separate log window. It keeps the remaining chunk rows keyed by
- * {@link PrimaryKeyHash}, two booleans, and the emitted-event list.
+ * <p>The reconciler never caches a separate log window. Under streaming coordination
+ * ({@link ReconciliationSession#applyAndDrain(List)}), a session retains only the remaining chunk
+ * rows keyed by {@link PrimaryKeyHash} (at most {@code chunkSize} entries) and two booleans.
+ * {@code emittedEvents} stays empty. Batch-oriented callers that invoke
+ * {@link ReconciliationSession#apply(List)} or {@link #reconcile(Chunk, WatermarkWindow, List)}
+ * accumulate emitted events in {@code emittedEvents} for inspection via
+ * {@link ReconciliationSession#snapshot()}.
  */
 public final class WindowReconciler {
   private final Tap tap;
@@ -213,9 +222,20 @@ public final class WindowReconciler {
     if (value == null) {
       return false;
     }
-    if (value instanceof Number number) {
-      return number.longValue() == WatermarkMetadata.SINGLETON_ROW_ID
-          && number.doubleValue() == WatermarkMetadata.SINGLETON_ROW_ID;
+    if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+      return ((Number) value).longValue() == WatermarkMetadata.SINGLETON_ROW_ID;
+    }
+    if (value instanceof BigInteger integer) {
+      return integer.equals(BigInteger.valueOf(WatermarkMetadata.SINGLETON_ROW_ID));
+    }
+    if (value instanceof BigDecimal decimal) {
+      return decimal.compareTo(BigDecimal.valueOf(WatermarkMetadata.SINGLETON_ROW_ID)) == 0;
+    }
+    if (value instanceof Float f) {
+      return Float.isFinite(f) && f == WatermarkMetadata.SINGLETON_ROW_ID;
+    }
+    if (value instanceof Double d) {
+      return Double.isFinite(d) && d == WatermarkMetadata.SINGLETON_ROW_ID;
     }
     return Long.toString(WatermarkMetadata.SINGLETON_ROW_ID).equals(String.valueOf(value));
   }
@@ -239,7 +259,7 @@ public final class WindowReconciler {
       this.schema = chunk.schema();
       this.watermarkTableId = WatermarkMetadata.tableIdFor(schema.tableId().databaseName());
       this.remainingSnapshotRows = new LinkedHashMap<>(chunk.rowImagesByPrimaryKeyHashes());
-      this.emittedEvents = new ArrayList<>(chunk.rowImages().size());
+      this.emittedEvents = new ArrayList<>(0);
       this.currentRunId = currentRunId;
       this.tap = Objects.requireNonNull(tap, "tap");
     }
@@ -251,22 +271,31 @@ public final class WindowReconciler {
      */
     public void apply(List<ChangeEvent> logEvents) {
       Objects.requireNonNull(logEvents, "logEvents");
-      for (ChangeEvent event : logEvents) {
-        try {
-          apply(event);
-        } catch (RuntimeException failure) {
-          tap.onError(
-              failure.getClass().getSimpleName(),
-              failure.getMessage() == null ? "" : failure.getMessage(),
-              Map.of(
-                  "table", chunk.schema().tableId().displayName(),
-                  "event_lsn",
-                  event.sourcePosition() == null
-                      ? ""
-                      : event.sourcePosition().displayValue()));
-          throw failure;
-        }
+      if (logEvents.isEmpty()) {
+        return;
       }
+      applyAllInto(logEvents, emittedEvents);
+    }
+
+    /**
+     * Applies one transaction's events in source order and returns only the events emitted by this
+     * call without retaining them in {@code this.emittedEvents}.
+     *
+     * <p>Used by live streaming window coordination so {@code ReconciliationSession} retains only
+     * {@code remainingSnapshotRows} (bounded strictly to {@code chunkSize}).
+     */
+    public List<ChangeEvent> applyAndDrain(List<ChangeEvent> logEvents) {
+      Objects.requireNonNull(logEvents, "logEvents");
+      if (logEvents.isEmpty()) {
+        return List.of();
+      }
+      List<ChangeEvent> batchEmitted = new ArrayList<>(logEvents.size());
+      applyAllInto(logEvents, batchEmitted);
+      return batchEmitted.isEmpty() ? List.of() : List.copyOf(batchEmitted);
+    }
+
+    public boolean lowWatermarkSeen() {
+      return lowSeen;
     }
 
     public boolean chunkCompleted() {
@@ -282,6 +311,25 @@ public final class WindowReconciler {
           List.copyOf(emittedEvents), snapshotRemainingAsMaps(), highSeen);
     }
 
+    private void applyAllInto(List<ChangeEvent> logEvents, List<ChangeEvent> targetList) {
+      for (ChangeEvent event : logEvents) {
+        try {
+          applyInto(event, targetList);
+        } catch (RuntimeException failure) {
+          tap.onError(
+              failure.getClass().getSimpleName(),
+              failure.getMessage() == null ? "" : failure.getMessage(),
+              Map.of(
+                  "table", chunk.schema().tableId().displayName(),
+                  "event_lsn",
+                  event.sourcePosition() == null
+                      ? ""
+                      : event.sourcePosition().displayValue()));
+          throw failure;
+        }
+      }
+    }
+
     private Map<PrimaryKeyTuple, Map<String, Object>> snapshotRemainingAsMaps() {
       Map<PrimaryKeyTuple, Map<String, Object>> ordered = new LinkedHashMap<>(remainingSnapshotRows.size());
       for (ImmutableRowImage image : remainingSnapshotRows.values()) {
@@ -290,7 +338,7 @@ public final class WindowReconciler {
       return Map.copyOf(ordered);
     }
 
-    private void apply(ChangeEvent event) {
+    private void applyInto(ChangeEvent event, List<ChangeEvent> targetList) {
       if (event.tableId().equals(watermarkTableId)
           && event.operationType() != OperationType.WATERMARK) {
         throw new WatermarkSequenceException(
@@ -329,8 +377,8 @@ public final class WindowReconciler {
           highSeen = true;
           tap.onWatermarkReceived(
               Tap.WatermarkLevel.HIGH, new WatermarkToken(token), event.sourcePosition());
-          emitRemainingSelectedRows(chunk, remainingSnapshotRows, emittedEvents, event.sourcePosition());
-          // Once emitted, the rows are represented in `emittedEvents` — dropping them here keeps
+          emitRemainingSelectedRows(chunk, remainingSnapshotRows, targetList, event.sourcePosition());
+          // Once emitted, the rows are represented in `targetList`, so dropping them here keeps
           // `snapshotRemainingAsMaps` cheap when snapshot() is called on a completed session.
           remainingSnapshotRows.clear();
           return;
@@ -348,22 +396,64 @@ public final class WindowReconciler {
                 .formatted(token, chunk.tableName()));
       }
 
+      tap.onCdcEvent(event);
+
       if (highSeen) {
-        emittedEvents.add(event);
+        targetList.add(event);
         return;
       }
 
-      if (event.tableId().equals(schema.tableId())) {
+      if (event.tableId().equals(schema.tableId()) && !remainingSnapshotRows.isEmpty()) {
         PrimaryKeyHash key = event.primaryKeyHash();
         if (key == null) {
           key = schema.primaryKeyHashFor(event.primaryKey());
         }
-        ImmutableRowImage removed = remainingSnapshotRows.remove(key);
-        if (removed != null) {
-          tap.onChunkCollision(schema, removed, event);
+        evictIfPresent(key, event);
+        if (event.operationType() == OperationType.UPDATE && !remainingSnapshotRows.isEmpty()) {
+          evictAlternateRowKeyIfPresent(event.beforeRow(), event.primaryKey(), key, event);
+          evictAlternateRowKeyIfPresent(event.afterRow(), event.primaryKey(), key, event);
         }
       }
-      emittedEvents.add(event);
+      targetList.add(event);
+    }
+
+    private void evictIfPresent(PrimaryKeyHash key, ChangeEvent event) {
+      if (key == null) {
+        return;
+      }
+      ImmutableRowImage removed = remainingSnapshotRows.remove(key);
+      if (removed != null) {
+        tap.onChunkCollision(schema, removed, event);
+      }
+    }
+
+    private void evictAlternateRowKeyIfPresent(
+        ImmutableRowImage candidateRow,
+        ImmutableRowImage eventPrimaryKey,
+        PrimaryKeyHash alreadyEvictedKey,
+        ChangeEvent event) {
+      if (candidateRow == null) {
+        return;
+      }
+      List<String> pkColumns = schema.primaryKeyColumns();
+      boolean allMatchPrimaryKey = true;
+      for (int index = 0; index < pkColumns.size(); index++) {
+        String pkColumn = pkColumns.get(index);
+        Object candidateValue = candidateRow.get(pkColumn);
+        if (candidateValue == null) {
+          return;
+        }
+        if (allMatchPrimaryKey && !Objects.equals(candidateValue, eventPrimaryKey.get(pkColumn))) {
+          allMatchPrimaryKey = false;
+        }
+      }
+      if (allMatchPrimaryKey) {
+        return;
+      }
+      PrimaryKeyHash candidateKey = schema.primaryKeyHashFor(candidateRow);
+      if (candidateKey != null && !candidateKey.equals(alreadyEvictedKey)) {
+        evictIfPresent(candidateKey, event);
+      }
     }
   }
 }

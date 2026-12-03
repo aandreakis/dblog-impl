@@ -1,27 +1,29 @@
 # MySQL Adapter
 
 This guide keeps the MySQL-specific information that is useful to operators and
-readers evaluating the adapter. It intentionally does not restate the shared
-core algorithm contract that now lives in the source Javadocs.
+readers evaluating the adapter. See the source Javadocs for the shared core
+algorithm contract.
 
 ## Supported shape
 
-Current supported slice:
+Supported features:
 
-- MySQL source versions verified in CI: **8.0**, **8.4**, **9.6**
+- MySQL source versions verified in CI are **8.0**, **8.4**, and **9.6**
 - live source capture through the MySQL binlog
 - JDBC chunk reads and targeted primary-key repair reads
 - one actual MySQL database per runtime request
 - metadata tables in a dedicated MySQL database named **`dblog_meta`**
-- durable checkpoints stored as binlog file/position, with optional GTID set
-  carried alongside as fallback resume help
+- durable checkpoints stored as binlog file/position plus GTID set when GTID
+  mode is enabled. When a checkpoint includes a GTID set, DBLog uses GTID
+  positioning as the primary resume cursor (validating `gtid_purged`
+  continuity and supporting failover across binlog filename prefixes), and
+  falls back to binlog file/position only when no GTID set is present
 
-The adapter is intentionally DBLog-owned and does **not** embed Debezium.
+The adapter is DBLog-owned and does **not** embed Debezium.
 
 ## Required source preconditions
 
-The adapter is intentionally strict. A MySQL source is usable only if all of
-the following hold:
+A MySQL source is usable only if all of the following hold:
 
 - binary logging is enabled
 - `binlog_format=ROW`
@@ -34,18 +36,18 @@ the following hold:
 - `binlog_order_commits=ON` (the default). DBLog relies on it but does not
   check it
 
-The `binlog_row_metadata=FULL` requirement is deliberate: DBLog depends on
-column names in `TABLE_MAP` events so row decoding remains stable across an
-offline `ALTER`.
+DBLog requires `binlog_row_metadata=FULL` because it depends on column names in
+`TABLE_MAP` events so row decoding remains stable across an offline `ALTER`.
 
 The `binlog_order_commits=ON` requirement keeps chunk reads complete. With it,
 transactions commit in the storage engine in binlog order, so once the
 low-watermark write returns, the chunk read sees every transaction logged
 before it, including every transaction DBLog has already read from the
 binlog. With it off, a chunk read can miss a change DBLog has already passed
-to the sink, and the window then emits the older row after that change. DBLog has no check that would
-catch this on MySQL; the PostgreSQL adapter, whose source gives no such
-guarantee, checks visibility itself (see `docs/adapters/postgres.md`).
+to the sink, and the window then emits the older row after that change. DBLog
+has no check that would catch this on MySQL. The PostgreSQL adapter, whose
+source gives no such guarantee, checks visibility itself (see
+`docs/adapters/postgres.md`).
 
 ### Transport security (TLS)
 
@@ -56,7 +58,7 @@ Practical consequences:
 - A MySQL server with `require_secure_transport=ON` will **reject the binlog connection** at handshake time. The shipped DBLog cannot consume CDC from such a server. Fork if you need this.
 - The chunk-read JDBC connection can be made TLS-encrypted purely through `jdbc-url` parameters, which is operator-managed and not validated by DBLog.
 
-This is a deliberate scope choice for this implementation. The shipped Docker fixtures do not enable TLS and the `compatibilityMatrix` lane runs plaintext.
+The shipped Docker fixtures do not enable TLS, and the `compatibilityMatrix` lane runs plaintext.
 
 ### Required user privileges
 
@@ -99,7 +101,7 @@ stream or the source binlog if you need a chronological watermark trace.
 The MySQL adapter does **not** ship a schema-history subsystem and does **not**
 attempt to stream through captured-table DDL.
 
-Current policy:
+Schema policy:
 
 - additive column adds may be reconciled at startup or across an offline
   restart if they do not break the configured selected-column contract
@@ -117,14 +119,14 @@ Current policy:
 - live primary-key updates on captured tables record a table-scoped
   full-dump-required signal and fail closed
 
-The MySQL live path deliberately does not parse DDL. MySQL Query events expose
-the session default database and raw SQL text, not a structured target table id.
-As a result, DBLog does not auto-accept online MySQL `ADD COLUMN`, even when the
-new column is outside the selected replicated surface. It can also fail closed
-on row-state- or schema-affecting DDL that targets an uncaptured table in the
-captured database. These false positives are intentional limitations. Avoiding
-silent divergence on captured-table DDL takes priority over accepting every
-unrelated table change in the same MySQL database.
+The MySQL live path does not parse DDL. MySQL Query events expose the session
+default database and raw SQL text, not a structured target table id. As a
+result, DBLog does not auto-accept online MySQL `ADD COLUMN`, even when the new
+column is outside the selected replicated surface. It can also fail closed on
+row-state- or schema-affecting DDL that targets an uncaptured table in the
+captured database. Those false positives come from prioritizing correctness on
+captured-table DDL over accepting unrelated table changes in the same MySQL
+database.
 
 The lower row decoder still maps binlog tuples by the selected contract when a
 `TABLE_MAP` event exposes column names. If extra columns appear in that metadata
@@ -140,12 +142,12 @@ full-dump-required signal when the state store is available. Recover by
 verifying or re-bootstrapping the target, clearing or replacing the persisted
 runtime state/checkpoint for that source, then restarting and submitting a
 fresh `ALL_TABLES` dump. The configured `dblog.runtime.state-path` is an H2
-file prefix, not a directory: remove `<state-path>.mv.db` and any
+file prefix rather than a directory, so remove `<state-path>.mv.db` and any
 `<state-path>.trace.db` / `<state-path>.lock.db` files, or use a new state
 path.
 
-This is a deliberate tradeoff: smaller implementation, no Kafka-style schema
-history dependency, and explicit operator action when schema continuity becomes
+This keeps the implementation small without a Kafka-style schema-history
+dependency, at the cost of requiring operator action when schema continuity is
 uncertain.
 
 ## Runtime behavior worth knowing
@@ -162,73 +164,65 @@ uncertain.
   before the high watermark against the chunk rows, not only the events after
   the low watermark
 
-### Temporal value limitation
+### Temporal precision and `TIME` range limits
 
-MySQL `DATETIME` is zone-less, and the JDBC chunk-read path preserves it as a
-zone-less `LocalDateTime`. The live binlog path in this implementation depends
-on `mysql-binlog-connector-java`'s decoded Java value. For `DATETIME(6)` row
-events, that path can surface a `java.util.Date`, so DBLog emits a UTC
-`Instant`-shaped value with millisecond precision rather than a zone-less value
-with full microsecond precision. This limitation applies to user-row column
-values only. The educational tap envelope `ts` fields are separate runtime
-timestamps. If exact MySQL `DATETIME(6)` live-path fidelity matters, avoid
-putting those columns in the selected replicated surface or treat them as a
-known adapter limitation.
+MySQL `DATETIME` is zone-less and normalizes to `LocalDateTime` on both the
+JDBC chunk-read path and the live binlog path, independent of the JVM default
+time zone. MySQL `TIMESTAMP` is UTC-stored and normalizes to UTC `Instant` on
+both paths, with source SQL connections pinned to UTC. MySQL `TIME` normalizes
+to `LocalTime`.
 
-### `TIME` precision limitation
+The binlog deserializer runs with
+`EventDeserializer.CompatibilityMode.DATE_AND_TIME_AS_LONG_MICRO`, so
+`DATETIME(4)` through `DATETIME(6)`, `TIMESTAMP(4)` through `TIMESTAMP(6)`, and
+`TIME(4)` through `TIME(6)` preserve full microsecond precision on both the
+JDBC chunk-read path and the live binlog path, including primary keys. The
+educational tap envelope `ts` fields are separate runtime timestamps.
 
-MySQL `TIME(n)` values are carried at **millisecond** precision on both capture
-origins. `mysql-binlog-connector-java` builds its `TIME` row values as a
-`java.sql.Time`, which cannot represent microseconds, so `TIME(4)` through
-`TIME(6)` lose their last three digits on the live path regardless of what the
-chunk read does. The chunk read is deliberately held at the same ceiling rather
-than reading full microseconds: making the two origins disagree would hide the
-collision between a snapshot row and a fresher log event for the same row
-inside a watermark window. PostgreSQL is not limited this way (see
-`docs/adapters/postgres.md`).
+One MySQL `TIME` edge remains unsupported rather than approximated. MySQL
+`TIME` outside `00:00:00..23:59:59` (legal in MySQL, which treats `TIME` as a
+signed duration up to `838:59:59`) has no neutral `java.time.LocalTime`
+representation. Keep duration-style `TIME` columns outside the
+`00:00:00..23:59:59` range out of the replicated surface.
 
-Two related edges are unsupported rather than approximated:
+### Text encoding assumption
 
-- MySQL `TIME` outside `00:00:00..23:59:59` (legal in MySQL, which treats
-  `TIME` as a duration) has no neutral representation, since the neutral type
-  is `java.time.LocalTime`. The two paths do not even fail the same way: the
-  chunk read raises a driver error, while the binlog path silently wraps modulo
-  24 hours, so `25:00:00` arrives as `01:00:00` and `838:59:59` as `22:59:59`.
-  Negative values are worse than a wrap: the decoder never interprets the
-  `TIME2` sign bit, so `-01:00:00` is read as hour 1023 and arrives as `15:00`.
-  Keep such columns out of the replicated surface.
-- Because the chunk read stops at milliseconds, a `TIME(4..6)` **primary key**
-  still yields a table-scan upper bound truncated by up to one millisecond, so
-  rows in that final sub-millisecond window are not dumped.
+The binlog deserializer reads character columns as raw bytes
+(`CHAR_AND_BINARY_AS_BYTE_ARRAY`) and decodes text columns as UTF-8. Columns
+stored with non-UTF-8 MySQL character sets such as `latin1` can produce
+replacement characters on the binlog path and diverge from JDBC chunk reads, so
+captured text columns (especially text primary keys) must use UTF-8 (`utf8mb4`
+or `utf8mb3`).
 
-### Known live-path value defects
+### Prepared XA transactions across restarts
 
-These are unfixed divergences between the chunk path and the binlog path. All
-are silent, and none fails closed:
+In-flight `XA PREPARE` branches are held in memory inside the live binlog
+session rather than persisted across stream checkpoints. If an ordinary
+transaction commits and advances the durable checkpoint while an `XA PREPARE`
+branch is still unresolved, and DBLog restarts before `XA COMMIT`, the restarted
+process cannot reconstruct the earlier prepared rows. Observing that unmatched
+`XA COMMIT` fails closed and records a full-dump-required signal.
 
-- `ENUM` is decoded as its ordinal and `SET` as its bitmask, so a live event
-  carries `3` where a dump carries `shipped`. The label arrays are captured in
-  the table-map message but not yet consumed.
-- Unsigned integers are sign-extended, so values above the signed range arrive
-  negative on the live path.
-- `TIMESTAMP` primary keys are read UTC-pinned but bound back using the JVM
-  default zone, which can silently skip or replay rows during keyset
-  pagination. The same JVM-zone assumption applies when the JDBC apply sink
-  binds a neutral `Instant` to a MySQL target.
+### Known target-binding note
+
+- The MySQL source chunk reader reads and binds `TIMESTAMP` primary keys with
+  a UTC `Calendar` so keyset pagination stays invariant across JVM
+  time zones. When applying a neutral `Instant` into a MySQL target via the
+  JDBC apply sink, verify the target connection session time zone matches UTC
+  expectations.
 
 For heap sizing guidance around large committed transactions, see
 `docs/OPERATION.md` §2.4.2.
 
-## Intentional limits
+## Out of scope
 
-The current MySQL adapter intentionally does not do the following:
+The MySQL adapter does not support:
 
-- capture multiple actual MySQL databases in one runtime request
-- replicate broad DDL
-- maintain a schema-history store
-- support Debezium signaling tables or a second CDC architecture inside the
-  repo
-- broaden into a general-purpose MySQL CDC platform
+- capturing multiple actual MySQL databases in one runtime request
+- replicating broad DDL
+- maintaining a schema-history store
+- Debezium signaling tables or a second CDC architecture inside the repo
+- operating as a general-purpose MySQL CDC platform
 
 ## Read the code
 

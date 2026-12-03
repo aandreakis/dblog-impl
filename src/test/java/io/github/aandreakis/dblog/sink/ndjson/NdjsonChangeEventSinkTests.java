@@ -2,6 +2,8 @@ package io.github.aandreakis.dblog.sink.ndjson;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.aandreakis.dblog.core.model.CaptureOrigin;
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.core.model.OpaqueSourcePosition;
@@ -113,6 +115,128 @@ class NdjsonChangeEventSinkTests {
     assertThat(recorder.flushCount).isZero();
     assertThat(recorder.writeStringCount).isZero();
     assertThat(recorder.closeCount).isEqualTo(1);
+  }
+
+  @Test
+  void encodesLargeBatchOverEightKiBIntoSingleWriteAndFlush() throws Exception {
+    java.util.List<ChangeEvent> largeBatch = new java.util.ArrayList<>();
+    String pad = "p".repeat(120);
+    for (int i = 0; i < 120; i++) {
+      largeBatch.add(sampleEvent(i + 1L, pad + "-" + i));
+    }
+
+    RecordingWriter recorder = new RecordingWriter();
+    try (NdjsonChangeEventSink sink = new NdjsonChangeEventSink(recorder, true)) {
+      sink.appendEvents(largeBatch);
+    }
+
+    assertThat(recorder.delegate.toString().length())
+        .as("batch payload must exceed 8 KiB BufferedWriter chunk size")
+        .isGreaterThan(16_384);
+    assertThat(recorder.writeStringCount)
+        .as("entire batch must be emitted in a single write call")
+        .isEqualTo(1);
+    assertThat(recorder.flushCount).isEqualTo(1);
+
+    Path fileOut = tempDir.resolve("large-batch.ndjson");
+    try (NdjsonChangeEventSink fileSink = NdjsonChangeEventSink.forFile(fileOut)) {
+      fileSink.appendEvents(largeBatch);
+    }
+    List<String> lines = Files.readAllLines(fileOut);
+    assertThat(lines).hasSize(120);
+    ObjectMapper mapper = new ObjectMapper();
+    for (String line : lines) {
+      assertThat(mapper.readTree(line).path("primaryKey").path("id").asLong()).isPositive();
+    }
+  }
+
+  @Test
+  void encodesNonFiniteFloatAndDoubleValuesAsValidJson() throws Exception {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("id", 7L);
+    LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+    afterRow.put("id", 7L);
+    afterRow.put("d_nan", Double.NaN);
+    afterRow.put("d_pos_inf", Double.POSITIVE_INFINITY);
+    afterRow.put("d_neg_inf", Double.NEGATIVE_INFINITY);
+    afterRow.put("f_nan", Float.NaN);
+    afterRow.put("f_pos_inf", Float.POSITIVE_INFINITY);
+    afterRow.put("f_neg_inf", Float.NEGATIVE_INFINITY);
+    afterRow.put("d_finite", 3.5d);
+    afterRow.put("f_finite", 1.25f);
+    afterRow.put("null_val", null);
+
+    ChangeEvent event =
+        ChangeEventTestFixtures.fromRowMaps(
+            new TableId("appdb", "public", "metrics"),
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            primaryKey,
+            null,
+            afterRow,
+            new OpaqueSourcePosition("lsn:7"),
+            "tx-7",
+            null);
+
+    String encoded = new NdjsonChangeEventEncoder().encode(event);
+    JsonNode parsed = new ObjectMapper().readTree(encoded);
+    JsonNode row = parsed.path("afterRow");
+
+    assertThat(row.path("d_nan").isTextual()).isTrue();
+    assertThat(row.path("d_nan").asText()).isEqualTo("NaN");
+    assertThat(row.path("d_pos_inf").asText()).isEqualTo("Infinity");
+    assertThat(row.path("d_neg_inf").asText()).isEqualTo("-Infinity");
+    assertThat(row.path("f_nan").asText()).isEqualTo("NaN");
+    assertThat(row.path("f_pos_inf").asText()).isEqualTo("Infinity");
+    assertThat(row.path("f_neg_inf").asText()).isEqualTo("-Infinity");
+    assertThat(row.path("d_finite").isNumber()).isTrue();
+    assertThat(row.path("d_finite").asDouble()).isEqualTo(3.5d);
+    assertThat(row.path("f_finite").isNumber()).isTrue();
+    assertThat(row.path("f_finite").asDouble()).isEqualTo(1.25d);
+    assertThat(row.path("null_val").isNull()).isTrue();
+  }
+
+  @Test
+  void encodesNonStringMapKeysAndNonFiniteFloatsInBeforeRowAndNestedMaps() throws Exception {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("id", 9L);
+
+    LinkedHashMap<String, Object> beforeRow = new LinkedHashMap<>();
+    beforeRow.put("id", 9L);
+    beforeRow.put("prev_double", Double.NEGATIVE_INFINITY);
+    beforeRow.put("prev_float", Float.NaN);
+
+    LinkedHashMap<Object, Object> nestedMap = new LinkedHashMap<>();
+    nestedMap.put(42, Double.NaN);
+    nestedMap.put(null, Float.POSITIVE_INFINITY);
+    nestedMap.put("ok", 1.5d);
+
+    LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+    afterRow.put("id", 9L);
+    afterRow.put("nested", nestedMap);
+
+    ChangeEvent event =
+        ChangeEventTestFixtures.fromRowMaps(
+            new TableId("appdb", "public", "metrics"),
+            OperationType.UPDATE,
+            CaptureOrigin.LOG,
+            primaryKey,
+            beforeRow,
+            afterRow,
+            new OpaqueSourcePosition("lsn:9"),
+            "tx-9",
+            null);
+
+    String encoded = new NdjsonChangeEventEncoder().encode(event);
+    JsonNode parsed = new ObjectMapper().readTree(encoded);
+
+    assertThat(parsed.path("beforeRow").path("prev_double").asText()).isEqualTo("-Infinity");
+    assertThat(parsed.path("beforeRow").path("prev_float").asText()).isEqualTo("NaN");
+    JsonNode nested = parsed.path("afterRow").path("nested");
+    assertThat(nested.path("42").asText()).isEqualTo("NaN");
+    assertThat(nested.path("null").asText()).isEqualTo("Infinity");
+    assertThat(nested.path("ok").isNumber()).isTrue();
+    assertThat(nested.path("ok").asDouble()).isEqualTo(1.5d);
   }
 
   /**

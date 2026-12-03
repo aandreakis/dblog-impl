@@ -20,12 +20,12 @@ public final class QueueBackedStreamingSession<
         TX extends SourceTransaction<?>, CP extends SourcePosition>
     implements RuntimeStreamingSession<TX> {
   private final List<TableSchema> capturedSchemas;
-  private List<TableSchema> capturedSchemasView;
+  private volatile List<TableSchema> capturedSchemasView;
   private final Consumer<CP> checkpointPersister;
   private final Function<TX, CP> checkpointExtractor;
   private final BoundedSourceEventQueue<TX> pendingTransactions;
-  private CP lastAcknowledged;
-  private long acknowledgedCount;
+  private volatile CP lastAcknowledged;
+  private volatile long acknowledgedCount;
 
   public QueueBackedStreamingSession(
       String queueLabel,
@@ -53,7 +53,8 @@ public final class QueueBackedStreamingSession<
   }
 
   public List<CP> acknowledgedPositions() {
-    return lastAcknowledged == null ? List.of() : List.of(lastAcknowledged);
+    CP latest = lastAcknowledged;
+    return latest == null ? List.of() : List.of(latest);
   }
 
   public long acknowledgedCount() {
@@ -61,7 +62,8 @@ public final class QueueBackedStreamingSession<
   }
 
   public String lastAcknowledgedCheckpointDisplayValue() {
-    return lastAcknowledged == null ? null : lastAcknowledged.displayValue();
+    CP latest = lastAcknowledged;
+    return latest == null ? null : latest.displayValue();
   }
 
   public int pendingTransactionCount() {
@@ -69,7 +71,7 @@ public final class QueueBackedStreamingSession<
   }
 
   public int capturedTableCount() {
-    return capturedSchemas.size();
+    return capturedSchemasView.size();
   }
 
   @Override
@@ -93,15 +95,17 @@ public final class QueueBackedStreamingSession<
   @Override
   public void updateCapturedSchema(TableSchema schema) {
     Objects.requireNonNull(schema, "schema");
-    for (int index = 0; index < capturedSchemas.size(); index++) {
-      if (capturedSchemas.get(index).tableId().equals(schema.tableId())) {
-        capturedSchemas.set(index, schema);
-        capturedSchemasView = List.copyOf(capturedSchemas);
-        return;
+    synchronized (capturedSchemas) {
+      for (int index = 0; index < capturedSchemas.size(); index++) {
+        if (capturedSchemas.get(index).tableId().equals(schema.tableId())) {
+          capturedSchemas.set(index, schema);
+          capturedSchemasView = List.copyOf(capturedSchemas);
+          return;
+        }
       }
+      capturedSchemas.add(schema);
+      capturedSchemasView = List.copyOf(capturedSchemas);
     }
-    capturedSchemas.add(schema);
-    capturedSchemasView = List.copyOf(capturedSchemas);
   }
 
   @Override

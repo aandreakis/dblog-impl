@@ -8,6 +8,8 @@ import java.sql.Statement;
 import java.util.Locale;
 
 public final class JdbcStateStoreSchemaBootstrap {
+  static final int PRIMARY_KEY_COLUMN_MAX_LENGTH = 4096;
+
   private JdbcStateStoreSchemaBootstrap() {}
 
   public static void initialize(Connection connection) throws SQLException {
@@ -52,7 +54,14 @@ public final class JdbcStateStoreSchemaBootstrap {
     createTableIfMissing(
         connection,
         "TABLE_SCHEMA_CURRENT",
-        "CREATE TABLE TABLE_SCHEMA_CURRENT (TABLE_DISPLAY_NAME VARCHAR(1024) PRIMARY KEY, DATABASE_NAME VARCHAR(255) NOT NULL, SCHEMA_NAME_VALUE VARCHAR(255) NOT NULL, TABLE_NAME_VALUE VARCHAR(255) NOT NULL, PRIMARY_KEY_COLUMN VARCHAR(255) NOT NULL, FINGERPRINT VARCHAR(255) NOT NULL, REFRESHED_AT VARCHAR(128) NOT NULL)");
+        "CREATE TABLE TABLE_SCHEMA_CURRENT (TABLE_DISPLAY_NAME VARCHAR(1024) PRIMARY KEY, DATABASE_NAME VARCHAR(255) NOT NULL, SCHEMA_NAME_VALUE VARCHAR(255) NOT NULL, TABLE_NAME_VALUE VARCHAR(255) NOT NULL, PRIMARY_KEY_COLUMN VARCHAR("
+            + PRIMARY_KEY_COLUMN_MAX_LENGTH
+            + ") NOT NULL, FINGERPRINT VARCHAR(255) NOT NULL, REFRESHED_AT VARCHAR(128) NOT NULL)");
+    widenVarcharColumnIfNarrower(
+        connection,
+        "TABLE_SCHEMA_CURRENT",
+        "PRIMARY_KEY_COLUMN",
+        PRIMARY_KEY_COLUMN_MAX_LENGTH);
     createTableIfMissing(
         connection,
         "TABLE_SCHEMA_COLUMN",
@@ -60,7 +69,14 @@ public final class JdbcStateStoreSchemaBootstrap {
     createTableIfMissing(
         connection,
         "TABLE_SCHEMA_OBSERVED",
-        "CREATE TABLE TABLE_SCHEMA_OBSERVED (TABLE_DISPLAY_NAME VARCHAR(1024) PRIMARY KEY, DATABASE_NAME VARCHAR(255) NOT NULL, SCHEMA_NAME_VALUE VARCHAR(255) NOT NULL, TABLE_NAME_VALUE VARCHAR(255) NOT NULL, PRIMARY_KEY_COLUMN VARCHAR(255) NOT NULL, FINGERPRINT VARCHAR(255) NOT NULL, REFRESHED_AT VARCHAR(128) NOT NULL)");
+        "CREATE TABLE TABLE_SCHEMA_OBSERVED (TABLE_DISPLAY_NAME VARCHAR(1024) PRIMARY KEY, DATABASE_NAME VARCHAR(255) NOT NULL, SCHEMA_NAME_VALUE VARCHAR(255) NOT NULL, TABLE_NAME_VALUE VARCHAR(255) NOT NULL, PRIMARY_KEY_COLUMN VARCHAR("
+            + PRIMARY_KEY_COLUMN_MAX_LENGTH
+            + ") NOT NULL, FINGERPRINT VARCHAR(255) NOT NULL, REFRESHED_AT VARCHAR(128) NOT NULL)");
+    widenVarcharColumnIfNarrower(
+        connection,
+        "TABLE_SCHEMA_OBSERVED",
+        "PRIMARY_KEY_COLUMN",
+        PRIMARY_KEY_COLUMN_MAX_LENGTH);
     createTableIfMissing(
         connection,
         "TABLE_SCHEMA_OBSERVED_COLUMN",
@@ -87,6 +103,35 @@ public final class JdbcStateStoreSchemaBootstrap {
         return;
       }
       throw e;
+    }
+  }
+
+  private static void widenVarcharColumnIfNarrower(
+      Connection connection, String tableName, String columnName, int minLength)
+      throws SQLException {
+    DatabaseMetaData metadata = connection.getMetaData();
+    int existingSize = -1;
+    try (ResultSet columns =
+        metadata.getColumns(
+            null,
+            null,
+            tableName.toUpperCase(Locale.ROOT),
+            columnName.toUpperCase(Locale.ROOT))) {
+      if (columns.next()) {
+        existingSize = columns.getInt("COLUMN_SIZE");
+      }
+    }
+    if (existingSize > 0 && existingSize < minLength) {
+      try (Statement statement = connection.createStatement()) {
+        statement.executeUpdate(
+            "ALTER TABLE "
+                + tableName
+                + " ALTER COLUMN "
+                + columnName
+                + " VARCHAR("
+                + minLength
+                + ") NOT NULL");
+      }
     }
   }
 

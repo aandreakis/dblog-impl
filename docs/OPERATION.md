@@ -1,20 +1,9 @@
 # Operation
 
-This document is the practical runbook for operating this DBLog reference
-implementation.
-
-If you are trying to get one real sync run working quickly, start with one of
-the canonical demo scripts under `scripts/demo/` (see §7), then use this file
-as the deeper operator guide.
-
-Use this file for:
-
-- choosing a boot mode,
-- wiring runtime properties,
-- enabling sinks and target apply,
-- enabling the local control plane,
-- interpreting health and schema-issue state,
-- deciding what to do when DBLog fails closed.
+Use this runbook to configure, run, monitor, and troubleshoot DBLog. If you are
+trying to get one real sync run working quickly, start with one of the
+canonical demo scripts under `scripts/demo/` (see §7), then use this file as the
+deeper operator guide.
 
 For semantic guarantees and fail-closed boundaries, use `README.md`, §6.2 in
 this file, plus the Javadocs on the key source types under `src/main/java`
@@ -25,7 +14,7 @@ For control-plane semantics and payload guidance, use `docs/CONTROL_PLANE.md`.
 
 ## 1. Choose a boot mode
 
-Current boot modes:
+Supported boot modes:
 
 | Mode | Purpose | Typical use |
 | --- | --- | --- |
@@ -51,7 +40,7 @@ dblog.source.id=your_source_id
 dblog.source.tables[0]=schema_or_database.table
 ```
 
-**Note on `state-path`:** this is the H2 database-file prefix, not a directory.
+`dblog.runtime.state-path` is the H2 database-file prefix, not a directory.
 Given `dblog.runtime.state-path=/path/to/state`, H2 writes the data file at
 `/path/to/state.mv.db` and the trace file at `/path/to/state.trace.db`. To
 reset state between runs, remove `/path/to/state*`. Running `rm -rf /path/to/state`
@@ -64,7 +53,7 @@ DBLog also requires at least one explicit sink configuration for `runtime` and
 
 ### 2.0 JVM defaults for the packaged container path
 
-The repo `Dockerfile` now sets a production-oriented default `JAVA_TOOL_OPTIONS`
+The repo `Dockerfile` sets a production-oriented default `JAVA_TOOL_OPTIONS`
 for the packaged container runtime:
 
 - `-XX:+UseG1GC`
@@ -187,15 +176,15 @@ The DBLog paper names chunk-selection throttling as a production requirement
 for large-table dumps against hot sources. This implementation exposes
 two levers for that today and **does not ship a runtime rate limiter**:
 
-- `chunkSize`: rows per chunk SELECT. Lower values reduce per-SELECT load on
-  the source primary-key index, while higher values reduce coordination overhead.
-  Tune per source, per table family.
-- Process-level start / stop. Killing the DBLog process is safe: chunk-level
-  progress is persisted at batch boundaries, so a restart resumes `ACTIVE`
-  requests from the last completed chunk without source-side re-reading
-  (see `docs/CONTROL_PLANE.md` §8).
+- `chunkSize` controls rows per chunk SELECT. Lower values reduce per-SELECT
+  load on the source primary-key index, while higher values reduce coordination
+  overhead. Tune per source, per table family.
+- Process-level start and stop. Killing the DBLog process is safe because
+  chunk-level progress is persisted at batch boundaries, so a restart resumes
+  `ACTIVE` requests from the last completed chunk without source-side
+  re-reading (see `docs/CONTROL_PLANE.md` §8).
 
-Not present (deliberate):
+Unsupported throttling options:
 
 - `chunksPerSecond` / `rowsPerSecond` config-level rate limiter,
 - adaptive throttling driven by source CPU / IO feedback,
@@ -207,17 +196,31 @@ If you need sustained throttling against a hot source, combine a smaller
 start it again off-peak). A future configuration-level rate limiter would be a
 design decision beyond the current scope of this implementation.
 
-## 2.4.2 Heap sizing for large committed transactions
+## 2.4.2 Heap sizing for committed transactions and dump chunks
 
-Both live-runtime adapters buffer the full committed transaction in heap before
+Both live-runtime adapters buffer one committed source transaction in heap before
 handing it to the sink in a single `sink.appendEvents` call. The PostgreSQL
-pgoutput session accumulates events in `PostgresTransactionStreamingSession`'s
-internal transaction buffer until the `COMMIT` message arrives, whereas the MySQL
-binlog session does the same between `BEGIN` / `Gtid` and `Xid` / `COMMIT`.
+pgoutput session accumulates events in `PostgresTransactionStreamingSession`
+until the `COMMIT` message arrives, whereas the MySQL binlog session does the
+same between `BEGIN` / `Gtid` and `Xid` / `COMMIT`.
 
-This keeps commit-boundary semantics intact at the sink (downstream target apply
-sees whole transactions, never partial) but caps scalability at
-**largest-single-committed-tx × retained-heap-per-event**.
+During an open dump or targeted-repair watermark window (`LOW` to `HIGH`),
+`WindowReconciler` holds only the active chunk's selected rows in memory (at
+most `dblog.chunk.size` rows, default `100`) and streams each incoming committed
+`LOG` transaction directly to the sink as it arrives while keeping the durable
+source checkpoint pinned at the pre-window boundary until `HIGH` completes.
+In-window cross-table traffic therefore does **not** accumulate in heap across
+transactions.
+
+Peak retained event memory is bounded by the largest single committed source
+transaction plus the configured dump chunk size:
+
+```
+-Xmx >= (largest_expected_tx_events + dblog.chunk.size) * 4 KB * 1.5
+```
+
+Because `dblog.chunk.size` is typically `100` to `10 000` rows (~0.4 MB to
+40 MB), heap sizing in practice is governed by `largest_expected_tx_events`.
 
 ### 2.4.2.1 Observed retained footprint
 
@@ -232,42 +235,62 @@ Empirical measurements against the PostgreSQL adapter on a typical four-column
 
 That works out to roughly **4 KB of retained heap per in-flight `ChangeEvent`**
 under G1 with default settings. Wider rows (long strings, large blobs) push
-this up, and narrower rows bring it down. Treat 4 KB/event as an order-of-magnitude
-planning figure, not a guarantee.
+this up, and narrower rows bring it down. Treat 4 KB/event as an
+order-of-magnitude planning figure, not a guarantee.
 
-### 2.4.2.2 Sizing rule of thumb
+### 2.4.2.2 Failure mode when single-transaction heap is exceeded
 
-Size `-Xmx` so the planned largest-committed-tx can fit with a safety margin
-for GC young-generation headroom:
-
-```
--Xmx >= largest_expected_tx_events * 4 KB * 1.5
-```
-
-For a workload where the largest single transaction is 500 000 rows, that's
-about 3 GB. For 1 M rows, about 6 GB.
-
-### 2.4.2.3 Failure mode when the cap is exceeded
-
-Today there is no fail-closed configurable cap. A transaction large enough to
-exhaust the configured heap produces a generic
-`java.lang.OutOfMemoryError: Java heap space` inside the pgoutput decode or
-binlog decode path, the JVM logs the stack, and the runtime exits. Durable
-state persisted before the oversized transaction remains intact (checkpoint,
-dump progress, request status), so a restart on a larger heap (or against a
-source whose oversized workload has completed) resumes cleanly.
+Today there is no configurable cap on a single source transaction's event count.
+A single source transaction large enough to exhaust `-Xmx` produces
+`java.lang.OutOfMemoryError: Java heap space` inside the pgoutput or binlog
+decode path and exits the JVM (`-XX:+ExitOnOutOfMemoryError` in the packaged
+container). Durable state persisted before the oversized transaction remains
+intact (checkpoint, dump progress, request status), so restarting with a larger
+`-Xmx` resumes cleanly from the last durable checkpoint and chunk boundary.
 
 If your workload includes occasional very large transactions (bulk inserts,
 `DELETE FROM ...`, bulk `UPDATE`), either size `-Xmx` for the worst case or
 route those through application-level chunking at the source.
 
+## 2.4.3 Watermark-window timeouts and missing-watermark escalation
+
+Open dump and targeted-repair watermark windows enforce three runtime bounds:
+
+```properties
+dblog.runtime.transaction-wait-timeout=30s
+dblog.runtime.max-window-duration=5m
+dblog.runtime.max-consecutive-window-timeouts=5
+```
+
+- `dblog.runtime.transaction-wait-timeout` (default `30s`, must be `> 0`) bounds
+  idle time waiting for the next committed source transaction inside an open
+  window. Each received transaction resets this idle timer so multi-transaction
+  bursts ahead of `HIGH` continue making progress.
+- `dblog.runtime.max-window-duration` (default `5m`, must be `>=
+  dblog.runtime.transaction-wait-timeout`) bounds total source log-wait time
+  after `openWindow` returns while waiting for `HIGH`, even if continuous
+  unrelated table traffic or heartbeats arrive on every poll. SQL chunk-read
+  duration inside `openWindow` is governed separately by the JDBC
+  `networkTimeout`, and in-window sink or tap apply latency is tracked
+  separately from the source log-wait budget.
+- `dblog.runtime.max-consecutive-window-timeouts` (default `5`, `0` disables
+  escalation) bounds how many consecutive window timeouts a request may hit
+  without completing a window. Between retry attempts, DBLog defers opening the
+  next window with exponential backoff (`1s` up to `30s`) so live CDC streaming
+  can drain replication backlog and advance `STREAM_CHECKPOINT`. If a window
+  still times out `max-consecutive-window-timeouts` times in a row (for example
+  because `dblog_meta.watermarks` was omitted from a `USER_MANAGED` PostgreSQL
+  publication or excluded by MySQL binlog filters), DBLog aborts the active
+  chunk boundary, transitions that request to `FAILED` with a diagnostic reason,
+  and continues live CDC streaming.
+
 ## 2.5 Deployment posture and high availability
 
-This implementation is designed as a **single-process CDC
-runtime**. It is not a clustered, multi-instance, leader-elected system, and it
-does not ship a lease, fence token, or takeover protocol. The DBLog paper
-describes an active-passive deployment coordinated by Zookeeper. This
-implementation intentionally stays within a smaller single-process scope.
+This implementation runs as a **single-process CDC runtime**. It is not a
+clustered, multi-instance, leader-elected system, and it does not ship a lease,
+fence token, or takeover protocol. The DBLog paper describes an active-passive
+deployment coordinated by Zookeeper, whereas this implementation runs as a
+single process.
 
 What the code does provide:
 
@@ -297,16 +320,16 @@ What the code does **not** provide:
 For production-like deployments that need resilience, pair DBLog with an
 external single-instance supervisor. Representative choices:
 
-- **Kubernetes**: a `Deployment` with `replicas: 1` and a `RollingUpdate`
+- **Kubernetes.** Use a `Deployment` with `replicas: 1` and a `RollingUpdate`
   strategy (or a `StatefulSet` if you want stable network identity plus a
   PersistentVolume for the H2 file). Let the pod controller handle restart. If
   you need hot failover, front it with a k8s lease-based leader-elector
   sidecar that holds a lease external to DBLog and only starts the DBLog
   process while it holds the lease.
-- **systemd**: a `Restart=always` unit with `StartLimitBurst=`. Pair with
+- **systemd.** Use a `Restart=always` unit with `StartLimitBurst=`. Pair with
   `RuntimeDirectory=` for the state store.
-- **Nomad**: a single-count job with `restart { attempts = ... }`.
-- **Docker Swarm / ECS**: single-replica service with a restart policy.
+- **Nomad.** Use a single-count job with `restart { attempts = ... }`.
+- **Docker Swarm / ECS.** Use a single-replica service with a restart policy.
 
 If the supervisor needs to discover the OS-assigned control-plane port (e.g. when
 `dblog.control-plane.port=0`), use `dblog.control-plane.port-file` (see §5.1).
@@ -321,7 +344,7 @@ invariant enforced by the supervisor.
 
 ### Implementing HA in-process later
 
-Adding real HA to DBLog would require, at minimum: a lease table with TTL and
+Adding real HA to DBLog would require, at minimum, a lease table with TTL and
 monotonic fence tokens, fence-token checks on every state-store write, a
 renewal thread, a graceful release on shutdown, and tests for expiry, takeover,
 and stale-fence rejection. This is a meaningful project, not a small patch. If
@@ -332,7 +355,7 @@ posture above will remain the default.
 
 ### 3.1 PostgreSQL
 
-Current PostgreSQL runtime requirements:
+PostgreSQL runtime requirements:
 
 - captured tables must use `REPLICA IDENTITY FULL`
 - the configured publication/slot contract must be valid for the captured set
@@ -356,7 +379,7 @@ runtime's slot-feedback WARN log, see the slot lifecycle section in
 
 ### 3.2 MySQL
 
-Current MySQL runtime requirements:
+MySQL runtime requirements:
 
 - binary logging enabled
 - `binlog_format=ROW`
@@ -383,9 +406,8 @@ dblog.sink.ndjson.path=/path/to/events.ndjson
 #### 4.1.1 Durability characteristics (not production-grade)
 
 The NDJSON sink is intended for **debugging, CDC stream inspection, and local
-demos**, not production event delivery. Its durability guarantees are
-deliberately thin, and operators who treat the output file as an audit log
-will be surprised.
+demos**, not production event delivery. It does not fsync or rotate files, so
+do not treat the output file as a durable audit log.
 
 What DBLog does on write:
 
@@ -394,24 +416,24 @@ What DBLog does on write:
   from the JVM buffer into the operating-system buffer. It does **not** call
   `fsync` on the file descriptor.
 
-What this means in practice:
+Failure and growth behavior:
 
-- **JVM crash / kill -9 mid-batch**: any events already written in the current
-  batch that have not yet been flushed are lost. Events from prior
+- **JVM crash or `kill -9` mid-batch.** Any events already written in the
+  current batch that have not yet been flushed are lost. Events from prior
   batches that were flushed are held by the OS buffer but may still not be on
   stable storage.
-- **Kernel crash / power loss**: any OS-buffered events are lost, even if the
+- **Kernel crash or power loss.** Any OS-buffered events are lost, even if the
   JVM flushed them. DBLog never fsyncs.
-- **Process restart**: the sink opens the target file with
+- **Process restart.** The sink opens the target file with
   `StandardOpenOption.APPEND`. Prior content is preserved, and new events are
   appended on top. A restart after a crash therefore replays any events that
   were not acknowledged at the source, producing duplicate lines for already-
   persisted events. This is the documented at-least-once behavior. Downstream
   consumers are responsible for deduplication if needed.
-- **Long-running processes**: the file grows without bound. There is no
+- **Long-running processes.** The file grows without bound. There is no
   rotation, size cap, or retention policy. Operators should pipe through
   `logrotate` externally or point the sink at a path they rotate.
-- **Disk full**: writes begin to throw `IOException`, which propagates as a
+- **Disk full.** Writes begin to throw `IOException`, which propagates as a
   runtime failure. There is no back-pressure to the source.
 
 The NDJSON sink also does not provide:
@@ -456,14 +478,14 @@ Optional target tuning:
 
 #### 4.3.1 Supported targets
 
-Current target dialects:
+Supported target dialects:
 
 - PostgreSQL
 - MySQL
 
-DBLog does **not** currently claim support for arbitrary JDBC databases.
+DBLog does **not** support arbitrary JDBC databases.
 
-#### 4.3.2 Target table contract
+#### 4.3.2 Target table contract and foreign-key constraints
 
 - target tables must already exist,
 - target table names/namespaces must match incoming event identity unless
@@ -471,9 +493,48 @@ DBLog does **not** currently claim support for arbitrary JDBC databases.
 - target apply supports single-column and composite primary keys,
 - the sink uses the ordered primary-key columns from DBLog's neutral model.
 
+**Foreign-key constraints on the target database during incremental dumps.**
+DBLog schedules `ALL_TABLES` chunks in the table order listed in
+`dblog.source.tables[]` while simultaneously streaming live CDC events across
+all captured tables (including per-transaction `LOG` writes that arrive inside
+open dump windows). If the target database enforces active `FOREIGN KEY`
+constraints between captured tables, a live `INSERT` or `UPDATE` on a child
+table can reach the target before the referenced parent row's dump chunk has
+been selected and applied. PostgreSQL reports SQLState `23503`
+(`foreign_key_violation`) and MySQL reports error `1452`
+(`ER_NO_REFERENCED_ROW_2`, SQLState `23000`). `JdbcApplyChangeEventSink`
+classifies target integrity-constraint violations as non-retryable target
+contract failures (`FAIL_HARD_CONTRACT_BREACH`) and stops the runtime rather
+than silently dropping or reordering events.
+
+To avoid target foreign-key violations during initial `ALL_TABLES` or `TABLE`
+backfills, use one of these operational patterns:
+
+1. **Bootstrap without active target foreign keys, then add and validate
+   constraints after convergence (recommended).** Create target tables with
+   primary keys and indexes first, run the initial `ALL_TABLES` dump to
+   `COMPLETED`, and then add `FOREIGN KEY` constraints (`ADD CONSTRAINT ... NOT
+   VALID` followed by `VALIDATE CONSTRAINT` on PostgreSQL, or post-load DDL on
+   MySQL). Once live steady-state CDC runs after convergence, single source
+   transactions that insert parent and child rows in valid order succeed within
+   one target JDBC transaction, whereas a later `TABLE` re-dump onto an empty
+   parent table while live child CDC flows requires dropping or disabling the
+   target FK again during the backfill.
+2. **List parent tables before child tables in `dblog.source.tables[]` when
+   parent rows are static during backfill.** `ALL_TABLES` dumps tables in
+   configured `dblog.source.tables[]` order. Ordering parents before children
+   prevents chunk `SELECT` rows on child tables from preceding parent chunks,
+   though a concurrent live child `INSERT` referencing a not-yet-dumped parent
+   row can still race ahead of the parent scan unless target FKs are disabled
+   during bootstrap.
+3. **Omit foreign-key constraints on pure analytical or replica read-model
+   targets.** Because the upstream OLTP database already enforces referential
+   integrity at commit time, downstream read replicas frequently enforce primary
+   keys only.
+
 #### 4.3.3 Operation mapping
 
-Current operation mapping is intentionally modest:
+The target sink maps operations as follows:
 
 - `INSERT` and `UPDATE` become target upsert operations,
 - `DELETE` becomes a target delete keyed only by the ordered primary-key values,
@@ -506,10 +567,9 @@ transaction:
 
 #### 4.3.6 Replay and idempotency model
 
-The current delivery model remains **at-least-once**.
+The delivery model is **at-least-once**.
 
-The sink is designed to tolerate replay in the specific shape that DBLog
-currently produces:
+The sink tolerates replay in the shape that DBLog produces:
 
 - unacknowledged source work may be replayed after restart or recovery,
 - replay of the same upserted row state converges because apply uses upsert,
@@ -566,21 +626,20 @@ shape. The caches grow with `table_count × distinct_column_shape_count ×
 statement_kinds` and do not evict. For typical replication flows (a
 fixed set of tables with stable column shapes) the caches stay small. For
 sources with many tables or highly heterogeneous column shapes across events,
-the caches grow without bound: operators who anticipate high cardinality
+the caches grow without bound, so operators who anticipate high cardinality
 should budget heap accordingly. This implementation does not bound
 these caches.
 
 ### 4.4 Explicit no-op sink
 
-If you intentionally want DBLog to discard emitted events, configure the
-explicit no-op sink:
+If you want DBLog to discard emitted events, configure the no-op sink:
 
 ```properties
 dblog.sink.noop.enabled=true
 ```
 
 This is the only discard path. If no sink is configured, `runtime` and
-`startup-check` now fail fast instead of silently dropping data.
+`startup-check` fail fast instead of silently dropping data.
 
 ## 5. Control plane
 
@@ -593,8 +652,8 @@ dblog.control-plane.port=8085
 ```
 
 Use the loopback host for host-run deployments. The packaged Docker example is
-the only different bind mechanic in the shipped assets: DBLog listens on
-`0.0.0.0` inside the container, but `ops/docker/compose.runtime.yml` publishes
+the only different bind mechanic in the shipped assets. DBLog listens on
+`0.0.0.0` inside the container, and `ops/docker/compose.runtime.yml` publishes
 the host port on `127.0.0.1:8085` only so operator access remains local.
 
 For supervisor integration (k8s sidecars, systemd units, integration tests) where
@@ -614,8 +673,7 @@ single-instance supervisor patterns in §2.5.
 ### 5.1.1 Security posture of the control plane
 
 The shipped control plane has **no built-in authentication or authorization.**
-This is intentional for this implementation and relies on
-an *operator-local access model*:
+It assumes local host access:
 
 - The default bind is `127.0.0.1`, which scopes reachability to the host.
 - The packaged Docker compose publishes `127.0.0.1:8085` on the host only.
@@ -649,7 +707,7 @@ Useful optional properties:
 - `dblog.control-plane.executor-queue-capacity`
 - `dblog.control-plane.max-request-body-bytes`
 
-Current important endpoints:
+Key endpoints:
 
 - `GET /api/v1/runtime`
 - `GET /api/v1/runtime/health`
@@ -662,24 +720,23 @@ Current important endpoints:
 - `GET /api/v1/metrics`
 - `GET /api/v1/events/summary`
 
-Current backpressure visibility:
+Backpressure visibility:
 
-- MySQL now reads source-log events through a bounded in-process queue
+- MySQL reads source-log events through a bounded in-process queue
   and pauses source fetching when that queue is full instead of failing closed or
   dropping events,
 - PostgreSQL remains direct-poll rather than prefetch-queue based, so sink
   pressure slows later source reads without an intermediate queue inside DBLog,
-- `runtime`, `runtime/status`, and `metrics` now expose source flow-control
+- `runtime`, `runtime/status`, and `metrics` expose source flow-control
   state such as queue depth/capacity, whether source fetching is paused, and
   whether the current pressure diagnosis looks like sink unavailability or sink
   slowdown under load.
 
 ### 5.1.2 Educational tap
 
-> **Never enable the tap in production.** The tap deliberately blocks the
-> DBLog pump thread whenever a subscriber cannot keep up: that is the
-> feature's entire purpose and the reason it exists only as a teaching
-> artefact. A slow subscriber will stall CDC for the whole runtime.
+> **Never enable the tap in production.** When a subscriber falls behind,
+> TCP backpressure blocks the DBLog pump thread so you can step through
+> windows one event at a time. Never enable it outside local teaching runs.
 
 ```properties
 dblog.tap.enabled=false
@@ -711,7 +768,7 @@ HTTP stream queue.
 
 ### 5.2 Request submission requirements
 
-HTTP request submission currently requires:
+HTTP request submission requires:
 
 - the process to report request submission as available,
 - an H2 driver on the runtime path,
@@ -722,19 +779,21 @@ HTTP request submission currently requires:
 Operational response expectations:
 
 - unknown request ids return `404 not_found`,
-- invalid `PRIMARY_KEYS` literal content that is rejected during submission-time
-  schema-aware canonicalization returns `400 bad_request`,
-- invalid `PRIMARY_KEYS` literal content that is only discovered later during
-  runtime binding marks that accepted request `FAILED` (the DBLog runtime
-  itself continues operating),
-- `TABLE` or `PRIMARY_KEYS` requests that target a table outside the current
-  captured-schema set are marked `FAILED` (the DBLog runtime itself continues
-  operating),
+- `PRIMARY_KEYS` submissions that target a table outside the current persisted
+  captured-schema set or fail submission-time schema-aware literal
+  canonicalization return `400 bad_request` synchronously without persisting a
+  request row,
+- `PRIMARY_KEYS` requests that were already persisted and later lose their
+  schema or fail typed JDBC binding during runtime execution are marked
+  `FAILED` (the DBLog runtime itself continues operating),
+- `TABLE` submissions that target a table outside the current captured-schema
+  set are accepted (`201`) and marked `FAILED` asynchronously by the runtime
+  (the DBLog runtime itself continues operating),
 - missing state-path / embedded state-store wiring returns service unavailable.
 
 ### 5.3 Lifecycle summary and kill-safe restart
 
-Current request lifecycle summary:
+Request lifecycle summary:
 
 - new submissions start as `QUEUED`,
 - the runtime transitions work to `ACTIVE`,
@@ -776,10 +835,10 @@ runtime treats schema as a selected-column contract:
   than widening the emitted row shape silently.
 
 The selected contract is the set of columns DBLog emits and fingerprints.
-Columns outside that surface are ignored: they do not appear in emitted rows and
-do not change the selected-column fingerprint. An extra supported column added
-after the contract exists is therefore treated like an ignored column if DBLog
-encounters it at a safe inspection boundary.
+Columns outside that surface are ignored, so they do not appear in emitted rows
+and do not change the selected-column fingerprint. An extra supported column
+added after the contract exists is therefore treated like an ignored column if
+DBLog encounters it at a safe inspection boundary.
 
 Startup and restart reconciliation:
 
@@ -860,7 +919,7 @@ If DBLog reports `FULL_DUMP_REQUIRED`:
 2. fix the underlying source issue if needed
 3. submit a fresh `ALL_TABLES` dump when the source is trustworthy again
 
-Current invalidation behavior:
+Invalidation behavior:
 
 - PK-drift / full-dump-required invalidation retires stale queued and active
   dump requests as `FAILED`,
@@ -881,11 +940,11 @@ Typical triggers:
 - PostgreSQL local checkpoint ahead of the server's current WAL insert position
   at startup, for example after a failover to a standby that was behind
 
-MySQL-specific limitation: the live binlog path does not parse DDL. MySQL Query
-events carry a default database and raw SQL text, so row-state- or
-schema-affecting DDL in the captured database can fail closed even when it
-targets an uncaptured table. Treat that as a conservative false positive: verify
-the source and target state, then use the same fresh full-dump recovery path.
+Because the live MySQL binlog path does not parse DDL, MySQL Query events carry
+a default database and raw SQL text, so row-state- or schema-affecting DDL in
+the captured database can fail closed even when it targets an uncaptured table.
+Treat that as a conservative false positive, verify the source and target state,
+and use the same fresh full-dump recovery path.
 
 ### 6.4 Schema uncertainty
 
@@ -905,32 +964,31 @@ stream after this runtime has confirmed its own heartbeat.
 
 On a PostgreSQL primary a committed transaction can reach the logical stream
 before new snapshots see it. DBLog therefore runs a dump or repair read only
-after every transaction that changed the read's table is visible: those it has
-already read from the log, and, at the first such read of each runtime instance
-(startup, restart, or an in-process reopen after a lost connection), those then
-holding a write lock on the table, read from `pg_locks`. The mechanism is
+after every transaction that changed the read's table is visible (those it has
+already read from the log and, at the first such read of each runtime instance,
+those holding a write lock on the table from `pg_locks`). The mechanism is
 described in `docs/adapters/postgres.md` (commit visibility).
 
 When the check does not pass within its polling budget (at most 20 s, and less
-with a short `wal_sender_timeout`), the read is skipped and nothing changes:
-the request keeps its state and progress, and window calls are retried after
+with a short `wal_sender_timeout`), the read is skipped and nothing changes.
+The request keeps its state and progress, and window calls are retried after
 1 s, doubling to 30 s while checks keep failing and resetting after the next
 completed window. Streaming continues between attempts.
 
 Expect waits:
 
-- while a synchronous standby is unavailable: commits wait for it and stay
+- **While a synchronous standby is unavailable.** Commits wait for it and stay
   invisible. DBLog's own watermark and heartbeat writes wait for it too, as
-  they always have, so the runtime loop stalls at its next such write,
-- while commits steadily take several seconds to become visible: each chunk's
-  check starts again at a 1 s budget and doubles, so with a steady 10 s delay a
-  chunk takes about 40 s, about 25 s of it with log reading paused,
-- at a runtime's first dump or repair read, behind transactions that held a
-  write lock on the read's table then: long write transactions, sessions idle
-  in transaction after writing it, and prepared transactions that wrote it. An
-  orphaned prepared transaction blocks dumps and repairs of those tables until
-  it is committed or rolled back, and a request queued behind a blocked one
-  waits too.
+  they always have, so the runtime loop stalls at its next such write.
+- **While commits steadily take several seconds to become visible.** Each
+  chunk's check starts again at a 1 s budget and doubles, so with a steady 10 s
+  delay a chunk takes about 40 s, about 25 s of it with log reading paused.
+- **At a runtime's first dump or repair read behind locked transactions.** Long
+  write transactions, sessions idle in transaction after writing the table, and
+  prepared transactions that wrote it block dumps and repairs of those tables
+  until they finish. An orphaned prepared transaction blocks dumps and repairs
+  of those tables until it is committed or rolled back, and a request queued
+  behind a blocked one waits too.
 
 What to look for:
 
@@ -943,19 +1001,19 @@ What to look for:
   (`PostgreSQL visibility capture found N running transaction(s) holding write
   locks; ...`),
 - with metrics enabled (`dblog.observability.metrics-enabled`, on by default),
-  meters tagged `adapter=postgres` in the runtime's Micrometer registry:
-  `dblog.runtime.source_visibility.check.failures.total`,
-  `dblog.runtime.source_visibility.check.duration` (polling included), and the
-  gauge `dblog.runtime.source_visibility.unconfirmed_transactions`. These are
+  meters tagged `adapter=postgres` in the runtime's Micrometer registry
+  (`dblog.runtime.source_visibility.check.failures.total`,
+  `dblog.runtime.source_visibility.check.duration` including polling, and the
+  gauge `dblog.runtime.source_visibility.unconfirmed_transactions`). These are
   not part of the curated `/api/v1/metrics` payload. A deferred window also
   counts in `dblog.runtime.chunking.chunk_read_window.failures.total`.
 
 To find the transactions named in the WARN line, match the low 32 bits of each
 id against `backend_xid` in `pg_stat_activity` or `transaction` in
 `pg_prepared_xacts` (queries in `docs/adapters/postgres.md`). End or resolve
-them, or restore the standby; dumps and repairs then resume on their own.
+them, or restore the standby, and dumps and repairs resume on their own.
 
-Related slot behavior: pgJDBC's automatic flush is off on the replication
+For slot tracking, pgJDBC's automatic flush is off on the replication
 stream, so the slot's `confirmed_flush_lsn` advances only with DBLog's own
 acknowledgements, after local state is durable. On an idle source it trails the
 server's WAL by up to about one heartbeat interval (`dblog.heartbeat.interval`)
@@ -965,7 +1023,7 @@ defaults. That small, steady lag is expected.
 
 ## 7. Canonical demos and packaged example
 
-Current canonical local demos:
+Canonical local demos:
 
 - `scripts/demo/mysql_to_ndjson.py`
 - `scripts/demo/mysql_to_postgres.py`
@@ -987,20 +1045,19 @@ against a fresh source history.
 
 The canonical demos and local host-run examples enable source reconnect retry
 for transient availability failures. Contract and correctness failures, such as
-unsupported DDL or incompatible schema changes, still fail closed by design.
-For unsupported live DDL, restart alone is not recovery: the same persisted
+unsupported DDL or incompatible schema changes, still fail closed.
+For unsupported live DDL, restart alone is not recovery because the same persisted
 state/checkpoint can replay the DDL before a fresh dump can be submitted. When
 the state store is available, destructive live DDL, a truncate that reaches
 DBLog, selected-column source metadata drift, selected-column row tuple drift,
 and live primary-key update paths record a full-dump-required signal before
-failing closed. Verify
-or rebootstrap the target, clear or replace the affected runtime state files,
-then restart and submit a fresh `ALL_TABLES` dump. Remember that
-`dblog.runtime.state-path` is an H2 file prefix, not a directory: remove
-`<state-path>.mv.db` and any `<state-path>.trace.db` / `<state-path>.lock.db`
-files, or use a new state path.
+failing closed. Verify or rebootstrap the target, clear or replace the affected
+runtime state files, then restart and submit a fresh `ALL_TABLES` dump.
+Remember that `dblog.runtime.state-path` is an H2 file prefix rather than a
+directory, so remove `<state-path>.mv.db` and any `<state-path>.trace.db` /
+`<state-path>.lock.db` files, or use a new state path.
 
-For the packaged container path, do not stop at `runtime/status`: use the
+For the packaged container path, do not stop at `runtime/status`. Use the
 packaged proof flow in [ops/docker/README.md](../ops/docker/README.md#packaged-example-deployment).
 It seeds MySQL, starts the packaged runtime, submits `ALL_TABLES`, verifies
 PostgreSQL convergence, applies a later live MySQL change, and verifies
@@ -1021,7 +1078,7 @@ Good general success signals:
 
 - request submission is available when expected,
 - queued requests drain,
-- no schema-issue escalation appears unless intentionally provoked,
+- no schema-issue escalation appears during normal runs,
 - recent logs and metrics continue to move forward,
 - source flow-control remains healthy, or if source fetching is paused because a
   bounded queue is full, the operator-facing diagnostics clearly explain whether
@@ -1090,7 +1147,7 @@ Cross-version support matrix:
 
 ## 9. Common operator failure classes
 
-Current practical interpretation:
+Practical failure interpretation:
 
 - startup preflight failures usually mean source prerequisites or credentials
   are wrong
@@ -1105,15 +1162,23 @@ Current practical interpretation:
 
 ### 9.1.1 Upgrading the DBLog binary against an existing local state store
 
-The local H2 state store does not carry a schema version. If a DBLog binary
-upgrade changes a state-store table shape, the new binary will attempt to open
-the old store and may fail mid-boot with an H2 column-shape error. This
-implementation does not auto-migrate. Operators upgrading across
-binary versions should **reset the local state files** for
-`dblog.runtime.state-path` before starting the new binary: remove
+The local H2 state store does not carry a schema version and does not run a
+general migration engine. Startup performs one narrow in-place column widening
+when opening an older store, widening `TABLE_SCHEMA_CURRENT.PRIMARY_KEY_COLUMN`
+and `TABLE_SCHEMA_OBSERVED.PRIMARY_KEY_COLUMN` to `VARCHAR(4096)` so longer
+composite primary-key descriptors fit without losing existing checkpoints or
+request history.
+
+Other incompatible upgrades still require resetting or rebuilding local files.
+That includes state-store table or column changes that have no in-place step,
+and `typed-h2` inspection-mirror upgrades across mirror table naming changes
+where an existing legacy mirror table cannot be migrated automatically. When
+upgrading across those changes, reset the local state files for
+`dblog.runtime.state-path` before starting the new binary by removing
 `<state-path>.mv.db` and any `<state-path>.trace.db` / `<state-path>.lock.db`
-files, or use a new state path. Then re-submit any long-running dump requests.
-For a production deployment, run a versioned migration outside DBLog.
+files (and the `typed-h2` mirror file when applicable), or point at a fresh
+path, then re-submit any required dump requests. For a production deployment,
+run a versioned migration outside DBLog.
 
 ### 9.1.2 Source credentials in configuration
 
@@ -1151,7 +1216,8 @@ Use this table as the first-pass operator guide.
 | Target apply keeps retrying | transient target outage or target DB not yet reachable | `runtime/status`, recent logs | restore target availability and wait for retry convergence |
 | Target apply fails hard instead of retrying | target contract breach such as missing schema/table/column or PK mismatch | recent logs, target apply spec | align target schema/privileges/PK contract, then restart or retry |
 | No requests drain after submission | runtime not processing requests or state-path mismatch | `GET /api/v1/requests`, `runtime/status` | confirm request submission path and active runtime state |
-| PostgreSQL dump or repair stays `ACTIVE` without progress, WARN `dump or repair read deferred` | transactions that changed the dumped table are not yet visible: a synchronous standby is down, or transactions holding a write lock on the table at the runtime's first dump read (sessions idle in transaction after writing it, prepared transactions) have not ended; a request queued behind a blocked one also waits | recent logs, `pg_stat_activity`, `pg_prepared_xacts`, §6.5 | restore the standby or end/resolve the named transactions; the request resumes on its own |
+| PostgreSQL dump or repair stays `ACTIVE` without progress, WARN `dump or repair read deferred` | transactions that changed the dumped table are not yet visible because a synchronous standby is down or transactions holding a write lock on the table at the runtime's first dump read (sessions idle in transaction after writing it, prepared transactions) have not ended (a request queued behind a blocked one also waits) | recent logs, `pg_stat_activity`, `pg_prepared_xacts`, §6.5 | restore the standby or end/resolve the named transactions, and the request resumes on its own |
+| Dump or repair request transitions to `FAILED` after repeated watermark-window timeouts | `dblog_meta.watermarks` is missing from a `USER_MANAGED` PostgreSQL publication or MySQL binlog filter (`lowWatermarkReceived=false`), or heavy replication lag / long source transactions prevented `HIGH` from arriving within `dblog.runtime.max-window-duration` (`lowWatermarkReceived=true`) | `GET /api/v1/requests/{requestId}`, recent WARN logs, §2.4.3 | if `lowWatermarkReceived=false`, verify `dblog_meta.watermarks` is replicated (`ALTER PUBLICATION ... ADD TABLE dblog_meta.watermarks` or MySQL binlog filter) and resubmit. If `lowWatermarkReceived=true`, let backlog drain or raise `dblog.runtime.max-window-duration` and resubmit |
 | Demo starts but no convergence happens | source not changing, dump not submitted, or target not aligned | demo log, control plane, target DB query | submit the expected request and verify target schema plus runtime health |
 
 When in doubt:

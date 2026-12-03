@@ -1,7 +1,7 @@
 # Security
 
 This repository is an implementation published under the MIT License. It
-is intentionally low-maintenance (see [CONTRIBUTING.md](CONTRIBUTING.md)), but
+has no feature roadmap or support commitment (see [CONTRIBUTING.md](CONTRIBUTING.md)), though
 concrete, reproducible security defects within the documented scope are welcome as
 private reports.
 
@@ -29,15 +29,20 @@ or coordinated disclosure.
 - bypasses of documented fail-closed boundaries (watermark invariants, schema
   drift policy, metadata-row validation, single-owner claim)
 
-## Out of scope (documented by design)
+## Out of scope
 
-The following are documented intentional limits of this implementation,
+The following are documented limits of this implementation,
 not vulnerabilities:
 
 - **No control-plane authn/authz.** The HTTP control plane binds to `127.0.0.1`
-  by default and has no built-in authentication. Exposing it beyond loopback is
-  the operator's responsibility. See
-  [docs/OPERATION.md § 5.1.1](docs/OPERATION.md).
+  by default and has no built-in authentication. To limit local browser CSRF and
+  DNS rebinding against loopback, `POST /api/v1/requests` requires
+  `Content-Type: application/json` (`415`), requests carrying a foreign `Origin`
+  or `Sec-Fetch-Site: cross-site` are rejected (`403`), and loopback listeners
+  reject non-loopback `Host` headers (`403`). Exposing the control plane beyond
+  loopback is the operator's responsibility. See
+  [docs/OPERATION.md § 5.1.1](docs/OPERATION.md) and
+  [docs/CONTROL_PLANE.md § 2](docs/CONTROL_PLANE.md).
 - **Plaintext credentials in configuration.** Source and target database
   passwords in `application.properties` are plain strings. They will appear in
   heap and thread dumps. See [docs/OPERATION.md § 9.1.2](docs/OPERATION.md).
@@ -46,8 +51,8 @@ not vulnerabilities:
   `127.0.0.1` only. Do not run them in environments where those ports are
   reachable from an untrusted network.
 - **Educational tap blocking the pump.** When `dblog.tap.enabled=true`, a slow
-  subscriber intentionally stalls the DBLog pump. That is the feature, not a
-  denial-of-service bug. See [docs/CONTROL_PLANE.md § 5.4](docs/CONTROL_PLANE.md).
+  subscriber stalls the DBLog pump via TCP backpressure. That is expected
+  behavior, not a denial-of-service bug. See [docs/CONTROL_PLANE.md § 5.4](docs/CONTROL_PLANE.md).
 - **Single-host, no HA, no fencing.** See
   [docs/OPERATION.md § 2.5](docs/OPERATION.md).
 - **Third-party patent questions.** Not a security concern for this repository.

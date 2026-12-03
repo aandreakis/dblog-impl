@@ -2,6 +2,7 @@ package io.github.aandreakis.dblog.runtime.loop;
 
 import io.github.aandreakis.dblog.adapter.api.SourceRuntime;
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
+import io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime;
 import io.github.aandreakis.dblog.core.checkpoint.CheckpointFlushPolicy;
 import io.github.aandreakis.dblog.runtime.observer.RuntimeLoopObserver;
 import io.github.aandreakis.dblog.tap.Tap;
@@ -26,6 +27,7 @@ public final class BufferedCheckpointDispatcher<TX extends SourceTransaction<?>>
   private final BufferedCheckpointAcknowledger<TX> acknowledger;
   private final RuntimeLoopObserver<TX> observer;
   private final Tap tap;
+  private String pendingRunId;
 
   public BufferedCheckpointDispatcher(
       SourceRuntime<TX> runtime, CheckpointFlushPolicy policy, Tap tap) {
@@ -63,12 +65,11 @@ public final class BufferedCheckpointDispatcher<TX extends SourceTransaction<?>>
     Objects.requireNonNull(stageLabel, "stageLabel");
     Objects.requireNonNull(transaction, "transaction");
     observer.onTransactionPersisted(stageLabel, transaction);
-    observer.onBufferedEventCountChanged(acknowledger.bufferedEventCount() + transaction.eventCount());
+    pendingRunId = currentRunId();
     Optional<TX> flushTarget = acknowledger.recordPersisted(transaction);
+    observer.onBufferedEventCountChanged(acknowledger.bufferedEventCount());
     if (flushTarget.isPresent()) {
       acknowledge(stageLabel, "batched-threshold", flushTarget.orElseThrow());
-    } else {
-      observer.onBufferedEventCountChanged(acknowledger.bufferedEventCount());
     }
   }
 
@@ -96,14 +97,41 @@ public final class BufferedCheckpointDispatcher<TX extends SourceTransaction<?>>
 
   public void markCheckpointAdvanced(TX transaction) {
     acknowledger.markCheckpointAdvanced(Objects.requireNonNull(transaction, "transaction"));
+    if (!acknowledger.hasPendingCheckpoint()) {
+      pendingRunId = null;
+    }
     observer.onBufferedEventCountChanged(acknowledger.bufferedEventCount());
   }
 
   private void acknowledge(String stageLabel, String reason, TX transaction) throws SQLException {
+    String activeRunId = currentRunId();
+    if (pendingRunId != null && !Objects.equals(pendingRunId, activeRunId)) {
+      acknowledger.markCheckpointAdvanced(transaction);
+      if (!acknowledger.hasPendingCheckpoint()) {
+        pendingRunId = null;
+      }
+      observer.onBufferedEventCountChanged(acknowledger.bufferedEventCount());
+      return;
+    }
+    int flushedEventCount = acknowledger.bufferedEventCount();
     runtime.acknowledge(transaction);
+    String runIdAfterAck = currentRunId();
+    acknowledger.markCheckpointAdvanced(transaction);
+    if (!acknowledger.hasPendingCheckpoint()) {
+      pendingRunId = null;
+    }
     observer.onBufferedEventCountChanged(acknowledger.bufferedEventCount());
+    if (activeRunId != null && !Objects.equals(activeRunId, runIdAfterAck)) {
+      return;
+    }
     observer.onCheckpointAdvanced(stageLabel, reason, transaction);
-    tap.onCheckpointAdvanced(
-        transaction.checkpointPosition(), acknowledger.bufferedEventCount(), reason);
+    tap.onCheckpointAdvanced(transaction.checkpointPosition(), flushedEventCount, reason);
+  }
+
+  private String currentRunId() {
+    if (runtime instanceof WatermarkWindowRuntime<?> watermarkRuntime) {
+      return watermarkRuntime.currentRunId();
+    }
+    return null;
   }
 }

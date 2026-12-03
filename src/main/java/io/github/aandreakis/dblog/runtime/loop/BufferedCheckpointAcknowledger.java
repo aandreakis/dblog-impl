@@ -56,15 +56,13 @@ public final class BufferedCheckpointAcknowledger<TX extends SourceTransaction<?
     return Optional.empty();
   }
 
+  /**
+   * Returns the latest pending transaction without clearing buffered state. Callers must invoke
+   * {@link #markCheckpointAdvanced(SourceTransaction)} only after checkpoint acknowledgement
+   * succeeds so a failed acknowledgement does not discard the pending checkpoint candidate.
+   */
   public Optional<TX> forceFlush() {
-    if (latestPendingTransaction == null) {
-      return Optional.empty();
-    }
-    TX flushTarget = latestPendingTransaction;
-    latestPendingTransaction = null;
-    bufferedEventCount = 0;
-    hasBufferedStartTime = false;
-    return Optional.of(flushTarget);
+    return Optional.ofNullable(latestPendingTransaction);
   }
 
   public void markCheckpointAdvanced(TX transaction) {
@@ -72,9 +70,12 @@ public final class BufferedCheckpointAcknowledger<TX extends SourceTransaction<?
     if (latestPendingTransaction == null) {
       return;
     }
-    if (compareCheckpointPositions(
+    if (transaction == latestPendingTransaction
+        || Objects.equals(
             transaction.checkpointPosition(), latestPendingTransaction.checkpointPosition())
-        >= 0) {
+        || compareCheckpointPositions(
+                transaction.checkpointPosition(), latestPendingTransaction.checkpointPosition())
+            >= 0) {
       latestPendingTransaction = null;
       bufferedEventCount = 0;
       hasBufferedStartTime = false;

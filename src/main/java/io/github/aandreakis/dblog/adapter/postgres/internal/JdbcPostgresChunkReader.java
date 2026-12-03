@@ -18,6 +18,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
@@ -26,6 +27,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -150,29 +152,53 @@ public final class JdbcPostgresChunkReader implements SourceChunkReader {
       }
     }
 
+    LinkedHashSet<PrimaryKeyTuple> exactMatchedActualKeys = new LinkedHashSet<>();
+    List<PrimaryKeyTuple> unmatchedRequestedKeys = new ArrayList<>();
+    for (PrimaryKeyTuple requestedKey : orderedKeys) {
+      if (rowsByPrimaryKey.containsKey(requestedKey)) {
+        exactMatchedActualKeys.add(requestedKey);
+      } else {
+        unmatchedRequestedKeys.add(requestedKey);
+      }
+    }
+
+    Map<PrimaryKeyTuple, PrimaryKeyTuple> equivalentActualByRequested = new LinkedHashMap<>();
+    if (!unmatchedRequestedKeys.isEmpty() && !schema.canComparePrimaryKeyOrderInMemory()) {
+      List<PrimaryKeyTuple> unclaimedActualKeys = new ArrayList<>();
+      for (PrimaryKeyTuple actualKey : rowsByPrimaryKey.keySet()) {
+        if (!exactMatchedActualKeys.contains(actualKey)) {
+          unclaimedActualKeys.add(actualKey);
+        }
+      }
+      if (unmatchedRequestedKeys.size() == 1 && unclaimedActualKeys.size() == 1) {
+        equivalentActualByRequested.put(
+            unmatchedRequestedKeys.getFirst(), unclaimedActualKeys.getFirst());
+      } else {
+        equivalentActualByRequested =
+            resolveSourceEquivalentPrimaryKeys(
+                connection,
+                schema,
+                List.copyOf(rowsByPrimaryKey.keySet()),
+                unmatchedRequestedKeys);
+      }
+    }
+
     Map<PrimaryKeyTuple, ImmutableRowImage> selectedByActualPrimaryKey = new LinkedHashMap<>();
     List<PrimaryKeyTuple> matchedRequestedKeys = new ArrayList<>();
     PrimaryKeyTuple lastPrimaryKey = null;
     for (PrimaryKeyTuple requestedKey : orderedKeys) {
-      ImmutableRowImage row = rowsByPrimaryKey.get(requestedKey);
-      if (row == null && !schema.canComparePrimaryKeyOrderInMemory()) {
-        List<ImmutableRowImage> sourceMatchedRows =
-            readTargetedRows(connection, schema, List.of(requestedKey));
-        if (sourceMatchedRows.size() > 1) {
-          throw new IllegalStateException(
-              "PostgreSQL targeted chunk read returned multiple rows for source-equivalent primary key "
-                  + requestedKey.literal()
-                  + " for "
-                  + schema.tableId().displayName());
+      PrimaryKeyTuple actualPrimaryKey =
+          rowsByPrimaryKey.containsKey(requestedKey)
+              ? requestedKey
+              : equivalentActualByRequested.get(requestedKey);
+      if (actualPrimaryKey != null) {
+        ImmutableRowImage row = rowsByPrimaryKey.get(actualPrimaryKey);
+        if (row != null) {
+          if (selectedByActualPrimaryKey.putIfAbsent(actualPrimaryKey, row) == null) {
+            lastPrimaryKey = actualPrimaryKey;
+          }
+          matchedRequestedKeys.add(requestedKey);
         }
-        row = sourceMatchedRows.isEmpty() ? null : sourceMatchedRows.getFirst();
-      }
-      if (row != null) {
-        PrimaryKeyTuple actualPrimaryKey = primaryKeyTuple(schema, row, "targeted chunk read");
-        if (selectedByActualPrimaryKey.putIfAbsent(actualPrimaryKey, row) == null) {
-          lastPrimaryKey = actualPrimaryKey;
-        }
-        matchedRequestedKeys.add(requestedKey);
       }
     }
     if (selectedByActualPrimaryKey.isEmpty()) {
@@ -189,6 +215,59 @@ public final class JdbcPostgresChunkReader implements SourceChunkReader {
             lastPrimaryKey,
             true,
             matchedRequestedKeys));
+  }
+
+  private Map<PrimaryKeyTuple, PrimaryKeyTuple> resolveSourceEquivalentPrimaryKeys(
+      Connection connection,
+      TableSchema schema,
+      List<PrimaryKeyTuple> actualKeys,
+      List<PrimaryKeyTuple> requestedKeys)
+      throws SQLException {
+    int pkWidth = schema.primaryKeyDefinitions().size();
+    int batchSize = Math.max(1, Math.min(200, 1000 / Math.max(1, pkWidth)));
+    Map<PrimaryKeyTuple, PrimaryKeyTuple> matchedByRequested = new LinkedHashMap<>();
+    for (int actualOffset = 0; actualOffset < actualKeys.size(); actualOffset += batchSize) {
+      List<PrimaryKeyTuple> actualBatch =
+          actualKeys.subList(actualOffset, Math.min(actualKeys.size(), actualOffset + batchSize));
+      for (int reqOffset = 0; reqOffset < requestedKeys.size(); reqOffset += batchSize) {
+        List<PrimaryKeyTuple> requestedBatch =
+            requestedKeys.subList(
+                reqOffset, Math.min(requestedKeys.size(), reqOffset + batchSize));
+        String sql =
+            PostgresSql.targetedPrimaryKeyEquivalenceSql(
+                schema, actualBatch.size(), requestedBatch.size());
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+          int parameterIndex = 1;
+          for (PrimaryKeyTuple requestedKey : requestedBatch) {
+            parameterIndex = bindPrimaryKeyTuple(statement, parameterIndex, schema, requestedKey);
+          }
+          for (PrimaryKeyTuple actualKey : actualBatch) {
+            parameterIndex = bindPrimaryKeyTuple(statement, parameterIndex, schema, actualKey);
+          }
+          try (ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+              PrimaryKeyTuple actualKey = readPrimaryKeyTuple(resultSet, schema);
+              for (int index = 0; index < requestedBatch.size(); index++) {
+                if (resultSet.getInt(pkWidth + 1 + index) != 0) {
+                  PrimaryKeyTuple requestedKey = requestedBatch.get(index);
+                  PrimaryKeyTuple previous =
+                      matchedByRequested.putIfAbsent(requestedKey, actualKey);
+                  if (previous != null && !previous.equals(actualKey)) {
+                    throw new IllegalStateException(
+                        "PostgreSQL targeted chunk read returned multiple rows for"
+                            + " source-equivalent primary key "
+                            + requestedKey.literal()
+                            + " for "
+                            + schema.tableId().displayName());
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return matchedByRequested;
   }
 
   private List<ImmutableRowImage> readTargetedRows(
@@ -300,9 +379,13 @@ public final class JdbcPostgresChunkReader implements SourceChunkReader {
       throws SQLException {
     List<ColumnDefinition> primaryKeyDefinitions = schema.primaryKeyDefinitions();
     for (int index = 0; index < primaryKeyDefinitions.size(); index++) {
-      statement.setObject(
-          parameterIndex++,
-          jdbcPrimaryKeyValue(primaryKeyDefinitions.get(index), primaryKeyTuple.values().get(index)));
+      ColumnDefinition column = primaryKeyDefinitions.get(index);
+      Object value = jdbcPrimaryKeyValue(column, primaryKeyTuple.values().get(index));
+      if (column.neutralType() == NeutralColumnType.ENUM_STRING) {
+        statement.setString(parameterIndex++, (String) value);
+      } else {
+        statement.setObject(parameterIndex++, value);
+      }
     }
     return parameterIndex;
   }
@@ -349,7 +432,25 @@ public final class JdbcPostgresChunkReader implements SourceChunkReader {
       // path exactly, so read the full precision.
       return resultSet.getObject(columnIndex, LocalTime.class);
     }
+    if (column.neutralType() == NeutralColumnType.TIMESTAMP) {
+      // Read TIMESTAMPTZ as OffsetDateTime (normalized to UTC Instant) and TIMESTAMP WITHOUT TIME
+      // ZONE as LocalDateTime so chunk SELECT rows match pgoutput text decoding across all JVM
+      // time zones and DST transitions.
+      if (isPostgresTimestampWithTimeZone(column.sourceType())) {
+        return resultSet.getObject(columnIndex, OffsetDateTime.class);
+      }
+      return resultSet.getObject(columnIndex, LocalDateTime.class);
+    }
     return resultSet.getObject(columnIndex);
+  }
+
+  private static boolean isPostgresTimestampWithTimeZone(String sourceType) {
+    if (sourceType == null) {
+      return false;
+    }
+    String normalized = sourceType.trim().toLowerCase(Locale.ROOT);
+    return normalized.startsWith("timestamptz")
+        || (normalized.startsWith("timestamp") && normalized.contains("with time zone"));
   }
 
   private static int queryLimit(int chunkSize) {

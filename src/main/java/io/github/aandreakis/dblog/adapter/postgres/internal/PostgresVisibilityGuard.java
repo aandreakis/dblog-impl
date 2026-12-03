@@ -248,6 +248,21 @@ public final class PostgresVisibilityGuard {
   public void awaitVisible(
       Connection connection, String firstSnapshot, Collection<TableId> readTables)
       throws SQLException {
+    awaitVisible(connection, firstSnapshot, readTables, null);
+  }
+
+  /**
+   * Returns when every tracked transaction that wrote one of {@code readTables} is visible to new
+   * snapshots; otherwise throws {@link SourceVisibilityPendingException}. Never reads the log.
+   * When {@code keepaliveAction} is provided, invokes it before and periodically during polling
+   * waits so tight {@code wal_sender_timeout} settings do not drop the replication connection.
+   */
+  public void awaitVisible(
+      Connection connection,
+      String firstSnapshot,
+      Collection<TableId> readTables,
+      Runnable keepaliveAction)
+      throws SQLException {
     if (relevantCount(readTables) == 0) {
       consecutiveFailedChecks = 0;
       return;
@@ -269,14 +284,23 @@ public final class PostgresVisibilityGuard {
       long pollStartedAt = nanoClock.getAsLong();
       long stuckAgeNanos = oldestPendingAgeNanos(pollStartedAt, readTables);
       if (stuckAgeNanos > checkLimitNanos) {
+        if (keepaliveAction != null) {
+          keepaliveAction.run();
+        }
         throw failed(pollStartedAt, true, readTables);
+      }
+      long lastKeepaliveAt = pollStartedAt;
+      long keepaliveIntervalNanos = keepaliveIntervalNanos();
+      if (keepaliveAction != null) {
+        keepaliveAction.run();
       }
       long budgetNanos = pollBudgetNanos();
       long intervalNanos = INITIAL_POLL_INTERVAL_NANOS;
       while (true) {
-        long remainingNanos = budgetNanos - (nanoClock.getAsLong() - pollStartedAt);
+        long now = nanoClock.getAsLong();
+        long remainingNanos = budgetNanos - (now - pollStartedAt);
         if (remainingNanos <= 0) {
-          throw failed(nanoClock.getAsLong(), false, readTables);
+          throw failed(now, false, readTables);
         }
         try {
           sleeper.sleepNanos(Math.min(intervalNanos, remainingNanos));
@@ -287,6 +311,11 @@ public final class PostgresVisibilityGuard {
               "Interrupted while waiting for PostgreSQL commit visibility", interrupted);
         }
         intervalNanos = Math.min(intervalNanos * 2, MAX_POLL_INTERVAL_NANOS);
+        long afterSleep = nanoClock.getAsLong();
+        if (keepaliveAction != null && afterSleep - lastKeepaliveAt >= keepaliveIntervalNanos) {
+          keepaliveAction.run();
+          lastKeepaliveAt = afterSleep;
+        }
         prune(currentSnapshot(connection));
         if (relevantCount(readTables) == 0) {
           passed();
@@ -298,6 +327,14 @@ public final class PostgresVisibilityGuard {
         checkDuration.record(nanoClock.getAsLong() - startedAt, TimeUnit.NANOSECONDS);
       }
     }
+  }
+
+  private long keepaliveIntervalNanos() {
+    long halfStatus = statusInterval.toNanos() / 2L;
+    if (halfStatus <= 0L) {
+      return TimeUnit.SECONDS.toNanos(1);
+    }
+    return Math.max(TimeUnit.MILLISECONDS.toNanos(100), halfStatus);
   }
 
   /** Prunes U with a standalone snapshot when U is not empty (after a heartbeat write). */

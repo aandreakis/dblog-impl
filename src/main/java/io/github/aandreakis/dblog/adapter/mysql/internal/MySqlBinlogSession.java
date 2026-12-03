@@ -1,8 +1,10 @@
 package io.github.aandreakis.dblog.adapter.mysql.internal;
 
+import com.github.shyiko.mysql.binlog.event.deserialization.ColumnType;
 import io.github.aandreakis.dblog.adapter.api.SourceRequiresFullDumpException;
 import io.github.aandreakis.dblog.adapter.api.SourceSchemaUncertaintyException;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlBinlogTransaction;
+import io.github.aandreakis.dblog.adapter.mysql.MySqlDialect;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlSourcePosition;
 import io.github.aandreakis.dblog.core.model.CaptureOrigin;
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
@@ -17,20 +19,27 @@ import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
 import io.github.aandreakis.dblog.core.schema.NeutralValueNormalizer;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Calendar;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -83,8 +92,14 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
 
   private static final Pattern ROW_OR_SCHEMA_AFFECTING_DDL =
       Pattern.compile(
-          "(?:TRUNCATE\\s+(?:TABLE\\s+)?|ALTER\\s+TABLE\\s+|DROP\\s+TABLE\\s+|"
-              + "RENAME\\s+TABLE\\s+|CREATE\\s+TABLE\\s+).*",
+          "(?:TRUNCATE(?:\\s+TABLE)?|ALTER\\s+TABLE|DROP\\s+TABLE|"
+              + "RENAME\\s+TABLE|CREATE\\s+TABLE|"
+              + "DROP\\s+(?:DATABASE|SCHEMA))(?:\\s+|(?=[`\"]))(.*)",
+          Pattern.DOTALL);
+
+  private static final Pattern DROP_DATABASE_DDL =
+      Pattern.compile(
+          "DROP\\s+(?:DATABASE|SCHEMA)(?:\\s+IF\\s+EXISTS)?(?:\\s+|(?=[`\"]))(.+)",
           Pattern.DOTALL);
 
   /**
@@ -113,6 +128,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
               + "(CREATE|DROP)\\s+(UNIQUE\\s+|FULLTEXT\\s+|SPATIAL\\s+)?INDEX\\s+.*|"
               // table maintenance operations that do not alter row state
               + "(ANALYZE|OPTIMIZE|REPAIR|CHECK)\\s+(NO_WRITE_TO_BINLOG\\s+|LOCAL\\s+)?TABLE\\s+.*|"
+              // session-scoped temporary tables (never mutate persistent captured table rows/schema)
+              + "(CREATE|DROP)\\s+TEMPORARY\\s+TABLE(?:\\s+|(?=[`\"]))(.*)|"
               // server/session housekeeping
               + "FLUSH(\\s+.*|$)|"
               + "SET\\s+.*|"
@@ -128,16 +145,20 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
   private final String currentRunId;
   private final String currentSourceStreamId;
   private final String sourceId;
+  private final boolean caseInsensitiveTableNames;
   private final Map<TableKey, TableSchema> schemasByActualTable;
   private final TableId watermarkTableId;
   private final TableId heartbeatTableId;
   private final MySqlBinlogStream stream;
   private final Map<Long, TableContext> tableContextsById = new HashMap<>();
   private final List<ChangeEvent> currentEvents = new ArrayList<>();
+  private final Map<XaXid, List<ChangeEvent>> preparedXaTransactions = new HashMap<>();
+  private XaXid currentXaXid;
   private String currentGtid;
   private String currentSyntheticTransactionId;
   private boolean transactionOpen;
   private boolean ownHeartbeatObserved;
+  private RuntimeException invalidatedFailure;
 
   public MySqlBinlogSession(
       String currentRunId,
@@ -145,11 +166,26 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
       String sourceId,
       List<TableSchema> capturedSchemas,
       MySqlBinlogStream stream) {
+    this(currentRunId, currentSourceStreamId, sourceId, capturedSchemas, stream, 0);
+  }
+
+  public MySqlBinlogSession(
+      String currentRunId,
+      String currentSourceStreamId,
+      String sourceId,
+      List<TableSchema> capturedSchemas,
+      MySqlBinlogStream stream,
+      int lowerCaseTableNames) {
     this.currentRunId = requireNonBlank(currentRunId, "currentRunId");
     this.currentSourceStreamId = requireNonBlank(currentSourceStreamId, "currentSourceStreamId");
     this.sourceId = requireNonBlank(sourceId, "sourceId");
     this.stream = Objects.requireNonNull(stream, "stream");
-    this.schemasByActualTable = new LinkedHashMap<>(indexSchemas(capturedSchemas));
+    if (lowerCaseTableNames < 0 || lowerCaseTableNames > 2) {
+      throw new IllegalArgumentException("lowerCaseTableNames must be in the range 0..2");
+    }
+    this.caseInsensitiveTableNames = lowerCaseTableNames != 0;
+    this.schemasByActualTable =
+        new LinkedHashMap<>(indexSchemas(capturedSchemas, this.caseInsensitiveTableNames));
     String metadataDatabaseName = metadataDatabaseName(capturedSchemas, sourceId);
     this.watermarkTableId = WatermarkMetadata.tableIdFor(metadataDatabaseName);
     this.heartbeatTableId = HeartbeatMetadata.tableIdFor(metadataDatabaseName);
@@ -157,15 +193,28 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
 
   @Override
   public Optional<MySqlBinlogTransaction> readPendingTransaction() throws SQLException {
-    while (true) {
-      Optional<MySqlBinlogMessage> maybeMessage = stream.readMessage();
-      if (maybeMessage.isEmpty()) {
-        return Optional.empty();
+    if (invalidatedFailure != null) {
+      throw new IllegalStateException(
+          "MySQL binlog streaming session was invalidated by an earlier failure",
+          invalidatedFailure);
+    }
+    try {
+      while (true) {
+        Optional<MySqlBinlogMessage> maybeMessage = stream.readMessage();
+        if (maybeMessage.isEmpty()) {
+          return Optional.empty();
+        }
+        Optional<MySqlBinlogTransaction> transaction = handleMessage(maybeMessage.orElseThrow());
+        if (transaction.isPresent()) {
+          return transaction;
+        }
       }
-      Optional<MySqlBinlogTransaction> transaction = handleMessage(maybeMessage.orElseThrow());
-      if (transaction.isPresent()) {
-        return transaction;
+    } catch (RuntimeException ex) {
+      if (transactionOpen) {
+        reset();
+        invalidatedFailure = ex;
       }
+      throw ex;
     }
   }
 
@@ -181,7 +230,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
   public void updateCapturedSchema(TableSchema schema) {
     Objects.requireNonNull(schema, "schema");
     schemasByActualTable.put(
-        new TableKey(schema.tableId().schemaName(), schema.tableId().tableName()), schema);
+        tableKey(schema.tableId().schemaName(), schema.tableId().tableName(), caseInsensitiveTableNames),
+        schema);
   }
 
   @Override
@@ -223,27 +273,44 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     if (message instanceof MySqlBinlogMessage.Commit commitMessage) {
       return commit(commitMessage.transactionId(), commitMessage.position(), commitMessage.eventTimestamp());
     }
+    if (message instanceof MySqlBinlogMessage.XaPrepare xaPrepareMessage) {
+      return handleXaPrepare(
+          XaXid.fromBytes(
+              xaPrepareMessage.formatId(), xaPrepareMessage.gtrid(), xaPrepareMessage.bqual()),
+          xaPrepareMessage.onePhase(),
+          xaPrepareMessage.position(),
+          xaPrepareMessage.eventTimestamp());
+    }
     throw new IllegalStateException(
         "Unhandled MySQL binlog message type: " + message.getClass().getName());
   }
 
   private Optional<MySqlBinlogTransaction> handleQuery(MySqlBinlogMessage.Query queryMessage) {
-    String normalizedSql = queryMessage.sql().trim().toUpperCase(java.util.Locale.ROOT);
-    if (normalizedSql.equals("BEGIN") || normalizedSql.startsWith("XA START")) {
+    String commentStrippedSql = stripSqlComments(queryMessage.sql()).trim();
+    String normalizedSql = commentStrippedSql.toUpperCase(Locale.ROOT);
+    if (normalizedSql.equals("BEGIN")) {
       beginExplicitTransaction(queryMessage.position());
       return Optional.empty();
     }
-    if (normalizedSql.equals("COMMIT") || normalizedSql.startsWith("XA COMMIT")) {
+    if (normalizedSql.equals("COMMIT")) {
       return commit(
           currentTransactionEventId(queryMessage.position()),
           queryMessage.position(),
           queryMessage.eventTimestamp());
     }
-    if (normalizedSql.equals("ROLLBACK") || normalizedSql.startsWith("XA ROLLBACK")) {
+    if (normalizedSql.equals("ROLLBACK")) {
       rollback();
       return Optional.empty();
     }
-    if (shouldIgnoreQuery(queryMessage)) {
+    Optional<String> xaCommand = matchXaCommand(normalizedSql);
+    if (xaCommand.isPresent()) {
+      return handleXaQuery(
+          xaCommand.orElseThrow(),
+          commentStrippedSql,
+          queryMessage.position(),
+          queryMessage.eventTimestamp());
+    }
+    if (shouldIgnoreQuery(queryMessage, normalizedSql)) {
       return Optional.empty();
     }
     throw SourceRequiresFullDumpException.sourceLevel(unsupportedDdlReason(queryMessage));
@@ -251,18 +318,17 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
 
   private static String unsupportedDdlReason(MySqlBinlogMessage.Query queryMessage) {
     return "MySQL binlog session encountered row-state-affecting or schema-affecting DDL that"
-        + " DBLog cannot decode (TRUNCATE, ALTER TABLE, DROP TABLE, RENAME TABLE, and"
-        + " CREATE TABLE on the captured database fail closed by design — spec §18);"
-        + " full dump required. To recover: stop DBLog, verify the target matches the current"
-        + " source state or bootstrap the target, "
+        + " DBLog cannot decode (TRUNCATE, ALTER TABLE, DROP TABLE, RENAME TABLE,"
+        + " CREATE TABLE, and DROP DATABASE on the captured database fail closed by design -"
+        + " spec §18); full dump required. To recover: stop DBLog, verify the target matches the"
+        + " current source state or bootstrap the target, "
         + resetPersistedStateRecoveryStep("this DDL")
         + ". sql="
         + queryMessage.sql();
   }
 
-  private boolean shouldIgnoreQuery(MySqlBinlogMessage.Query queryMessage) {
+  private boolean shouldIgnoreQuery(MySqlBinlogMessage.Query queryMessage, String normalizedSql) {
     String databaseName = queryMessage.databaseName();
-    String normalizedSql = queryMessage.sql().trim().toUpperCase(java.util.Locale.ROOT);
     if (databaseName == null && normalizedSql.startsWith("SET ")) {
       return true;
     }
@@ -292,6 +358,10 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
       return false;
     }
     if (databaseName != null && !isRelevantDatabase(databaseName)) {
+      if (!BENIGN_ADMIN_DDL.matcher(normalizedSql).matches()
+          && mentionsRelevantTable(normalizedSql)) {
+        return false;
+      }
       return true;
     }
     // DBLog's own metadata DML may run with the session's default database set to dblog_meta.
@@ -310,8 +380,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
                 + " stored routines/triggers/views/events, CREATE/DROP INDEX, ANALYZE/OPTIMIZE,"
                 + " FLUSH, SET, and RESET do not change captured row state or the column-surface"
                 + " fingerprint, so DBLog forwards nothing for them. Row-state- or"
-                + " schema-affecting DDL (TRUNCATE, ALTER/RENAME/DROP/CREATE TABLE) still fails"
-                + " closed. sql={}",
+                + " schema-affecting DDL (TRUNCATE, ALTER/RENAME/DROP/CREATE TABLE, DROP DATABASE)"
+                + " still fails closed. sql={}",
             sourceId,
             currentRunId,
             databaseName,
@@ -327,6 +397,15 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     if (!ROW_OR_SCHEMA_AFFECTING_DDL.matcher(normalizedSql).matches()) {
       return false;
     }
+    Matcher dropDatabase = DROP_DATABASE_DDL.matcher(normalizedSql);
+    if (dropDatabase.matches()) {
+      String targetDatabase = extractLeadingSqlIdentifier(dropDatabase.group(1));
+      if (targetDatabase != null && isRelevantDatabase(targetDatabase)) {
+        return true;
+      }
+      String databaseName = queryMessage.databaseName();
+      return databaseName != null && isRelevantDatabase(databaseName);
+    }
     String databaseName = queryMessage.databaseName();
     if (databaseName != null && isRelevantDatabase(databaseName)) {
       return true;
@@ -334,17 +413,163 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     return mentionsRelevantTable(normalizedSql);
   }
 
+  /**
+   * Strips standard SQL block comments, double-dash line comments, and hash line comments outside
+   * quoted literals and identifiers, and unwraps MySQL executable conditional comments (versioned
+   * bang-comments) so commented DDL cannot bypass fail-closed guards and commented benign admin
+   * statements are still recognized.
+   */
+  private static String stripSqlComments(String sql) {
+    int length = sql.length();
+    StringBuilder out = new StringBuilder(length);
+    boolean inExecutableComment = false;
+    boolean seenNonWhitespaceToken = false;
+    int index = 0;
+    while (index < length) {
+      char ch = sql.charAt(index);
+      if (ch == '\'' || ch == '"' || ch == '`') {
+        seenNonWhitespaceToken = true;
+        index = copyQuotedSegment(sql, index, ch, out);
+        continue;
+      }
+      if (inExecutableComment
+          && ch == '*'
+          && index + 1 < length
+          && sql.charAt(index + 1) == '/') {
+        inExecutableComment = false;
+        out.append(' ');
+        index += 2;
+        continue;
+      }
+      if (ch == '/' && index + 1 < length && sql.charAt(index + 1) == '*') {
+        if (index + 2 < length && sql.charAt(index + 2) == '!') {
+          int cursor = index + 3;
+          while (cursor < length && Character.isDigit(sql.charAt(cursor))) {
+            cursor++;
+          }
+          inExecutableComment = true;
+          out.append(' ');
+          index = cursor;
+          continue;
+        }
+        int closeIndex = sql.indexOf("*/", index + 2);
+        if (closeIndex < 0) {
+          out.append(sql, index, length);
+          break;
+        }
+        out.append(' ');
+        index = closeIndex + 2;
+        continue;
+      }
+      if (ch == '#') {
+        index = skipToLineEnd(sql, index + 1);
+        out.append(' ');
+        continue;
+      }
+      if (ch == '-' && index + 1 < length && sql.charAt(index + 1) == '-') {
+        boolean isLineComment =
+            !seenNonWhitespaceToken
+                || index + 2 == length
+                || Character.isWhitespace(sql.charAt(index + 2))
+                || Character.isISOControl(sql.charAt(index + 2));
+        if (isLineComment) {
+          index = skipToLineEnd(sql, index + 2);
+          out.append(' ');
+          continue;
+        }
+      }
+      if (!Character.isWhitespace(ch)) {
+        seenNonWhitespaceToken = true;
+      }
+      out.append(ch);
+      index++;
+    }
+    return out.toString();
+  }
+
+  private static int copyQuotedSegment(String sql, int startIndex, char quote, StringBuilder out) {
+    int length = sql.length();
+    out.append(quote);
+    int index = startIndex + 1;
+    boolean supportsBackslashEscape = quote != '`';
+    while (index < length) {
+      char ch = sql.charAt(index);
+      out.append(ch);
+      if (supportsBackslashEscape && ch == '\\' && index + 1 < length) {
+        out.append(sql.charAt(index + 1));
+        index += 2;
+        continue;
+      }
+      if (ch == quote) {
+        if (index + 1 < length && sql.charAt(index + 1) == quote) {
+          out.append(quote);
+          index += 2;
+          continue;
+        }
+        return index + 1;
+      }
+      index++;
+    }
+    return length;
+  }
+
+  private static int skipToLineEnd(String sql, int startIndex) {
+    int index = startIndex;
+    int length = sql.length();
+    while (index < length && sql.charAt(index) != '\n' && sql.charAt(index) != '\r') {
+      index++;
+    }
+    return index;
+  }
+
+  private static String extractLeadingSqlIdentifier(String fragment) {
+    String trimmed = fragment.trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    char first = trimmed.charAt(0);
+    if (first == '`' || first == '"') {
+      StringBuilder identifier = new StringBuilder();
+      int index = 1;
+      while (index < trimmed.length()) {
+        char ch = trimmed.charAt(index);
+        if (ch == first) {
+          if (index + 1 < trimmed.length() && trimmed.charAt(index + 1) == first) {
+            identifier.append(first);
+            index += 2;
+            continue;
+          }
+          return identifier.isEmpty() ? null : identifier.toString();
+        }
+        identifier.append(ch);
+        index++;
+      }
+      return identifier.isEmpty() ? null : identifier.toString();
+    }
+    int end = 0;
+    while (end < trimmed.length()) {
+      char ch = trimmed.charAt(end);
+      if (Character.isWhitespace(ch) || ch == ';') {
+        break;
+      }
+      end++;
+    }
+    return end == 0 ? null : trimmed.substring(0, end);
+  }
+
   private boolean mentionsRelevantTable(String normalizedSql) {
-    String sqlWithoutTicks = normalizedSql.replace("`", "");
+    // Replace backticks and ANSI_QUOTES double quotes with spaces so no-space quoted syntax
+    // such as TRUNCATE`appdb`.`widgets` preserves word boundaries around the database name.
+    String sqlWithoutQuotes = normalizedSql.replace('`', ' ').replace('"', ' ');
     for (TableKey key : schemasByActualTable.keySet()) {
-      if (containsQualifiedTableReference(sqlWithoutTicks, key.databaseName(), key.tableName())) {
+      if (containsQualifiedTableReference(sqlWithoutQuotes, key.databaseName(), key.tableName())) {
         return true;
       }
     }
     return containsQualifiedTableReference(
-            sqlWithoutTicks, WatermarkMetadata.SCHEMA_NAME, WatermarkMetadata.TABLE_NAME)
+            sqlWithoutQuotes, WatermarkMetadata.SCHEMA_NAME, WatermarkMetadata.TABLE_NAME)
         || containsQualifiedTableReference(
-            sqlWithoutTicks, HeartbeatMetadata.SCHEMA_NAME, HeartbeatMetadata.TABLE_NAME);
+            sqlWithoutQuotes, HeartbeatMetadata.SCHEMA_NAME, HeartbeatMetadata.TABLE_NAME);
   }
 
   private static boolean containsQualifiedTableReference(
@@ -375,8 +600,10 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     if (context.kind() == TableContextKind.IGNORED) {
       return;
     }
+    BitSet includedColumns = rowMessage.includedColumns();
     for (Object[] rowValues : rowMessage.rows()) {
-      currentEvents.addAll(decodeWriteRow(context, rowValues, rowMessage.position()));
+      currentEvents.addAll(
+          decodeWriteRow(context, rowValues, includedColumns, rowMessage.position()));
     }
   }
 
@@ -385,8 +612,16 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     if (context.kind() == TableContextKind.IGNORED) {
       return;
     }
+    BitSet includedColumnsBefore = rowMessage.includedColumnsBeforeUpdate();
+    BitSet includedColumnsAfter = rowMessage.includedColumns();
     for (MySqlBinlogMessage.RowChange rowChange : rowMessage.rows()) {
-      currentEvents.addAll(decodeUpdateRow(context, rowChange, rowMessage.position()));
+      currentEvents.addAll(
+          decodeUpdateRow(
+              context,
+              rowChange,
+              includedColumnsBefore,
+              includedColumnsAfter,
+              rowMessage.position()));
     }
   }
 
@@ -401,8 +636,9 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
           "MySQL metadata tables must not emit DELETE events: "
               + context.tableId().displayName());
     }
+    BitSet includedColumns = rowMessage.includedColumns();
     for (Object[] rowValues : rowMessage.rows()) {
-      DecodedUserRow beforeRow = decodeUserRow(context, rowValues);
+      DecodedUserRow beforeRow = decodeUserRow(context, rowValues, includedColumns);
       currentEvents.add(
           new ChangeEvent(
               context.tableId(),
@@ -419,16 +655,21 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
   }
 
   private List<ChangeEvent> decodeWriteRow(
-      TableContext context, Object[] rowValues, MySqlSourcePosition checkpointPosition) {
+      TableContext context,
+      Object[] rowValues,
+      BitSet includedColumns,
+      MySqlSourcePosition checkpointPosition) {
     if (context.kind() == TableContextKind.WATERMARK) {
+      requireFullMetadataRowImage(context, rowValues, includedColumns);
       Optional<ChangeEvent> decoded = decodeWatermarkWrite(rowValues, checkpointPosition);
       return decoded.map(List::of).orElseGet(List::of);
     }
     if (context.kind() == TableContextKind.HEARTBEAT) {
+      requireFullMetadataRowImage(context, rowValues, includedColumns);
       Optional<ChangeEvent> decoded = decodeHeartbeatWrite(rowValues, checkpointPosition);
       return decoded.map(List::of).orElseGet(List::of);
     }
-    DecodedUserRow afterRow = decodeUserRow(context, rowValues);
+    DecodedUserRow afterRow = decodeUserRow(context, rowValues, includedColumns);
     return List.of(
         new ChangeEvent(
             context.tableId(),
@@ -446,18 +687,29 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
   private List<ChangeEvent> decodeUpdateRow(
       TableContext context,
       MySqlBinlogMessage.RowChange rowChange,
+      BitSet includedColumnsBefore,
+      BitSet includedColumnsAfter,
       MySqlSourcePosition checkpointPosition) {
     if (context.kind() == TableContextKind.WATERMARK) {
+      requireFullMetadataRowImage(context, rowChange.beforeValues(), includedColumnsBefore);
+      requireFullMetadataRowImage(context, rowChange.afterValues(), includedColumnsAfter);
       Optional<ChangeEvent> decoded = decodeWatermarkUpdate(rowChange, checkpointPosition);
       return decoded.map(List::of).orElseGet(List::of);
     }
     if (context.kind() == TableContextKind.HEARTBEAT) {
+      requireFullMetadataRowImage(context, rowChange.beforeValues(), includedColumnsBefore);
+      requireFullMetadataRowImage(context, rowChange.afterValues(), includedColumnsAfter);
       Optional<ChangeEvent> decoded = decodeHeartbeatUpdate(rowChange, checkpointPosition);
       return decoded.map(List::of).orElseGet(List::of);
     }
-    DecodedUserRow beforeRow = decodeUserRow(context, rowChange.beforeValues());
-    DecodedUserRow afterRow = decodeUserRow(context, rowChange.afterValues());
-    if (!beforeRow.primaryKey().equals(afterRow.primaryKey())) {
+    DecodedUserRow beforeRow =
+        decodeUserRow(context, rowChange.beforeValues(), includedColumnsBefore);
+    DecodedUserRow afterRow = decodeUserRow(context, rowChange.afterValues(), includedColumnsAfter);
+    boolean samePrimaryKey =
+        beforeRow.primaryKeyHash() != null && afterRow.primaryKeyHash() != null
+            ? beforeRow.primaryKeyHash().equals(afterRow.primaryKeyHash())
+            : beforeRow.primaryKey().equals(afterRow.primaryKey());
+    if (!samePrimaryKey) {
       throw SourceRequiresFullDumpException.forTable(
           context.tableId(), primaryKeyUpdateRequiresFullDumpReason(context.tableId()));
     }
@@ -508,9 +760,6 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
         decodeWatermarkMetadataRow(rowChange.beforeValues());
     ImmutableRowImage afterRow =
         decodeWatermarkMetadataRow(rowChange.afterValues());
-    if (isBootstrapWatermarkRow(afterRow)) {
-      return Optional.empty();
-    }
     if (afterRow.get(WatermarkMetadata.TOKEN_COLUMN) == null) {
       throw SourceSchemaUncertaintyException.forTable(
           watermarkTableId, "MySQL watermark metadata row is missing a non-blank token value");
@@ -565,9 +814,6 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
         decodeHeartbeatMetadataRow(rowChange.beforeValues());
     ImmutableRowImage afterRow =
         decodeHeartbeatMetadataRow(rowChange.afterValues());
-    if (isBootstrapHeartbeatRow(afterRow)) {
-      return Optional.empty();
-    }
     if (afterRow.get(HeartbeatMetadata.TIMESTAMP_COLUMN) == null) {
       throw SourceSchemaUncertaintyException.forTable(
           heartbeatTableId,
@@ -655,8 +901,76 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
         && row.get(WatermarkMetadata.TOKEN_COLUMN) == null;
   }
 
-  private DecodedUserRow decodeUserRow(TableContext context, Object[] rowValues) {
+  private static void requireFullMetadataRowImage(
+      TableContext context, Object[] rowValues, BitSet includedColumns) {
     Objects.requireNonNull(rowValues, "rowValues");
+    if (includedColumns == null) {
+      return;
+    }
+    int firstMissingColumn = includedColumns.nextClearBit(0);
+    if (firstMissingColumn < context.tableColumnCount()) {
+      throw SourceRequiresFullDumpException.sourceLevel(
+          partialRowImageRequiresFullDumpReason(
+              context,
+              includedColumns,
+              rowValues.length,
+              "metadata row omitted column index " + firstMissingColumn));
+    }
+    if (includedColumns.cardinality() != rowValues.length) {
+      throw SourceRequiresFullDumpException.sourceLevel(
+          partialRowImageRequiresFullDumpReason(
+              context,
+              includedColumns,
+              rowValues.length,
+              "metadata row includedColumns cardinality "
+                  + includedColumns.cardinality()
+                  + " does not match rowValues length "
+                  + rowValues.length));
+    }
+  }
+
+  private DecodedUserRow decodeUserRow(
+      TableContext context, Object[] rowValues, BitSet includedColumns) {
+    Objects.requireNonNull(rowValues, "rowValues");
+    if (includedColumns != null) {
+      for (UserColumnPlan plan : context.userColumnPlans()) {
+        if (!includedColumns.get(plan.tupleIndex())) {
+          throw SourceRequiresFullDumpException.forTable(
+              context.tableId(),
+              partialRowImageRequiresFullDumpReason(
+                  context,
+                  includedColumns,
+                  rowValues.length,
+                  "missing selected column "
+                      + plan.columnName()
+                      + " at index "
+                      + plan.tupleIndex()));
+        }
+      }
+      int firstMissingColumn = includedColumns.nextClearBit(0);
+      if (firstMissingColumn < context.requiredTupleWidth()
+          || firstMissingColumn < context.tableColumnCount()) {
+        throw SourceRequiresFullDumpException.forTable(
+            context.tableId(),
+            partialRowImageRequiresFullDumpReason(
+                context,
+                includedColumns,
+                rowValues.length,
+                "omitted column index " + firstMissingColumn));
+      }
+      if (includedColumns.cardinality() != rowValues.length) {
+        throw SourceRequiresFullDumpException.forTable(
+            context.tableId(),
+            partialRowImageRequiresFullDumpReason(
+                context,
+                includedColumns,
+                rowValues.length,
+                "includedColumns cardinality "
+                    + includedColumns.cardinality()
+                    + " does not match rowValues length "
+                    + rowValues.length));
+      }
+    }
     if (rowValues.length < context.requiredTupleWidth()) {
       throw SourceRequiresFullDumpException.forTable(
           context.tableId(), rowTupleRequiresFullDumpReason(context, rowValues.length));
@@ -699,33 +1013,41 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
   private TableContext resolveTableContext(MySqlBinlogMessage.TableMap tableMap) {
     if (WatermarkMetadata.SCHEMA_NAME.equalsIgnoreCase(tableMap.databaseName())
         && WatermarkMetadata.TABLE_NAME.equalsIgnoreCase(tableMap.tableName())) {
+      int columnCount =
+          tableMap.columnTypes() != null ? Math.max(3, tableMap.columnTypes().length) : 3;
       return new TableContext(
-          TableContextKind.WATERMARK, watermarkTableId, null, null, null, List.of(), 0);
+          TableContextKind.WATERMARK, watermarkTableId, null, null, null, List.of(), 3, columnCount);
     }
     if (HeartbeatMetadata.SCHEMA_NAME.equalsIgnoreCase(tableMap.databaseName())
         && HeartbeatMetadata.TABLE_NAME.equalsIgnoreCase(tableMap.tableName())) {
+      int columnCount =
+          tableMap.columnTypes() != null ? Math.max(4, tableMap.columnTypes().length) : 4;
       return new TableContext(
-          TableContextKind.HEARTBEAT, heartbeatTableId, null, null, null, List.of(), 0);
+          TableContextKind.HEARTBEAT, heartbeatTableId, null, null, null, List.of(), 4, columnCount);
     }
-    TableKey key = new TableKey(tableMap.databaseName(), tableMap.tableName());
+    TableKey key =
+        tableKey(tableMap.databaseName(), tableMap.tableName(), caseInsensitiveTableNames);
     TableSchema schema = schemasByActualTable.get(key);
     if (schema == null) {
-      return new TableContext(TableContextKind.IGNORED, null, null, null, null, List.of(), 0);
+      return new TableContext(TableContextKind.IGNORED, null, null, null, null, List.of(), 0, 0);
     }
     List<String> columnNames =
         tableMap.columnNames().isEmpty()
             ? schema.columns().stream().map(ColumnDefinition::name).toList()
             : tableMap.columnNames();
-    return userTableContext(schema, columnNames);
+    return userTableContext(schema, tableMap, columnNames);
   }
 
-  private static TableContext userTableContext(TableSchema schema, List<String> columnNames) {
+  private static TableContext userTableContext(
+      TableSchema schema, MySqlBinlogMessage.TableMap tableMap, List<String> columnNames) {
     List<String> primaryKeyColumnNames =
         schema.primaryKeyDefinitions().stream()
             .map(ColumnDefinition::name)
             .toList();
     Map<String, Integer> primaryKeyIndexByName = indexByName(primaryKeyColumnNames);
     Map<String, Integer> tupleIndexByName = indexByName(columnNames);
+    TableMapColumnMetadata columnMetadata =
+        resolveTableMapColumnMetadata(schema, tableMap, columnNames);
     List<UserColumnPlan> plans = new ArrayList<>(schema.selectedColumns().size());
     List<String> rowColumnNames = new ArrayList<>();
     int requiredTupleWidth = 0;
@@ -748,8 +1070,12 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
               tupleIndex,
               rowIndex,
               primaryKeyIndex,
-              decoderFor(definition)));
+              decoderFor(schema.tableId(), definition, columnMetadata, tupleIndex)));
     }
+    int tableColumnCount =
+        tableMap.columnTypes() != null
+            ? Math.max(tableMap.columnTypes().length, requiredTupleWidth)
+            : Math.max(columnNames.size(), requiredTupleWidth);
     return new TableContext(
         TableContextKind.USER,
         schema.tableId(),
@@ -757,7 +1083,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
         RowLayout.forColumns(List.copyOf(rowColumnNames)),
         RowLayout.forColumns(primaryKeyColumnNames),
         List.copyOf(plans),
-        requiredTupleWidth);
+        requiredTupleWidth,
+        tableColumnCount);
   }
 
   private static String tableMapColumnsRequireFullDumpReason(
@@ -772,6 +1099,25 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
         + resetPersistedStateRecoveryStep("this table-map metadata")
         + ". observedTableMapColumns="
         + tableMapColumnNames;
+  }
+
+  private static String partialRowImageRequiresFullDumpReason(
+      TableContext context, BitSet includedColumns, int observedTupleWidth, String detail) {
+    return "MySQL row event for "
+        + context.tableId().displayName()
+        + " carried a partial includedColumns bitmap ("
+        + detail
+        + ", includedColumns="
+        + includedColumns
+        + ", observedTupleWidth="
+        + observedTupleWidth
+        + ", expectedColumnCount="
+        + context.tableColumnCount()
+        + "); full dump required. DBLog requires binlog_row_image=FULL so column positions cannot"
+        + " shift at runtime. To recover: restore binlog_row_image=FULL on the source, verify the"
+        + " target matches the current source state or bootstrap the target, "
+        + resetPersistedStateRecoveryStep("this partial row image")
+        + ".";
   }
 
   private static String rowTupleRequiresFullDumpReason(
@@ -890,17 +1236,420 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
 
   private void reset() {
     currentEvents.clear();
+    currentXaXid = null;
     currentGtid = null;
     currentSyntheticTransactionId = null;
     transactionOpen = false;
   }
 
-  private static Map<TableKey, TableSchema> indexSchemas(List<TableSchema> capturedSchemas) {
+  private static Optional<String> matchXaCommand(String normalizedSql) {
+    if (!normalizedSql.startsWith("XA")) {
+      return Optional.empty();
+    }
+    int pos = 2;
+    if (pos >= normalizedSql.length() || !Character.isWhitespace(normalizedSql.charAt(pos))) {
+      return Optional.empty();
+    }
+    while (pos < normalizedSql.length() && Character.isWhitespace(normalizedSql.charAt(pos))) {
+      pos++;
+    }
+    int verbStart = pos;
+    while (pos < normalizedSql.length() && Character.isLetter(normalizedSql.charAt(pos))) {
+      pos++;
+    }
+    String verb = normalizedSql.substring(verbStart, pos);
+    return switch (verb) {
+      case "START", "BEGIN", "END", "PREPARE", "COMMIT", "ROLLBACK" -> Optional.of(verb);
+      default -> Optional.empty();
+    };
+  }
+
+  private Optional<MySqlBinlogTransaction> handleXaQuery(
+      String xaVerb,
+      String commentStrippedSql,
+      MySqlSourcePosition position,
+      Instant eventTimestamp) {
+    ParsedXaStatement parsed = parseXaStatement(commentStrippedSql);
+    return switch (xaVerb) {
+      case "START", "BEGIN" -> {
+        beginXaTransaction(parsed.xid(), position);
+        yield Optional.empty();
+      }
+      case "END" -> {
+        endXaTransaction(parsed.xid());
+        yield Optional.empty();
+      }
+      case "PREPARE" -> handleXaPrepare(parsed.xid(), false, position, eventTimestamp);
+      case "COMMIT" -> commitXaTransaction(parsed.xid(), parsed.onePhase(), position, eventTimestamp);
+      case "ROLLBACK" -> {
+        rollbackXaTransaction(parsed.xid());
+        yield Optional.empty();
+      }
+      default -> throw new IllegalStateException("Unsupported MySQL XA verb: " + xaVerb);
+    };
+  }
+
+  private void beginXaTransaction(XaXid xid, MySqlSourcePosition position) {
+    if ((transactionOpen && !currentEvents.isEmpty() && !xid.equals(currentXaXid))
+        || (currentXaXid != null && !currentXaXid.equals(xid))) {
+      throw new IllegalStateException(
+          "MySQL XA START arrived before the previous active transaction finished: "
+              + (currentXaXid != null ? currentXaXid : "non-XA")
+              + " vs "
+              + xid);
+    }
+    beginExplicitTransaction(position);
+    currentXaXid = xid;
+  }
+
+  private void endXaTransaction(XaXid xid) {
+    if (currentXaXid == null) {
+      reset();
+      throw SourceRequiresFullDumpException.sourceLevel(
+          "MySQL binlog session observed XA END for XID ("
+              + xid
+              + ") without a preceding XA START on this stream; full dump required because"
+              + " partial XA row changes cannot be reconstructed safely. To recover: stop DBLog,"
+              + " verify the target matches the current source state or bootstrap the target, "
+              + resetPersistedStateRecoveryStep("this mid-stream XA END")
+              + ".");
+    }
+    if (!currentXaXid.equals(xid)) {
+      throw new IllegalStateException(
+          "MySQL XA END XID does not match active XA transaction: expected="
+              + currentXaXid
+              + " actual="
+              + xid);
+    }
+  }
+
+  private Optional<MySqlBinlogTransaction> handleXaPrepare(
+      XaXid xid,
+      boolean onePhase,
+      MySqlSourcePosition position,
+      Instant eventTimestamp) {
+    if (currentXaXid == null) {
+      reset();
+      throw SourceRequiresFullDumpException.sourceLevel(
+          "MySQL binlog session observed XA PREPARE"
+              + (onePhase ? " (ONE PHASE)" : "")
+              + " for XID ("
+              + xid
+              + ") without a preceding XA START on this stream; full dump required because"
+              + " partial XA row changes cannot be reconstructed safely. To recover: stop DBLog,"
+              + " verify the target matches the current source state or bootstrap the target, "
+              + resetPersistedStateRecoveryStep("this mid-stream XA PREPARE")
+              + ".");
+    }
+    if (!currentXaXid.equals(xid)) {
+      throw new IllegalStateException(
+          "MySQL XA PREPARE XID does not match active XA transaction: expected="
+              + currentXaXid
+              + " actual="
+              + xid);
+    }
+    if (onePhase) {
+      return commit(currentTransactionEventId(position), position, eventTimestamp);
+    }
+    preparedXaTransactions.put(xid, List.copyOf(currentEvents));
+    reset();
+    return Optional.empty();
+  }
+
+  private Optional<MySqlBinlogTransaction> commitXaTransaction(
+      XaXid xid,
+      boolean onePhase,
+      MySqlSourcePosition position,
+      Instant eventTimestamp) {
+    if (onePhase) {
+      if (currentXaXid == null) {
+        reset();
+        throw SourceRequiresFullDumpException.sourceLevel(
+            "MySQL binlog session observed XA COMMIT ONE PHASE for XID ("
+                + xid
+                + ") without a preceding XA START on this stream; full dump required because"
+                + " partial XA row changes cannot be reconstructed safely. To recover: stop DBLog,"
+                + " verify the target matches the current source state or bootstrap the target, "
+                + resetPersistedStateRecoveryStep("this mid-stream XA COMMIT ONE PHASE")
+                + ".");
+      }
+      if (!currentXaXid.equals(xid)) {
+        throw new IllegalStateException(
+            "MySQL XA COMMIT ONE PHASE XID does not match active XA transaction: expected="
+                + currentXaXid
+                + " actual="
+                + xid);
+      }
+      return commit(currentTransactionEventId(position), position, eventTimestamp);
+    }
+    if (currentXaXid != null) {
+      if (!currentXaXid.equals(xid)) {
+        throw new IllegalStateException(
+            "MySQL XA COMMIT XID does not match active XA transaction: expected="
+                + currentXaXid
+                + " actual="
+                + xid);
+      }
+      return commit(currentTransactionEventId(position), position, eventTimestamp);
+    }
+    if (!currentEvents.isEmpty()) {
+      throw new IllegalStateException(
+          "MySQL XA COMMIT arrived while an uncommitted non-XA transaction has buffered events");
+    }
+    List<ChangeEvent> preparedEvents = preparedXaTransactions.remove(xid);
+    if (preparedEvents == null) {
+      reset();
+      throw SourceRequiresFullDumpException.sourceLevel(
+          "MySQL binlog session observed XA COMMIT for an unprepared XID ("
+              + xid
+              + ") whose XA PREPARE was not observed on this stream; full dump required because"
+              + " committed XA row changes cannot be reconstructed safely. To recover: stop DBLog,"
+              + " verify the target matches the current source state or bootstrap the target, "
+              + resetPersistedStateRecoveryStep("this unprepared XA COMMIT")
+              + ".");
+    }
+    if (preparedEvents.isEmpty()) {
+      reset();
+      return Optional.empty();
+    }
+    String transactionId = currentTransactionEventId(position);
+    List<ChangeEvent> committedEvents = new ArrayList<>(preparedEvents.size());
+    for (ChangeEvent event : preparedEvents) {
+      committedEvents.add(
+          new ChangeEvent(
+              event.tableId(),
+              event.operationType(),
+              event.captureOrigin(),
+              event.primaryKey(),
+              event.beforeRow(),
+              event.afterRow(),
+              position,
+              transactionId,
+              event.dumpId(),
+              event.primaryKeyHash()));
+    }
+    MySqlBinlogTransaction transaction =
+        new MySqlBinlogTransaction(
+            transactionId, currentGtid, position, eventTimestamp, committedEvents);
+    reset();
+    return Optional.of(transaction);
+  }
+
+  private void rollbackXaTransaction(XaXid xid) {
+    if (currentXaXid != null) {
+      if (!currentXaXid.equals(xid)) {
+        throw new IllegalStateException(
+            "MySQL XA ROLLBACK XID does not match active XA transaction: expected="
+                + currentXaXid
+                + " actual="
+                + xid);
+      }
+      rollback();
+      return;
+    }
+    if (!currentEvents.isEmpty()) {
+      throw new IllegalStateException(
+          "MySQL XA ROLLBACK arrived while an uncommitted non-XA transaction has buffered events");
+    }
+    preparedXaTransactions.remove(xid);
+    reset();
+  }
+
+  private static ParsedXaStatement parseXaStatement(String sql) {
+    int pos = 2; // after "XA"
+    pos = skipWhitespace(sql, pos);
+    while (pos < sql.length() && Character.isLetter(sql.charAt(pos))) {
+      pos++;
+    }
+    pos = skipWhitespace(sql, pos);
+    ParsedHexBytes gtrid = parseXaByteLiteral(sql, pos);
+    pos = skipWhitespace(sql, gtrid.nextIndex());
+    String bqualHex = "";
+    long formatId = 1L;
+    if (pos < sql.length() && sql.charAt(pos) == ',') {
+      pos = skipWhitespace(sql, pos + 1);
+      ParsedHexBytes bqual = parseXaByteLiteral(sql, pos);
+      bqualHex = bqual.hex();
+      pos = skipWhitespace(sql, bqual.nextIndex());
+      if (pos < sql.length() && sql.charAt(pos) == ',') {
+        pos = skipWhitespace(sql, pos + 1);
+        int numStart = pos;
+        if (pos < sql.length() && (sql.charAt(pos) == '+' || sql.charAt(pos) == '-')) {
+          pos++;
+        }
+        while (pos < sql.length() && Character.isDigit(sql.charAt(pos))) {
+          pos++;
+        }
+        if (pos == numStart) {
+          throw new IllegalStateException("Malformed MySQL XA formatID in SQL: " + sql);
+        }
+        try {
+          formatId = Long.parseLong(sql.substring(numStart, pos));
+        } catch (NumberFormatException ex) {
+          throw new IllegalStateException("Malformed MySQL XA formatID in SQL: " + sql, ex);
+        }
+        if (formatId < 0L || formatId > 0xFFFF_FFFFL) {
+          throw new IllegalStateException("Malformed MySQL XA formatID in SQL: " + sql);
+        }
+        pos = skipWhitespace(sql, pos);
+      }
+    }
+    String trailing = sql.substring(pos).trim();
+    while (trailing.endsWith(";")) {
+      trailing = trailing.substring(0, trailing.length() - 1).trim();
+    }
+    boolean onePhase = trailing.toUpperCase(Locale.ROOT).matches("ONE\\s+PHASE");
+    return new ParsedXaStatement(new XaXid(formatId, gtrid.hex(), bqualHex), onePhase);
+  }
+
+  private static int skipWhitespace(String sql, int pos) {
+    while (pos < sql.length() && Character.isWhitespace(sql.charAt(pos))) {
+      pos++;
+    }
+    return pos;
+  }
+
+  private static ParsedHexBytes parseXaByteLiteral(String sql, int pos) {
+    if (pos >= sql.length()) {
+      throw new IllegalStateException("Missing MySQL XA XID literal in SQL: " + sql);
+    }
+    char ch = sql.charAt(pos);
+    if ((ch == 'X' || ch == 'x') && pos + 1 < sql.length() && sql.charAt(pos + 1) == '\'') {
+      int start = pos + 2;
+      int end = sql.indexOf('\'', start);
+      if (end < 0) {
+        throw new IllegalStateException("Unterminated hex XID literal in SQL: " + sql);
+      }
+      String hex = sql.substring(start, end).toLowerCase(Locale.ROOT);
+      if ((hex.length() & 1) != 0) {
+        throw new IllegalStateException("Odd-length hex XID literal in SQL: " + sql);
+      }
+      for (int i = 0; i < hex.length(); i++) {
+        char c = hex.charAt(i);
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+          throw new IllegalStateException("Invalid hex character in XID literal: " + sql);
+        }
+      }
+      return new ParsedHexBytes(hex, end + 1);
+    }
+    if (ch == '0' && pos + 1 < sql.length() && (sql.charAt(pos + 1) == 'x' || sql.charAt(pos + 1) == 'X')) {
+      int start = pos + 2;
+      int end = start;
+      while (end < sql.length()) {
+        char c = sql.charAt(end);
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+          end++;
+        } else {
+          break;
+        }
+      }
+      if (end == start) {
+        throw new IllegalStateException("Empty or invalid 0x hex XID literal in SQL: " + sql);
+      }
+      if (end < sql.length()) {
+        char delimiter = sql.charAt(end);
+        if (!Character.isWhitespace(delimiter) && delimiter != ',' && delimiter != ';') {
+          throw new IllegalStateException("Invalid hex character in 0x XID literal: " + sql);
+        }
+      }
+      String hex = sql.substring(start, end).toLowerCase(Locale.ROOT);
+      if ((hex.length() & 1) != 0) {
+        hex = "0" + hex;
+      }
+      return new ParsedHexBytes(hex, end);
+    }
+    if (ch == '\'' || ch == '"') {
+      char quote = ch;
+      StringBuilder decoded = new StringBuilder();
+      int idx = pos + 1;
+      boolean closed = false;
+      while (idx < sql.length()) {
+        char current = sql.charAt(idx++);
+        if (current == '\\' && idx < sql.length()) {
+          decoded.append(decodeMySqlEscape(sql.charAt(idx++)));
+        } else if (current == quote) {
+          if (idx < sql.length() && sql.charAt(idx) == quote) {
+            decoded.append(quote);
+            idx++;
+          } else {
+            closed = true;
+            break;
+          }
+        } else {
+          decoded.append(current);
+        }
+      }
+      if (!closed) {
+        throw new IllegalStateException("Unterminated string XID literal in SQL: " + sql);
+      }
+      byte[] utf8 = decoded.toString().getBytes(StandardCharsets.UTF_8);
+      return new ParsedHexBytes(HexFormat.of().formatHex(utf8), idx);
+    }
+    throw new IllegalStateException("Unsupported MySQL XA XID literal in SQL: " + sql);
+  }
+
+  private static char decodeMySqlEscape(char escaped) {
+    return switch (escaped) {
+      case '0' -> '\0';
+      case 'b' -> '\b';
+      case 'n' -> '\n';
+      case 'r' -> '\r';
+      case 't' -> '\t';
+      case 'Z' -> '\u001A';
+      case '\\' -> '\\';
+      case '\'' -> '\'';
+      case '"' -> '"';
+      default -> escaped;
+    };
+  }
+
+  private record ParsedHexBytes(String hex, int nextIndex) {}
+
+  private record ParsedXaStatement(XaXid xid, boolean onePhase) {}
+
+  private record XaXid(long formatId, String gtridHex, String bqualHex) {
+    private static XaXid fromBytes(int formatId, byte[] gtrid, byte[] bqual) {
+      HexFormat hexFormat = HexFormat.of();
+      return new XaXid(
+          Integer.toUnsignedLong(formatId),
+          hexFormat.formatHex(gtrid),
+          bqual == null ? "" : hexFormat.formatHex(bqual));
+    }
+
+    @Override
+    public String toString() {
+      return "X'" + gtridHex + "',X'" + bqualHex + "'," + formatId;
+    }
+  }
+
+  private static Map<TableKey, TableSchema> indexSchemas(
+      List<TableSchema> capturedSchemas, boolean caseInsensitiveTableNames) {
     Map<TableKey, TableSchema> indexed = new LinkedHashMap<>();
     for (TableSchema schema : capturedSchemas == null ? List.<TableSchema>of() : capturedSchemas) {
-      indexed.put(new TableKey(schema.tableId().schemaName(), schema.tableId().tableName()), schema);
+      TableKey key =
+          tableKey(
+              schema.tableId().schemaName(),
+              schema.tableId().tableName(),
+              caseInsensitiveTableNames);
+      TableSchema previous = indexed.put(key, schema);
+      if (previous != null) {
+        throw new IllegalArgumentException(
+            "MySQL captured schemas collide under server table-name casing: "
+                + previous.tableId().displayName()
+                + " vs "
+                + schema.tableId().displayName());
+      }
     }
     return Map.copyOf(indexed);
+  }
+
+  private static TableKey tableKey(
+      String databaseName, String tableName, boolean caseInsensitiveTableNames) {
+    if (caseInsensitiveTableNames) {
+      return new TableKey(
+          databaseName.toLowerCase(Locale.ROOT), tableName.toLowerCase(Locale.ROOT));
+    }
+    return new TableKey(databaseName, tableName);
   }
 
   private static String metadataDatabaseName(List<TableSchema> capturedSchemas, String fallback) {
@@ -930,7 +1679,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
       RowLayout rowLayout,
       RowLayout primaryKeyLayout,
       List<UserColumnPlan> userColumnPlans,
-      int requiredTupleWidth) {
+      int requiredTupleWidth,
+      int tableColumnCount) {
   }
 
   private record UserColumnPlan(
@@ -959,34 +1709,465 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
 
   private record TableKey(String databaseName, String tableName) {}
 
+  private record TableMapColumnMetadata(
+      MySqlBinlogMessage.TableMap tableMap,
+      Map<Integer, String[]> enumLabelsByTupleIndex,
+      Map<Integer, String[]> setLabelsByTupleIndex) {}
+
+  private static TableMapColumnMetadata resolveTableMapColumnMetadata(
+      TableSchema schema, MySqlBinlogMessage.TableMap tableMap, List<String> columnNames) {
+    Map<Integer, String[]> enumLabelsByTupleIndex = new HashMap<>();
+    Map<Integer, String[]> setLabelsByTupleIndex = new HashMap<>();
+    List<String[]> enumValues = tableMap.enumValues();
+    List<String[]> setValues = tableMap.setValues();
+    byte[] columnTypes = tableMap.columnTypes();
+    int[] columnMetadata = tableMap.columnMetadata();
+    int enumCursor = 0;
+    int setCursor = 0;
+    if (columnTypes != null) {
+      for (int index = 0; index < columnTypes.length; index++) {
+        ColumnType wireType = effectiveWireColumnType(columnTypes, columnMetadata, index);
+        if (wireType == ColumnType.ENUM) {
+          if (enumCursor < enumValues.size()) {
+            enumLabelsByTupleIndex.put(index, enumValues.get(enumCursor));
+          }
+          enumCursor++;
+        } else if (wireType == ColumnType.SET) {
+          if (setCursor < setValues.size()) {
+            setLabelsByTupleIndex.put(index, setValues.get(setCursor));
+          }
+          setCursor++;
+        }
+      }
+    } else if (!enumValues.isEmpty() || !setValues.isEmpty()) {
+      Map<String, ColumnDefinition> columnsByName = new HashMap<>();
+      for (ColumnDefinition column : schema.columns()) {
+        columnsByName.put(column.name(), column);
+      }
+      for (int index = 0; index < columnNames.size(); index++) {
+        ColumnDefinition column = columnsByName.get(columnNames.get(index));
+        if (column == null) {
+          continue;
+        }
+        if (isMysqlEnumSourceType(column.sourceType())) {
+          if (enumCursor < enumValues.size()) {
+            enumLabelsByTupleIndex.put(index, enumValues.get(enumCursor));
+          }
+          enumCursor++;
+        } else if (isMysqlSetSourceType(column.sourceType())) {
+          if (setCursor < setValues.size()) {
+            setLabelsByTupleIndex.put(index, setValues.get(setCursor));
+          }
+          setCursor++;
+        }
+      }
+    }
+    return new TableMapColumnMetadata(tableMap, enumLabelsByTupleIndex, setLabelsByTupleIndex);
+  }
+
   private static UserValueDecoder decoderFor(
-      ColumnDefinition definition) {
+      TableId tableId,
+      ColumnDefinition definition,
+      TableMapColumnMetadata columnMetadata,
+      int tupleIndex) {
     if (definition == null) {
       return SKIP_DECODER;
     }
     if (!definition.supported()) {
       return definition.primaryKey() ? RAW_VALUE_DECODER : SKIP_DECODER;
     }
+    MySqlBinlogMessage.TableMap tableMap = columnMetadata.tableMap();
     return switch (definition.neutralType()) {
       case BOOLEAN -> value -> value == null ? null : NeutralValueNormalizer.normalizeBooleanValue(value);
-      case INTEGER -> value -> value == null ? null : NeutralValueNormalizer.normalizeIntegerValue(value);
+      case INTEGER -> integerDecoderFor(definition, tableMap, tupleIndex);
       case FLOAT, DECIMAL ->
-          value -> value == null ? null : NeutralValueNormalizer.normalizeDecimalValue(value);
-      case STRING, ENUM_STRING, XML ->
+          value -> value == null ? null : NeutralValueNormalizer.normalizeNumericValue(value);
+      case STRING, XML ->
           value -> value == null ? null : NeutralValueNormalizer.normalizeStringLikeValue(value);
+      case ENUM_STRING -> enumOrSetDecoderFor(tableId, definition, columnMetadata, tupleIndex);
       case JSON -> value ->
           value == null
               ? null
               : NeutralValueNormalizer.normalizeJsonValue(
                   MySqlValueDecoder.INSTANCE.decodeJson(value));
-      case BINARY -> value -> value == null ? null : NeutralValueNormalizer.normalizeBinaryValue(value);
+      case BINARY -> {
+        int bitWidth = resolveBitWidth(tableMap, tupleIndex, definition);
+        yield value -> {
+          if (value == null) {
+            return null;
+          }
+          if (value instanceof BitSet bits) {
+            return NeutralValueNormalizer.normalizeBitSetValue(bits, bitWidth);
+          }
+          return NeutralValueNormalizer.normalizeBinaryValue(value);
+        };
+      }
       case DATE -> value -> value == null ? null : normalizeBinlogDateValue(value);
       case TIME -> value -> value == null ? null : normalizeBinlogTimeValue(value);
       case TIMESTAMP ->
-          value -> value == null ? null : NeutralValueNormalizer.normalizeTimestampValue(value);
+          isMysqlZoneAwareTimestamp(definition.sourceType())
+              ? value -> value == null ? null : normalizeBinlogTimestampValue(value)
+              : value -> value == null ? null : normalizeBinlogDatetimeValue(value);
       case UUID -> value -> value == null ? null : NeutralValueNormalizer.normalizeUuidValue(value);
       case UNSUPPORTED -> definition.primaryKey() ? RAW_VALUE_DECODER : SKIP_DECODER;
     };
+  }
+
+  private static UserValueDecoder integerDecoderFor(
+      ColumnDefinition definition, MySqlBinlogMessage.TableMap tableMap, int tupleIndex) {
+    if (isMysqlYearColumn(definition, tableMap, tupleIndex)) {
+      // MySQL YEAR encodes 0000 as wire byte 0x00 and valid non-zero years 1901..2155 as 0x01..0xFF.
+      // mysql-binlog-connector-java's AbstractRowsEventDataDeserializer.deserializeYear adds 1900
+      // unconditionally (returning 1900 for 0x00), whereas JDBC getInt returns 0. Since 1900 is not
+      // a valid MySQL YEAR value, mapping 1900 back to 0 aligns binlog decoding with SELECT chunks.
+      return value -> {
+        if (value == null) {
+          return null;
+        }
+        Object normalized = NeutralValueNormalizer.normalizeIntegerValue(value);
+        if (normalized instanceof Long longValue && longValue == 1900L) {
+          return 0L;
+        }
+        return normalized;
+      };
+    }
+    boolean unsigned =
+        tableMap.signedness() != null
+            ? tableMap.signedness().get(tupleIndex)
+            : isUnsignedSourceType(definition.sourceType());
+    int bitWidth = unsigned ? resolveIntegerBitWidth(tableMap, tupleIndex, definition) : 0;
+    if (!unsigned || bitWidth <= 0) {
+      return value -> value == null ? null : NeutralValueNormalizer.normalizeIntegerValue(value);
+    }
+    return value -> value == null ? null : normalizeUnsignedBinlogInteger(value, bitWidth);
+  }
+
+  private static boolean isMysqlYearColumn(
+      ColumnDefinition definition, MySqlBinlogMessage.TableMap tableMap, int tupleIndex) {
+    ColumnType wireType =
+        effectiveWireColumnType(tableMap.columnTypes(), tableMap.columnMetadata(), tupleIndex);
+    if (wireType == ColumnType.YEAR) {
+      return true;
+    }
+    String sourceType = definition.sourceType();
+    return sourceType != null && sourceType.trim().toLowerCase(Locale.ROOT).startsWith("year");
+  }
+
+  private static Object normalizeUnsignedBinlogInteger(Object value, int bitWidth) {
+    if (value instanceof Byte
+        || value instanceof Short
+        || value instanceof Integer
+        || value instanceof Long) {
+      long raw = ((Number) value).longValue();
+      if (raw >= 0L) {
+        return raw;
+      }
+      return switch (bitWidth) {
+        case 8 -> raw & 0xFFL;
+        case 16 -> raw & 0xFFFFL;
+        case 24 -> raw & 0xFF_FFFFL;
+        case 32 -> Integer.toUnsignedLong((int) raw);
+        case 64 -> BigInteger.valueOf(raw & Long.MAX_VALUE).setBit(63);
+        default -> NeutralValueNormalizer.normalizeIntegerValue(value);
+      };
+    }
+    return NeutralValueNormalizer.normalizeIntegerValue(value);
+  }
+
+  private static boolean isUnsignedSourceType(String sourceType) {
+    if (sourceType == null) {
+      return false;
+    }
+    String normalized = sourceType.toLowerCase(Locale.ROOT);
+    return normalized.contains("unsigned") || normalized.contains("zerofill");
+  }
+
+  private static int resolveIntegerBitWidth(
+      MySqlBinlogMessage.TableMap tableMap, int tupleIndex, ColumnDefinition definition) {
+    ColumnType wireType =
+        effectiveWireColumnType(tableMap.columnTypes(), tableMap.columnMetadata(), tupleIndex);
+    if (wireType != null) {
+      int fromWire =
+          switch (wireType) {
+            case TINY -> 8;
+            case SHORT -> 16;
+            case INT24 -> 24;
+            case LONG -> 32;
+            case LONGLONG -> 64;
+            default -> 0;
+          };
+      if (fromWire > 0) {
+        return fromWire;
+      }
+    }
+    String normalized = definition.sourceType().trim().toLowerCase(Locale.ROOT);
+    if (normalized.startsWith("tinyint")) {
+      return 8;
+    }
+    if (normalized.startsWith("smallint")) {
+      return 16;
+    }
+    if (normalized.startsWith("mediumint")) {
+      return 24;
+    }
+    if (normalized.startsWith("int") || normalized.startsWith("integer")) {
+      return 32;
+    }
+    if (normalized.startsWith("bigint")) {
+      return 64;
+    }
+    return 0;
+  }
+
+  private static UserValueDecoder enumOrSetDecoderFor(
+      TableId tableId,
+      ColumnDefinition definition,
+      TableMapColumnMetadata columnMetadata,
+      int tupleIndex) {
+    MySqlBinlogMessage.TableMap tableMap = columnMetadata.tableMap();
+    ColumnType wireType =
+        effectiveWireColumnType(tableMap.columnTypes(), tableMap.columnMetadata(), tupleIndex);
+    boolean isSet = wireType == ColumnType.SET || isMysqlSetSourceType(definition.sourceType());
+    boolean isEnum = !isSet && (wireType == ColumnType.ENUM || isMysqlEnumSourceType(definition.sourceType()));
+    if (isSet) {
+      String[] labels = columnMetadata.setLabelsByTupleIndex().get(tupleIndex);
+      if (labels == null || labels.length == 0) {
+        labels = parseEnumOrSetMembers(definition.sourceType());
+      }
+      String[] resolvedLabels = labels;
+      return value -> value == null ? null : decodeSetValue(tableId, definition.name(), resolvedLabels, value);
+    }
+    if (isEnum) {
+      String[] labels = columnMetadata.enumLabelsByTupleIndex().get(tupleIndex);
+      if (labels == null || labels.length == 0) {
+        labels = parseEnumOrSetMembers(definition.sourceType());
+      }
+      String[] resolvedLabels = labels;
+      return value -> value == null ? null : decodeEnumValue(tableId, definition.name(), resolvedLabels, value);
+    }
+    return value -> value == null ? null : NeutralValueNormalizer.normalizeStringLikeValue(value);
+  }
+
+  private static String decodeEnumValue(
+      TableId tableId, String columnName, String[] labels, Object value) {
+    if (value instanceof Number number) {
+      long ordinal;
+      if (number instanceof BigInteger bigInteger) {
+        if (bigInteger.compareTo(BigInteger.ZERO) == 0) {
+          return "";
+        }
+        if (labels != null
+            && bigInteger.signum() > 0
+            && bigInteger.compareTo(BigInteger.valueOf(labels.length)) <= 0) {
+          return labels[bigInteger.intValueExact() - 1];
+        }
+        throw SourceRequiresFullDumpException.forTable(
+            tableId,
+            "MySQL ENUM column "
+                + tableId.displayName()
+                + "."
+                + columnName
+                + " ordinal "
+                + bigInteger
+                + " cannot be resolved against known metadata (memberCount="
+                + (labels == null ? 0 : labels.length)
+                + "); full dump required.");
+      }
+      ordinal = number.longValue();
+      if (ordinal == 0L) {
+        return "";
+      }
+      if (labels != null && ordinal >= 1L && ordinal <= labels.length) {
+        return labels[(int) (ordinal - 1L)];
+      }
+      throw SourceRequiresFullDumpException.forTable(
+          tableId,
+          "MySQL ENUM column "
+              + tableId.displayName()
+              + "."
+              + columnName
+              + " ordinal "
+              + ordinal
+              + " cannot be resolved against known metadata (memberCount="
+              + (labels == null ? 0 : labels.length)
+              + "); full dump required.");
+    }
+    return NeutralValueNormalizer.normalizeStringLikeValue(value);
+  }
+
+  private static String decodeSetValue(
+      TableId tableId, String columnName, String[] labels, Object value) {
+    if (value instanceof Number number) {
+      long mask = number.longValue();
+      if (mask == 0L) {
+        return "";
+      }
+      if (labels == null) {
+        throw SourceRequiresFullDumpException.forTable(
+            tableId,
+            "MySQL SET column "
+                + tableId.displayName()
+                + "."
+                + columnName
+                + " bitmask "
+                + Long.toUnsignedString(mask)
+                + " cannot be resolved because no SET member labels are available; full dump required.");
+      }
+      StringBuilder joined = new StringBuilder();
+      for (int bit = 0; bit < 64; bit++) {
+        if ((mask & (1L << bit)) != 0L) {
+          if (bit >= labels.length) {
+            throw SourceRequiresFullDumpException.forTable(
+                tableId,
+                "MySQL SET column "
+                    + tableId.displayName()
+                    + "."
+                    + columnName
+                    + " bit index "
+                    + bit
+                    + " exceeds known member count "
+                    + labels.length
+                    + "; full dump required.");
+          }
+          if (!joined.isEmpty()) {
+            joined.append(',');
+          }
+          joined.append(labels[bit]);
+        }
+      }
+      return joined.toString();
+    }
+    return NeutralValueNormalizer.normalizeStringLikeValue(value);
+  }
+
+  private static ColumnType effectiveWireColumnType(
+      byte[] columnTypes, int[] columnMetadata, int columnIndex) {
+    if (columnTypes == null || columnIndex < 0 || columnIndex >= columnTypes.length) {
+      return null;
+    }
+    int typeCode = Byte.toUnsignedInt(columnTypes[columnIndex]);
+    if (typeCode == ColumnType.STRING.getCode()
+        && columnMetadata != null
+        && columnIndex < columnMetadata.length) {
+      int meta = columnMetadata[columnIndex];
+      if (meta >= 256) {
+        int meta0 = meta >>> 8;
+        if ((meta0 & 0x30) != 0x30) {
+          typeCode = meta0 | 0x30;
+        } else if (meta0 == ColumnType.ENUM.getCode() || meta0 == ColumnType.SET.getCode()) {
+          typeCode = meta0;
+        }
+      }
+    }
+    return ColumnType.byCode(typeCode);
+  }
+
+  private static boolean isMysqlEnumSourceType(String sourceType) {
+    return matchesMysqlTypePrefix(sourceType, "enum");
+  }
+
+  private static boolean isMysqlSetSourceType(String sourceType) {
+    return matchesMysqlTypePrefix(sourceType, "set");
+  }
+
+  private static boolean matchesMysqlTypePrefix(String sourceType, String keyword) {
+    if (sourceType == null) {
+      return false;
+    }
+    String normalized = sourceType.trim().toLowerCase(Locale.ROOT);
+    if (!normalized.startsWith(keyword)) {
+      return false;
+    }
+    int index = keyword.length();
+    while (index < normalized.length() && Character.isWhitespace(normalized.charAt(index))) {
+      index++;
+    }
+    return index == normalized.length() || normalized.charAt(index) == '(';
+  }
+
+  private static String[] parseEnumOrSetMembers(String sourceType) {
+    if (sourceType == null) {
+      return null;
+    }
+    int open = sourceType.indexOf('(');
+    int close = sourceType.lastIndexOf(')');
+    if (open < 0 || close <= open) {
+      return null;
+    }
+    List<String> members = new ArrayList<>();
+    int index = open + 1;
+    boolean expectAnotherMember = false;
+    while (index < close) {
+      while (index < close && Character.isWhitespace(sourceType.charAt(index))) {
+        index++;
+      }
+      if (index >= close) {
+        break;
+      }
+      if (sourceType.charAt(index) != '\'') {
+        return null;
+      }
+      expectAnotherMember = false;
+      index++;
+      StringBuilder label = new StringBuilder();
+      boolean closed = false;
+      while (index < close) {
+        char ch = sourceType.charAt(index);
+        if (ch == '\'') {
+          if (index + 1 < close && sourceType.charAt(index + 1) == '\'') {
+            label.append('\'');
+            index += 2;
+          } else {
+            index++;
+            closed = true;
+            break;
+          }
+        } else if (ch == '\\' && index + 1 < close) {
+          label.append(sourceType.charAt(index + 1));
+          index += 2;
+        } else {
+          label.append(ch);
+          index++;
+        }
+      }
+      if (!closed) {
+        return null;
+      }
+      members.add(label.toString());
+      while (index < close && Character.isWhitespace(sourceType.charAt(index))) {
+        index++;
+      }
+      if (index < close) {
+        if (sourceType.charAt(index) != ',') {
+          return null;
+        }
+        expectAnotherMember = true;
+        index++;
+      }
+    }
+    if (expectAnotherMember || members.isEmpty()) {
+      return null;
+    }
+    return members.toArray(String[]::new);
+  }
+
+  private static int resolveBitWidth(
+      MySqlBinlogMessage.TableMap tableMap, int tupleIndex, ColumnDefinition definition) {
+    byte[] columnTypes = tableMap.columnTypes();
+    int[] columnMetadata = tableMap.columnMetadata();
+    if (columnTypes != null
+        && columnMetadata != null
+        && tupleIndex >= 0
+        && tupleIndex < columnTypes.length
+        && tupleIndex < columnMetadata.length
+        && Byte.toUnsignedInt(columnTypes[tupleIndex]) == ColumnType.BIT.getCode()) {
+      int meta = columnMetadata[tupleIndex];
+      int wireBitWidth = ((meta >>> 8) * 8) + (meta & 0xFF);
+      if (wireBitWidth > 0) {
+        return wireBitWidth;
+      }
+    }
+    return MySqlDialect.bitWidth(definition.sourceType()).orElse(0);
   }
 
   /**
@@ -999,6 +2180,18 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
    * supported primary-key type, so the two origins would also key differently.
    */
   private static Object normalizeBinlogDateValue(Object value) {
+    if (value instanceof Long epochMicros) {
+      long epochMilli = Math.floorDiv(epochMicros, 1_000L);
+      if (epochMilli >= GREGORIAN_CUTOVER_EPOCH_MILLI) {
+        return epochMicrosToInstant(epochMicros).atOffset(ZoneOffset.UTC).toLocalDate();
+      }
+      Calendar calendar = Calendar.getInstance(GMT_TIMEZONE);
+      calendar.setTimeInMillis(epochMilli);
+      return LocalDate.of(
+          calendar.get(Calendar.YEAR),
+          calendar.get(Calendar.MONTH) + 1,
+          calendar.get(Calendar.DAY_OF_MONTH));
+    }
     if (value instanceof java.sql.Date date) {
       long epochMilli = date.getTime();
       if (epochMilli >= GREGORIAN_CUTOVER_EPOCH_MILLI) {
@@ -1007,7 +2200,7 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
       // Before the cutover the connector builds the epoch with a GMT GregorianCalendar, which is
       // Julian there, so a proleptic-Gregorian reading drifts (ten days by the 16th century) in
       // every zone including UTC. MySQL DATE reaches back to 1000-01-01, so this is reachable.
-      // Calendar is not thread-safe and is mutated here; allocate fresh, as the chunk reader does.
+      // Calendar is not thread-safe and is mutated here, so allocate fresh as the chunk reader does.
       Calendar calendar = Calendar.getInstance(GMT_TIMEZONE);
       calendar.setTimeInMillis(epochMilli);
       return LocalDate.of(
@@ -1018,27 +2211,84 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     return NeutralValueNormalizer.normalizeDateValue(value);
   }
 
-  /**
-   * The binlog and the JDBC driver disagree about what the epoch inside a {@code java.sql.Time}
-   * means, so TIME cannot be normalized by the shared, dialect-free path.
-   *
-   * <p>{@link #normalizeBinlogDateValue} is the DATE half of the same problem.
-   *
-   * <p>{@code AbstractRowsEventDataDeserializer#deserializeTimeV2} builds the value through {@code
-   * UnixTime.from(...)} — a GMT-based epoch — and wraps it in a {@code java.sql.Time}. The shared
-   * normalizer reads such a value with {@code Time#toLocalTime()}, which is correct for the chunk
-   * path (Connector/J builds the same type from wall-clock fields in the JVM zone) but reinterprets
-   * the binlog's GMT epoch in the JVM default zone, shifting every LOG-origin time-of-day off the
-   * true wall clock. Extract the GMT wall clock explicitly here instead, leaving the chunk path's
-   * convention untouched, so both capture origins agree in any JVM zone.
-   *
-   * <p>{@code Time#toInstant()} is not an option — {@code java.sql.Time} overrides it to throw
-   * {@link UnsupportedOperationException}.
-   */
   private static Object normalizeBinlogTimeValue(Object value) {
+    if (value instanceof Long epochMicros) {
+      return epochMicrosToInstant(epochMicros).atOffset(ZoneOffset.UTC).toLocalTime();
+    }
     if (value instanceof java.sql.Time time) {
       return Instant.ofEpochMilli(time.getTime()).atOffset(ZoneOffset.UTC).toLocalTime();
     }
     return NeutralValueNormalizer.normalizeTimeValue(value);
+  }
+
+  private static Object normalizeBinlogTimestampValue(Object value) {
+    if (value instanceof Long epochMicros) {
+      return epochMicrosToInstant(epochMicros);
+    }
+    return NeutralValueNormalizer.normalizeTimestampValue(value);
+  }
+
+  private static boolean isMysqlZoneAwareTimestamp(String sourceType) {
+    return sourceType != null && sourceType.trim().toLowerCase(Locale.ROOT).startsWith("timestamp");
+  }
+
+  /**
+   * Decodes MySQL {@code DATETIME} binlog values as zone-less {@link LocalDateTime} to match the
+   * JDBC chunk reader. With {@code DATE_AND_TIME_AS_LONG_MICRO} enabled, the connector delivers
+   * GMT-based epoch microseconds (with Julian-Gregorian cutover below 1582-10-15). Also retains
+   * support for {@link java.util.Date} and {@link java.sql.Timestamp} inputs.
+   */
+  private static Object normalizeBinlogDatetimeValue(Object value) {
+    if (value instanceof LocalDateTime localDateTime) {
+      return localDateTime;
+    }
+    if (value instanceof Long epochMicros) {
+      long epochMilli = Math.floorDiv(epochMicros, 1_000L);
+      if (epochMilli >= GREGORIAN_CUTOVER_EPOCH_MILLI) {
+        return epochMicrosToInstant(epochMicros).atOffset(ZoneOffset.UTC).toLocalDateTime();
+      }
+      int subMilliMicros = (int) Math.floorMod(epochMicros, 1_000L);
+      Calendar calendar = Calendar.getInstance(GMT_TIMEZONE);
+      calendar.setTimeInMillis(epochMilli);
+      int nanos = calendar.get(Calendar.MILLISECOND) * 1_000_000 + subMilliMicros * 1_000;
+      return LocalDateTime.of(
+          calendar.get(Calendar.YEAR),
+          calendar.get(Calendar.MONTH) + 1,
+          calendar.get(Calendar.DAY_OF_MONTH),
+          calendar.get(Calendar.HOUR_OF_DAY),
+          calendar.get(Calendar.MINUTE),
+          calendar.get(Calendar.SECOND),
+          nanos);
+    }
+    if (value instanceof java.util.Date date) {
+      long epochMilli = date.getTime();
+      if (epochMilli >= GREGORIAN_CUTOVER_EPOCH_MILLI) {
+        if (value instanceof java.sql.Timestamp timestamp) {
+          return timestamp.toInstant().atOffset(ZoneOffset.UTC).toLocalDateTime();
+        }
+        return Instant.ofEpochMilli(epochMilli).atOffset(ZoneOffset.UTC).toLocalDateTime();
+      }
+      Calendar calendar = Calendar.getInstance(GMT_TIMEZONE);
+      calendar.setTimeInMillis(epochMilli);
+      int nanos =
+          value instanceof java.sql.Timestamp timestamp
+              ? timestamp.getNanos()
+              : calendar.get(Calendar.MILLISECOND) * 1_000_000;
+      return LocalDateTime.of(
+          calendar.get(Calendar.YEAR),
+          calendar.get(Calendar.MONTH) + 1,
+          calendar.get(Calendar.DAY_OF_MONTH),
+          calendar.get(Calendar.HOUR_OF_DAY),
+          calendar.get(Calendar.MINUTE),
+          calendar.get(Calendar.SECOND),
+          nanos);
+    }
+    return NeutralValueNormalizer.normalizeLocalDateTimeValue(value);
+  }
+
+  private static Instant epochMicrosToInstant(long epochMicros) {
+    long epochSecond = Math.floorDiv(epochMicros, 1_000_000L);
+    long nanoAdjustment = Math.floorMod(epochMicros, 1_000_000L) * 1_000L;
+    return Instant.ofEpochSecond(epochSecond, nanoAdjustment);
   }
 }

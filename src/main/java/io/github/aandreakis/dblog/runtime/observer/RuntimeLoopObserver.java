@@ -1,13 +1,19 @@
 package io.github.aandreakis.dblog.runtime.observer;
 
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
+import io.github.aandreakis.dblog.core.model.ChangeEvent;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.request.ScheduledRequestBatch;
 import java.time.Instant;
+import java.util.List;
 
 public interface RuntimeLoopObserver<TX extends SourceTransaction<?>> {
   default void onTransactionPersisted(String stageLabel, TX transaction) {}
 
   default void onCheckpointAdvanced(String stageLabel, String reason, TX transaction) {}
+
+  default void onInWindowLogBatch(
+      String requestId, TableId activeTableId, TX transaction, List<ChangeEvent> logEvents) {}
 
   default void onRequestBatch(ScheduledRequestBatch<TX> batch) {}
 
@@ -26,6 +32,15 @@ public interface RuntimeLoopObserver<TX extends SourceTransaction<?>> {
    */
   default void onEventSinkAppendSucceeded(
       String stageLabel, Instant sourceCommitTimestamp, int eventCount, long appendNanos) {}
+
+  default void onEventSinkAppendSucceeded(
+      String stageLabel,
+      Instant sourceCommitTimestamp,
+      int eventCount,
+      long appendNanos,
+      String lastSourcePosition) {
+    onEventSinkAppendSucceeded(stageLabel, sourceCommitTimestamp, eventCount, appendNanos);
+  }
 
   default void onEventSinkAppendFailed(
       String stageLabel,

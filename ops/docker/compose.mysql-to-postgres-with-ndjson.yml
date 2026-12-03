@@ -4,6 +4,8 @@
 # This file layers on top of compose.yml, which owns the local database fixtures.
 services:
   dblog:
+    # Override DBLOG_UID and DBLOG_GID on Linux hosts whose user UID/GID is not 1000:1000.
+    user: "${DBLOG_UID:-1000}:${DBLOG_GID:-1000}"
     build:
       context: ../..
       dockerfile: Dockerfile

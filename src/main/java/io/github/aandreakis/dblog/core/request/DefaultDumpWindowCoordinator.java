@@ -17,6 +17,7 @@ import io.github.aandreakis.dblog.tap.Tap;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * Coordinates one range chunk of a dump request inside a source watermark window.
@@ -34,15 +35,13 @@ import java.util.Optional;
 public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
     implements DumpWindowCoordinator<TX> {
   private final String adapterLabel;
-  private final String transactionLabel;
   private final WatermarkWindowRuntime<TX> runtime;
   private final DumpProgressRepository dumpProgress;
   private final SchemaStateRepository schemas;
   private final SourceChunkReader chunkReader;
   private final WindowReconciler windowReconciler;
   private final SchemaPolicyEngine schemaPolicyEngine;
-  private final Duration transactionWaitTimeout;
-  private final Duration pollInterval;
+  private final WindowTransactionWaiter<TX> transactionWaiter;
   private final Tap tap;
 
   public DefaultDumpWindowCoordinator(
@@ -56,24 +55,137 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
       Duration transactionWaitTimeout,
       Duration pollInterval,
       Tap tap) {
+    this(
+        adapterLabel,
+        transactionLabel,
+        runtime,
+        dumpProgress,
+        schemas,
+        chunkReader,
+        windowReconciler,
+        transactionWaitTimeout,
+        WindowTransactionWaiter.defaultMaxWindowDuration(transactionWaitTimeout),
+        pollInterval,
+        tap,
+        System::nanoTime,
+        WindowTransactionWaiter.Sleeper.threadSleep());
+  }
+
+  public DefaultDumpWindowCoordinator(
+      String adapterLabel,
+      String transactionLabel,
+      WatermarkWindowRuntime<TX> runtime,
+      DumpProgressRepository dumpProgress,
+      SchemaStateRepository schemas,
+      SourceChunkReader chunkReader,
+      WindowReconciler windowReconciler,
+      Duration transactionWaitTimeout,
+      Duration maxWindowDuration,
+      Duration pollInterval,
+      Tap tap) {
+    this(
+        adapterLabel,
+        transactionLabel,
+        runtime,
+        dumpProgress,
+        schemas,
+        chunkReader,
+        windowReconciler,
+        transactionWaitTimeout,
+        maxWindowDuration,
+        pollInterval,
+        tap,
+        System::nanoTime,
+        WindowTransactionWaiter.Sleeper.threadSleep());
+  }
+
+  DefaultDumpWindowCoordinator(
+      String adapterLabel,
+      String transactionLabel,
+      WatermarkWindowRuntime<TX> runtime,
+      DumpProgressRepository dumpProgress,
+      SchemaStateRepository schemas,
+      SourceChunkReader chunkReader,
+      WindowReconciler windowReconciler,
+      Duration transactionWaitTimeout,
+      Duration pollInterval,
+      Tap tap,
+      LongSupplier nanoClock,
+      WindowTransactionWaiter.Sleeper sleeper) {
+    this(
+        adapterLabel,
+        transactionLabel,
+        runtime,
+        dumpProgress,
+        schemas,
+        chunkReader,
+        windowReconciler,
+        transactionWaitTimeout,
+        WindowTransactionWaiter.defaultMaxWindowDuration(transactionWaitTimeout),
+        pollInterval,
+        tap,
+        nanoClock,
+        sleeper);
+  }
+
+  DefaultDumpWindowCoordinator(
+      String adapterLabel,
+      String transactionLabel,
+      WatermarkWindowRuntime<TX> runtime,
+      DumpProgressRepository dumpProgress,
+      SchemaStateRepository schemas,
+      SourceChunkReader chunkReader,
+      WindowReconciler windowReconciler,
+      Duration transactionWaitTimeout,
+      Duration maxWindowDuration,
+      Duration pollInterval,
+      Tap tap,
+      LongSupplier nanoClock,
+      WindowTransactionWaiter.Sleeper sleeper) {
     this.adapterLabel = requireNonBlank(adapterLabel, "adapterLabel");
-    this.transactionLabel = requireNonBlank(transactionLabel, "transactionLabel");
+    String requiredTransactionLabel = requireNonBlank(transactionLabel, "transactionLabel");
     this.runtime = Objects.requireNonNull(runtime, "runtime");
     this.dumpProgress = Objects.requireNonNull(dumpProgress, "dumpProgress");
     this.schemas = Objects.requireNonNull(schemas, "schemas");
     this.chunkReader = Objects.requireNonNull(chunkReader, "chunkReader");
     this.windowReconciler = Objects.requireNonNull(windowReconciler, "windowReconciler");
     this.schemaPolicyEngine = new SchemaPolicyEngine();
-    this.transactionWaitTimeout = positiveDuration(transactionWaitTimeout, "transactionWaitTimeout");
-    this.pollInterval = positiveDuration(pollInterval, "pollInterval");
+    this.transactionWaiter =
+        new WindowTransactionWaiter<>(
+            this.adapterLabel,
+            requiredTransactionLabel,
+            "dump window",
+            this.runtime,
+            transactionWaitTimeout,
+            maxWindowDuration,
+            pollInterval,
+            nanoClock,
+            sleeper);
     this.tap = Objects.requireNonNull(tap, "tap");
+  }
+
+  @Override
+  public Duration transactionWaitTimeout() {
+    return transactionWaiter.idleWaitTimeout();
+  }
+
+  public Duration maxWindowDuration() {
+    return transactionWaiter.maxWindowDuration();
   }
 
   @Override
   public Optional<DumpWindowOutcome<TX>> coordinateNextTableChunk(
       String jobId, TableSchema schema, int chunkSize) {
+    return coordinateNextTableChunk(
+        jobId, schema, chunkSize, new WindowLogConsumer.Buffering<>());
+  }
+
+  @Override
+  public Optional<DumpWindowOutcome<TX>> coordinateNextTableChunk(
+      String jobId, TableSchema schema, int chunkSize, WindowLogConsumer<TX> logConsumer) {
     requireNonBlank(jobId, "jobId");
     Objects.requireNonNull(schema, "schema");
+    Objects.requireNonNull(logConsumer, "logConsumer");
     if (chunkSize <= 0) {
       throw new IllegalArgumentException("chunkSize must be > 0");
     }
@@ -99,6 +211,7 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
       dumpProgress.save(progress);
     }
     boolean activeProgressPersisted = false;
+    boolean windowAttemptStarted = false;
     try {
       if (hasReachedRequestUpperBound(progress, schema)) {
         return Optional.empty();
@@ -113,10 +226,11 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
       // table. We still drive the in-flight transactions through a reconciler session so log
       // events that committed before the HW reach the sink (they would otherwise be
       // destructively popped from the source queue by an HW-search loop).
+      windowAttemptStarted = true;
       OpenedWindow opened =
           openWindow(jobId, schema, resumeAfterPrimaryKey, requestUpperBoundPrimaryKey, chunkSize);
       if (opened.chunk().isEmpty()) {
-        return Optional.of(readUntilDrainComplete(jobId, schema, opened));
+        return Optional.of(readUntilDrainComplete(jobId, schema, opened, logConsumer));
       }
 
       Chunk chunk = opened.chunk().orElseThrow();
@@ -126,16 +240,30 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
       dumpProgress.save(activeProgress);
       activeProgressPersisted = true;
       tap.onChunkSelected(jobId, chunk);
-      return Optional.of(readUntilChunkComplete(activeProgress, chunk, opened));
-    } catch (RuntimeException ex) {
+      return Optional.of(readUntilChunkComplete(activeProgress, chunk, opened, logConsumer));
+    } catch (RuntimeException | Error ex) {
       rollbackFreshProgressIfNeeded(
           loaded.persisted(),
           activeProgressPersisted,
           jobId,
           schema.tableId().displayName(),
           ex);
+      if (windowAttemptStarted && !hasConsumedLogEventsToFlush(ex)) {
+        tap.onChunkAborted();
+      }
       throw ex;
     }
+  }
+
+  @Override
+  public void abortActiveChunk(String jobId, TableSchema schema) {
+    requireNonBlank(jobId, "jobId");
+    Objects.requireNonNull(schema, "schema");
+    dumpProgress
+        .load(jobId, schema.tableId().displayName())
+        .filter(DumpTableProgress::hasActiveChunk)
+        .map(DumpTableProgress::restartFromLastCompletedBoundary)
+        .ifPresent(dumpProgress::save);
   }
 
   @Override
@@ -184,7 +312,7 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
                               chunkSize)),
               "check remaining table work")
           .isPresent();
-    } catch (RuntimeException ex) {
+    } catch (RuntimeException | Error ex) {
       rollbackFreshProgressIfNeeded(
           loaded.persisted(), false, jobId, schema.tableId().displayName(), ex);
       throw ex;
@@ -203,13 +331,18 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
   public void acknowledgeCompletedBatch(DumpWindowOutcome<TX> outcome) {
     Objects.requireNonNull(outcome, "outcome");
     if (outcome instanceof DumpWindowBatch<TX> batch) {
-      dumpProgress.save(batch.activeProgress().completeChunk(batch.chunk()));
-      executeSql(
-          () -> {
-            runtime.acknowledge(batch.checkpointTransaction());
-            return null;
-          },
-          "acknowledge completed dump window batch");
+      try {
+        dumpProgress.save(batch.activeProgress().completeChunk(batch.chunk()));
+        executeSql(
+            () -> {
+              runtime.acknowledge(batch.checkpointTransaction());
+              return null;
+            },
+            "acknowledge completed dump window batch");
+      } catch (RuntimeException | Error ex) {
+        tap.onChunkAborted();
+        throw ex;
+      }
       tap.onChunkCompleted(
           batch.chunk().jobId(),
           batch.chunk(),
@@ -223,17 +356,21 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
       // hasReachedRequestUpperBound. Without this, ALL_TABLES scheduling would re-open a drain
       // window on the same table forever (TABLE scope is protected by the finalRequestBatch
       // ack path, but this keeps both scopes idempotent on restart).
-      String tableName = drain.tableId().displayName();
-      dumpProgress
-          .load(drain.jobId(), tableName)
-          .map(DumpTableProgress::completeAtRequestUpperBound)
-          .ifPresent(dumpProgress::save);
-      executeSql(
-          () -> {
-            runtime.acknowledge(drain.checkpointTransaction());
-            return null;
-          },
-          "acknowledge drained dump window");
+      try {
+        String tableName = drain.tableId().displayName();
+        dumpProgress
+            .load(drain.jobId(), tableName)
+            .map(DumpTableProgress::completeAtRequestUpperBound)
+            .ifPresent(dumpProgress::save);
+        executeSql(
+            () -> {
+              runtime.acknowledge(drain.checkpointTransaction());
+              return null;
+            },
+            "acknowledge drained dump window");
+      } finally {
+        tap.onChunkAborted();
+      }
       return;
     }
     throw new IllegalArgumentException(
@@ -261,7 +398,7 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
     }
     try {
       dumpProgress.delete(jobId, tableName);
-    } catch (RuntimeException rollbackFailure) {
+    } catch (RuntimeException | Error rollbackFailure) {
       cause.addSuppressed(rollbackFailure);
     }
   }
@@ -302,102 +439,38 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
   }
 
   private DumpWindowBatch<TX> readUntilChunkComplete(
-      DumpTableProgress activeProgress, Chunk chunk, OpenedWindow opened) {
-    WindowReconciler.ReconciliationSession reconciliationSession = opened.session();
-    while (true) {
-      TX transaction = awaitTransaction(opened.runId());
-      reconciliationSession.apply(transaction.events());
-      if (reconciliationSession.chunkCompleted()) {
-        return new DumpWindowBatch<>(
-            activeProgress,
-            chunk,
-            opened.window(),
-            reconciliationSession.emittedEvents(),
-            transaction);
-      }
-    }
+      DumpTableProgress activeProgress,
+      Chunk chunk,
+      OpenedWindow opened,
+      WindowLogConsumer<TX> logConsumer) {
+    WindowTransactionWaiter.ReconciledWindow<TX> reconciled =
+        transactionWaiter.reconcileUntilHigh(
+            chunk.jobId(), chunk.schema().tableId(), opened.runId(), opened.session(), logConsumer);
+    return new DumpWindowBatch<>(
+        activeProgress,
+        chunk,
+        opened.window(),
+        reconciled.finalBatchEvents(),
+        reconciled.checkpointTransaction());
   }
 
   /**
    * Drives a {@link WindowReconciler.ReconciliationSession} across an empty-chunk drain window.
    * The session handles LW/HW state transitions via the reconciler's strict state machine and
-   * collects every non-watermark log event read before the HW, so nothing is lost when the chunk
-   * SELECT returned zero rows.
+   * forwards every non-watermark log event read before the HW through {@code logConsumer}, so
+   * nothing is lost when the chunk SELECT returned zero rows.
    */
   private DumpWindowDrainBatch<TX> readUntilDrainComplete(
-      String jobId, TableSchema schema, OpenedWindow opened) {
-    WindowReconciler.ReconciliationSession session = opened.session();
-    while (true) {
-      TX transaction = awaitTransaction(opened.runId());
-      session.apply(transaction.events());
-      if (session.chunkCompleted()) {
-        return new DumpWindowDrainBatch<>(
-            jobId, schema.tableId(), opened.window(), session.emittedEvents(), transaction);
-      }
-    }
-  }
-
-  /**
-   * Fails the open window when the runtime was reopened after the window call returned (for
-   * example by the source retry path after a lost connection). A reopened runtime has a new run
-   * id, drops the old run's watermarks and restarts the log from the last checkpoint, so the
-   * window's high watermark would never arrive. The failure is retryable: dump progress restarts
-   * from the last completed boundary and a repair reruns.
-   * It runs only before a read, never between a read and applying its transaction, so it
-   * discards nothing: the transactions the abandoned window applied are replayed by the
-   * reopened runtime from the last checkpoint.
-   */
-  private void requireWindowRun(String windowRunId) {
-    if (!Objects.equals(windowRunId, runtime.currentRunId())) {
-      throw new CoreRequestExecutionException(
-          adapterLabel + " runtime reopened during an open window; the window will be retried");
-    }
-  }
-
-  /**
-   * Waits for the next committed transaction of the window's run. Before every read it checks that
-   * the runtime was not reopened since the window started: a read that reopens the runtime returns
-   * an empty poll (see {@code RetryingWatermarkWindowRuntime}), so the window aborts before it
-   * consumes anything from the reopened runtime, whose log restarts at the last checkpoint and
-   * must reach the next reader intact. It checks again after an empty poll, so a reopen aborts the
-   * window right away, also when the reconnect outlasted the wait deadline.
-   */
-  private TX awaitTransaction(String windowRunId) {
-    long deadline = System.nanoTime() + transactionWaitTimeout.toNanos();
-    while (System.nanoTime() < deadline) {
-      requireWindowRun(windowRunId);
-      try {
-        Optional<TX> transaction = runtime.readPendingTransaction();
-        if (transaction.isPresent()) {
-          return transaction.orElseThrow();
-        }
-      } catch (RuntimeException ex) {
-        throw ex;
-      } catch (Exception ex) {
-        throw executionFailure("await " + transactionLabel, ex);
-      }
-      // Also after an empty poll: a reopen that outlasted the wait deadline still aborts the
-      // window as retryable instead of ending in the timeout.
-      requireWindowRun(windowRunId);
-      sleepPollInterval();
-    }
-    throw new IllegalStateException(
-        "Timed out waiting for a committed "
-            + transactionLabel
-            + " while coordinating a dump window");
-  }
-
-  private void sleepPollInterval() {
-    try {
-      Thread.sleep(pollInterval.toMillis());
-    } catch (InterruptedException ex) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException(
-          "Interrupted while waiting for "
-              + transactionLabel
-              + "s during dump/window coordination",
-          ex);
-    }
+      String jobId, TableSchema schema, OpenedWindow opened, WindowLogConsumer<TX> logConsumer) {
+    WindowTransactionWaiter.ReconciledWindow<TX> reconciled =
+        transactionWaiter.reconcileUntilHigh(
+            jobId, schema.tableId(), opened.runId(), opened.session(), logConsumer);
+    return new DumpWindowDrainBatch<>(
+        jobId,
+        schema.tableId(),
+        opened.window(),
+        reconciled.finalBatchEvents(),
+        reconciled.checkpointTransaction());
   }
 
   private DumpTableProgress reconcileProgressSchema(
@@ -428,14 +501,6 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
     TableSchema reconciled =
         schemaPolicyEngine.reconcileStrict(currentSchema, chunk.schema(), "dump chunk read");
     return chunk.schema().equals(reconciled) ? chunk : chunk.withSchema(reconciled);
-  }
-
-  private static Duration positiveDuration(Duration duration, String name) {
-    Objects.requireNonNull(duration, name);
-    if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException(name + " must be > 0");
-    }
-    return duration;
   }
 
   private static String requireNonBlank(String value, String name) {
@@ -487,6 +552,11 @@ public final class DefaultDumpWindowCoordinator<TX extends SourceTransaction<?>>
     } catch (Exception ex) {
       throw executionFailure(label, ex);
     }
+  }
+
+  private static boolean hasConsumedLogEventsToFlush(Throwable failure) {
+    return failure instanceof CoreRequestExecutionException executionFailure
+        && !executionFailure.consumedLogEvents().isEmpty();
   }
 
   private CoreRequestExecutionException executionFailure(String label, Exception cause) {

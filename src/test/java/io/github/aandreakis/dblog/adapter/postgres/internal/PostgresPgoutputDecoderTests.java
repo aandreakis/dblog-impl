@@ -158,6 +158,32 @@ class PostgresPgoutputDecoderTests {
   }
 
   @Test
+  void decodesUnchangedToastTupleValueMarkerSeparatelyFromSqlNull() throws Exception {
+    byte[] raw =
+        message(
+            'I',
+            out -> {
+              out.writeInt(7);
+              out.writeByte('N');
+              out.writeShort(3);
+              out.writeByte('t');
+              out.writeInt(2);
+              out.writeBytes("42");
+              out.writeByte('n');
+              out.writeByte('u');
+            });
+
+    PostgresPgoutputDecoder.InsertMessage insert =
+        (PostgresPgoutputDecoder.InsertMessage) decoder.decode(ByteBuffer.wrap(raw));
+
+    assertThat(insert.newTuple().values()).containsExactly("42", null, null);
+    assertThat(insert.newTuple().hasUnchangedToast()).isTrue();
+    assertThat(insert.newTuple().isUnchangedToast(0)).isFalse();
+    assertThat(insert.newTuple().isUnchangedToast(1)).isFalse();
+    assertThat(insert.newTuple().isUnchangedToast(2)).isTrue();
+  }
+
+  @Test
   void rejectsUnsupportedBinaryAndUnknownTupleValueMarkers() throws Exception {
     assertThatThrownBy(() -> decoder.decode(ByteBuffer.wrap(insertWithValueMarker('b'))))
         .isInstanceOf(IllegalStateException.class)

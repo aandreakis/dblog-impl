@@ -47,6 +47,16 @@ public interface Tap {
    */
   void onCdcBatch(List<ChangeEvent> events);
 
+  /**
+   * Single raw LOG-origin event observed in causal order (for example as the window reconciler
+   * consumes in-window transactions before collision checks and high-watermark receipt).
+   */
+  default void onCdcEvent(ChangeEvent event) {
+    if (event != null) {
+      onCdcBatch(List.of(event));
+    }
+  }
+
   /** DBLog wrote a LOW/HIGH watermark on {@code dblog_meta.watermarks}. */
   void onWatermarkWritten(WatermarkLevel level, WatermarkToken token);
 
@@ -68,8 +78,23 @@ public interface Tap {
   void onChunkCompleted(
       String requestId, Chunk chunk, List<ChangeEvent> emittedEvents, SourcePosition hwLsn);
 
+  /**
+   * An open watermark window ended without producing a completed chunk (for example because the
+   * window wait timed out, the runtime reopened mid-window, an empty-chunk drain completed, or
+   * schema drift aborted the window). Implementations holding per-chunk context should flush any
+   * buffered window events and clear active chunk state so subsequent streaming events are not
+   * attributed to the aborted window.
+   */
+  default void onChunkAborted() {}
+
   /** Buffered streaming checkpoint rolled forward. {@code reason} is the raw dispatcher reason. */
   void onCheckpointAdvanced(SourcePosition position, int bufferedEvents, String reason);
+
+  /**
+   * Flushes any pending buffered tap envelopes during runtime shutdown without blocking on a full
+   * subscriber queue.
+   */
+  default void onShutdownFlush() {}
 
   /**
    * A dump request's durable state changed. {@code previous} is {@code null} on the first-ever

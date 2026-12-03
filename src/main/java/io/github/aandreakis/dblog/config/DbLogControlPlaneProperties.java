@@ -1,5 +1,6 @@
 package io.github.aandreakis.dblog.config;
 
+import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import java.nio.file.Path;
 
@@ -19,6 +20,7 @@ public class DbLogControlPlaneProperties {
   private boolean allowNonLoopback = false;
 
   @Min(0)
+  @Max(65535)
   private int port = 8085;
 
   /**

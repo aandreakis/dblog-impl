@@ -15,6 +15,7 @@ import io.github.aandreakis.dblog.core.reconcile.Chunk;
 import io.github.aandreakis.dblog.core.request.DumpRequestCoordinator;
 import io.github.aandreakis.dblog.core.request.DumpScope;
 import io.github.aandreakis.dblog.core.request.ScheduledRequestBatch;
+import io.github.aandreakis.dblog.core.request.WindowLogConsumer;
 import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.runtime.sql.SourceFlowControlSnapshot;
@@ -537,10 +538,21 @@ public final class RuntimeMeasurementWrappers {
 
     @Override
     public Optional<ScheduledRequestBatch<TX>> coordinateNextBatch() {
+      return coordinateWithInstrumentation(delegate::coordinateNextBatch);
+    }
+
+    @Override
+    public Optional<ScheduledRequestBatch<TX>> coordinateNextBatch(
+        WindowLogConsumer<TX> logConsumer) {
+      return coordinateWithInstrumentation(() -> delegate.coordinateNextBatch(logConsumer));
+    }
+
+    private Optional<ScheduledRequestBatch<TX>> coordinateWithInstrumentation(
+        java.util.function.Supplier<Optional<ScheduledRequestBatch<TX>>> action) {
       coordinateCalls.increment();
       long startedAt = System.nanoTime();
       try {
-        Optional<ScheduledRequestBatch<TX>> batch = delegate.coordinateNextBatch();
+        Optional<ScheduledRequestBatch<TX>> batch = action.get();
         coordinateDuration.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS);
         if (batch.isEmpty()) {
           coordinateEmpty.increment();

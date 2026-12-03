@@ -16,6 +16,7 @@ public final class DbLogRuntimeObservability {
       "Request submission is unavailable because no request-processing runtime is active in this process.";
 
   private volatile String adapter = "none";
+  private volatile boolean failedClosed = false;
   private volatile String lastFailureType = null;
   private volatile String lastFailureMessage = null;
   private volatile boolean requestSubmissionAvailable = false;
@@ -38,6 +39,7 @@ public final class DbLogRuntimeObservability {
 
   public void runtimeStarted(String modeName, String adapterLabel) {
     adapter = adapterLabel;
+    failedClosed = false;
     lastFailureType = null;
     lastFailureMessage = null;
     sourceStatus = inactiveStatus();
@@ -50,10 +52,18 @@ public final class DbLogRuntimeObservability {
 
   public void runtimeStopped(String modeName, String adapterLabel) {
     adapter = adapterLabel;
-    lastFailureType = null;
-    lastFailureMessage = null;
     sourceFlowControlProvider = SourceFlowControlSnapshot::unavailable;
     lastSourceFlowControlSnapshot = SourceFlowControlSnapshot.unavailable();
+    if (isFailedClosed()) {
+      log.info(
+          "DBLog runtime stopped after fail-closed mode={} adapter={} failureType={}",
+          modeName,
+          adapterLabel,
+          lastFailureType);
+      return;
+    }
+    lastFailureType = null;
+    lastFailureMessage = null;
     sourceStatus = inactiveStatus();
     sinkStatus = inactiveStatus();
     requestSubmissionUnavailable(
@@ -64,26 +74,43 @@ public final class DbLogRuntimeObservability {
   public void runtimeFailed(
       String modeName, String adapterLabel, Throwable failure, MeterRegistry meterRegistry) {
     adapter = adapterLabel;
+    failedClosed = true;
     lastFailureType = failure.getClass().getSimpleName();
     lastFailureMessage = failure.getMessage();
     requestSubmissionUnavailable(
         "Request submission is unavailable because the active request-processing runtime failed closed.");
-    Counter.builder("dblog.runtime.fail_closed.total")
-        .tags(
-            "mode",
-            modeName,
-            "adapter",
-            adapterLabel,
-            "exception",
-            lastFailureType)
-        .register(Objects.requireNonNull(meterRegistry, "meterRegistry"))
-        .increment();
+    if (meterRegistry != null) {
+      Counter.builder("dblog.runtime.fail_closed.total")
+          .tags(
+              "mode",
+              modeName,
+              "adapter",
+              adapterLabel,
+              "exception",
+              lastFailureType)
+          .register(meterRegistry)
+          .increment();
+    }
     log.warn(
         "DBLog runtime marked failed closed mode={} adapter={} failureType={} failureMessage={}",
         modeName,
         adapterLabel,
         lastFailureType,
         lastFailureMessage);
+  }
+
+  public boolean isFailedClosed() {
+    return failedClosed
+        || "FAILED_CLOSED".equals(sourceStatus.state())
+        || "FAILED_CLOSED".equals(sinkStatus.state());
+  }
+
+  public String lastFailureType() {
+    return lastFailureType;
+  }
+
+  public String lastFailureMessage() {
+    return lastFailureMessage;
   }
 
   public void requestSubmissionAvailable() {
@@ -99,6 +126,14 @@ public final class DbLogRuntimeObservability {
 
   public RequestSubmissionAvailability requestSubmissionAvailability() {
     return new RequestSubmissionAvailability(requestSubmissionAvailable, requestSubmissionMessage);
+  }
+
+  public ComponentStatusSnapshot sourceStatus() {
+    return sourceStatus;
+  }
+
+  public ComponentStatusSnapshot sinkStatus() {
+    return sinkStatus;
   }
 
   public void sourceFlowControlProvider(Supplier<SourceFlowControlSnapshot> provider) {
@@ -250,16 +285,19 @@ public final class DbLogRuntimeObservability {
   }
 
   public void sinkApplySucceeded(String sourcePosition, String appliedAt) {
+    ComponentStatusSnapshot current = sinkStatus;
+    String effectiveSourcePosition =
+        sourcePosition != null ? sourcePosition : current.lastAppliedSourcePosition();
     sinkStatus =
         new ComponentStatusSnapshot(
-            sinkStatus.state(),
-            sinkStatus.failureType(),
-            sinkStatus.failureMessage(),
-            sinkStatus.retryingSince(),
-            sinkStatus.checkpoint(),
-            sinkStatus.checkpointUpdatedAt(),
-            sinkStatus.lastHeartbeatAt(),
-            sourcePosition,
+            current.state(),
+            current.failureType(),
+            current.failureMessage(),
+            current.retryingSince(),
+            current.checkpoint(),
+            current.checkpointUpdatedAt(),
+            current.lastHeartbeatAt(),
+            effectiveSourcePosition,
             appliedAt);
   }
 

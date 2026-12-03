@@ -80,30 +80,99 @@ public final class JdbcMySqlSourceSchemaInspector {
       String databaseName,
       List<String> configuredTables)
       throws SQLException {
+    return inspectCapturedSchemas(connection, sourceId, databaseName, configuredTables, 0);
+  }
+
+  public List<TableSchema> inspectCapturedSchemas(
+      Connection connection,
+      String sourceId,
+      String databaseName,
+      List<String> configuredTables,
+      int lowerCaseTableNames)
+      throws SQLException {
     Objects.requireNonNull(connection, "connection");
     requireNonBlank(sourceId, "sourceId");
     requireNonBlank(databaseName, "databaseName");
     Objects.requireNonNull(configuredTables, "configuredTables");
+    validateLowerCaseTableNames(lowerCaseTableNames);
 
+    boolean caseInsensitive = lowerCaseTableNames != 0;
     List<TableSchema> capturedSchemas = new ArrayList<>(configuredTables.size());
     for (String configuredTable : configuredTables) {
       String[] parts = parseQualifiedTable(configuredTable);
-      if (!databaseName.equals(parts[0])) {
+      if (!databaseNameMatches(databaseName, parts[0], caseInsensitive)) {
         throw new IllegalArgumentException(
             "Configured MySQL table does not belong to runtime database "
                 + databaseName
+                + " under lower_case_table_names="
+                + lowerCaseTableNames
                 + ": "
                 + configuredTable);
       }
-      TableSchema schema = readTableSchema(connection, new TableId(sourceId, databaseName, parts[1]));
+      String resolvedDatabase = caseInsensitive ? databaseName : parts[0];
+      TableSchema schema =
+          readTableSchema(connection, new TableId(sourceId, resolvedDatabase, parts[1]));
       if (schema == null) {
         throw new IllegalStateException(
             "MySQL table not found while reading captured-table schema: " + configuredTable);
       }
       capturedSchemas.add(schema);
     }
-    ensureNoDuplicateDisplayNames(capturedSchemas);
+    ensureNoDuplicateDisplayNames(capturedSchemas, caseInsensitive);
     return List.copyOf(capturedSchemas);
+  }
+
+  static void validateConfiguredTableDatabaseCasing(
+      String databaseName, List<String> configuredTables, int lowerCaseTableNames) {
+    requireNonBlank(databaseName, "databaseName");
+    Objects.requireNonNull(configuredTables, "configuredTables");
+    validateLowerCaseTableNames(lowerCaseTableNames);
+    boolean caseInsensitive = lowerCaseTableNames != 0;
+    for (String configuredTable : configuredTables) {
+      String[] parts = parseQualifiedTable(configuredTable);
+      if (!databaseNameMatches(databaseName, parts[0], caseInsensitive)) {
+        throw new IllegalArgumentException(
+            "Configured MySQL table does not belong to runtime database "
+                + databaseName
+                + " under lower_case_table_names="
+                + lowerCaseTableNames
+                + ": "
+                + configuredTable);
+      }
+    }
+  }
+
+  static void validateContractSchemaDatabaseCasing(
+      String databaseName, List<TableSchema> contractSchemas, int lowerCaseTableNames) {
+    requireNonBlank(databaseName, "databaseName");
+    Objects.requireNonNull(contractSchemas, "contractSchemas");
+    validateLowerCaseTableNames(lowerCaseTableNames);
+    boolean caseInsensitive = lowerCaseTableNames != 0;
+    for (TableSchema schema : contractSchemas) {
+      String schemaDatabase = schema.tableId().schemaName();
+      if (!databaseNameMatches(databaseName, schemaDatabase, caseInsensitive)) {
+        throw new IllegalArgumentException(
+            "Contract MySQL table schema does not belong to runtime database "
+                + databaseName
+                + " under lower_case_table_names="
+                + lowerCaseTableNames
+                + ": "
+                + schema.tableId().displayName());
+      }
+    }
+  }
+
+  private static void validateLowerCaseTableNames(int lowerCaseTableNames) {
+    if (lowerCaseTableNames < 0 || lowerCaseTableNames > 2) {
+      throw new IllegalArgumentException("lowerCaseTableNames must be in the range 0..2");
+    }
+  }
+
+  private static boolean databaseNameMatches(
+      String runtimeDatabase, String configuredDatabase, boolean caseInsensitive) {
+    return caseInsensitive
+        ? runtimeDatabase.equalsIgnoreCase(configuredDatabase)
+        : runtimeDatabase.equals(configuredDatabase);
   }
 
   public TableSchema readTableSchema(Connection connection, TableId tableId) throws SQLException {
@@ -139,13 +208,15 @@ public final class JdbcMySqlSourceSchemaInspector {
     }
   }
 
-  private static void ensureNoDuplicateDisplayNames(List<TableSchema> schemas) {
+  private static void ensureNoDuplicateDisplayNames(
+      List<TableSchema> schemas, boolean caseInsensitive) {
     LinkedHashSet<String> displayNames = new LinkedHashSet<>();
     for (TableSchema schema : schemas) {
-      if (!displayNames.add(schema.tableId().displayName())) {
+      String displayName = schema.tableId().displayName();
+      String key = caseInsensitive ? displayName.toLowerCase(Locale.ROOT) : displayName;
+      if (!displayNames.add(key)) {
         throw new IllegalArgumentException(
-            "MySQL configured captured tables contain a duplicate: "
-                + schema.tableId().displayName());
+            "MySQL configured captured tables contain a duplicate: " + displayName);
       }
     }
   }
@@ -158,7 +229,7 @@ public final class JdbcMySqlSourceSchemaInspector {
           "MySQL configured tables must use adapter-native two-part names such as schema.table");
     }
     return new String[] {
-      parts[0].trim().toLowerCase(Locale.ROOT),
+      parts[0].trim(),
       parts[1].trim()
     };
   }

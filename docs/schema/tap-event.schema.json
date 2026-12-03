@@ -11,11 +11,13 @@
     { "$ref": "events/chunk-selected.schema.json" },
     { "$ref": "events/chunk-collision.schema.json" },
     { "$ref": "events/chunk-completed.schema.json" },
+    { "$ref": "events/chunk-aborted.schema.json" },
     { "$ref": "events/checkpoint-advanced.schema.json" },
     { "$ref": "events/request-transition.schema.json" },
     { "$ref": "events/error-event.schema.json" },
     { "$ref": "events/stream-heartbeat.schema.json" },
     { "$ref": "events/stream-standby.schema.json" },
-    { "$ref": "events/stream-resumed.schema.json" }
+    { "$ref": "events/stream-resumed.schema.json" },
+    { "$ref": "events/tap-displaced.schema.json" }
   ]
 }

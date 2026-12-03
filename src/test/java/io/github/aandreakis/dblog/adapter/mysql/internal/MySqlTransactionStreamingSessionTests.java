@@ -85,6 +85,42 @@ class MySqlTransactionStreamingSessionTests {
   }
 
   @Test
+  void advancesCheckpointAcrossReplicaFailoverWithDifferentBinlogFilenamePrefix() throws Exception {
+    TableSchema schema =
+        TableSchema.create(
+            new TableId("sourceA", "appdb", "widgets"),
+            List.of(new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false)),
+            Instant.parse("2026-04-11T00:00:00Z"));
+    MySqlSourcePosition oldPrimaryPos =
+        new MySqlSourcePosition("mysql-bin-node1.000042", 9000L, "uuid-a:1-100");
+    MySqlSourcePosition promotedReplicaPos =
+        new MySqlSourcePosition("mysql-bin-node2.000001", 400L, "uuid-a:1-100,uuid-b:1-1");
+    MySqlBinlogTransaction failoverTx =
+        new MySqlBinlogTransaction(
+            "uuid-b:1",
+            "uuid-b:1",
+            promotedReplicaPos,
+            Instant.parse("2026-04-11T00:00:05Z"),
+            List.<ChangeEvent>of());
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("mysql-streaming-failover-prefix"))) {
+      MySqlSourceCheckpointStore checkpointStore = new MySqlSourceCheckpointStore(stateStore);
+      checkpointStore.save("sourceA", oldPrimaryPos);
+      MySqlTransactionStreamingSession session =
+          new MySqlTransactionStreamingSession(
+              "sourceA",
+              List.of(schema),
+              () -> Optional.empty(),
+              checkpointStore);
+
+      session.acknowledge(failoverTx);
+
+      assertThat(checkpointStore.load("sourceA")).contains(promotedReplicaPos);
+    }
+  }
+
+  @Test
   void propagatesStreamSqlExceptionForRuntimeRetry() throws Exception {
     TableSchema schema =
         TableSchema.create(

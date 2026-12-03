@@ -18,6 +18,7 @@ import io.github.aandreakis.dblog.adapter.mysql.internal.JdbcMySqlHeartbeatTable
 import io.github.aandreakis.dblog.adapter.mysql.internal.JdbcMySqlSourceSchemaInspector;
 import io.github.aandreakis.dblog.adapter.mysql.internal.JdbcMySqlWatermarkTableHelper;
 import io.github.aandreakis.dblog.adapter.mysql.internal.MySqlLiveRuntimeFactory;
+import io.github.aandreakis.dblog.adapter.mysql.internal.MySqlSessionTimeZone;
 import io.github.aandreakis.dblog.adapter.mysql.internal.MySqlSourcePreflight;
 import io.github.aandreakis.dblog.adapter.mysql.internal.MySqlTransactionStreamingSession;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
@@ -67,8 +68,7 @@ public final class MySqlSourceAdapter implements SourceAdapter {
         @Override
         public Connection openSqlConnection(RelationalSourceConfig config) {
           try {
-            return AdapterConnectionSupport.openConfiguredSqlConnection(
-                config, MySqlDialect.DISPLAY_NAME);
+            return MySqlSessionTimeZone.openUtcSqlConnection(config);
           } catch (SQLException failure) {
             throw new DbLogRuntimeException(failure);
           }
@@ -81,8 +81,14 @@ public final class MySqlSourceAdapter implements SourceAdapter {
                   config.jdbcUrl(), MySqlDialect.JDBC_PREFIX, MySqlDialect.DISPLAY_NAME);
           String effectiveDatabase = config.databaseName() == null ? jdbcDatabase : config.databaseName();
           try {
+            int lowerCaseTableNames =
+                inspector.readServerCapabilities(connection).lowerCaseTableNames();
             return inspector.inspectCapturedSchemas(
-                connection, config.sourceId(), effectiveDatabase, config.capturedTables());
+                connection,
+                config.sourceId(),
+                effectiveDatabase,
+                config.capturedTables(),
+                lowerCaseTableNames);
           } catch (SQLException failure) {
             throw new DbLogRuntimeException(failure);
           }

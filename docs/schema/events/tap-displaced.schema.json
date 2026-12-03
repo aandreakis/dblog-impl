@@ -1,0 +1,17 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/aandreakis/dblog-impl/blob/main/docs/schema/events/tap-displaced.schema.json",
+  "title": "TapDisplaced",
+  "description": "Best-effort terminal notice emitted out of band when a newer subscriber displaces the active reader. seq is null.",
+  "type": "object",
+  "properties": {
+    "v":         { "description": "Tap schema version, always 1.", "type": "integer", "minimum": 1 },
+    "seq":       { "description": "Null on tap.displaced because the event is emitted out of band.", "type": "null" },
+    "ts":        { "description": "ISO-8601 UTC timestamp with microsecond resolution.", "type": "string", "format": "date-time" },
+    "run_id":    { "description": "DBLog runtime run identifier.", "type": "string", "minLength": 1 },
+    "source_id": { "description": "Configured dblog.source.id.", "type": "string", "minLength": 1 },
+    "kind":      { "type": "string", "enum": ["tap.displaced"] },
+    "reason":    { "description": "Human-readable displacement reason.", "type": "string" }
+  },
+  "required": ["v", "ts", "run_id", "source_id", "kind", "reason"]
+}

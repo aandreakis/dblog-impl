@@ -4,9 +4,12 @@ import io.github.aandreakis.dblog.adapter.postgres.PostgresLsn;
 import java.nio.ByteBuffer;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import org.postgresql.PGConnection;
 import org.postgresql.replication.LogSequenceNumber;
 import org.postgresql.replication.PGReplicationStream;
@@ -53,16 +56,45 @@ public final class JdbcPostgresPgoutputStreamFactory implements PostgresPgoutput
     if (request.startLsn() != null) {
       builder = builder.withStartPosition(LogSequenceNumber.valueOf(request.startLsn().asLong()));
     }
-    return new DirectPostgresPgoutputStream(builder.start());
+    try {
+      return new DirectPostgresPgoutputStream(builder.start());
+    } catch (SQLException ex) {
+      if (isActiveSlotConflict(ex)) {
+        throw new SQLTransientConnectionException(
+            "PostgreSQL logical slot is already active and temporarily unavailable: "
+                + request.slotName(),
+            "55006",
+            ex);
+      }
+      throw ex;
+    }
+  }
+
+  private static boolean isActiveSlotConflict(SQLException ex) {
+    SQLException current = ex;
+    while (current != null) {
+      if ("55006".equals(current.getSQLState())) {
+        return true;
+      }
+      String message = current.getMessage();
+      if (message != null) {
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("replication slot") && lower.contains("active")) {
+          return true;
+        }
+      }
+      current = current.getNextException();
+    }
+    return false;
   }
 
   /**
-   * Direct pgJDBC-backed implementation of {@link PostgresPgoutputStream}. Replaces the earlier
-   * reflection-based shim; see {@code JdbcPostgresPgoutputStreamFactory} for the accompanying
-   * dependency-shape change.
+   * Direct pgJDBC-backed implementation of {@link PostgresPgoutputStream}. Uses a
+   * {@link ReentrantLock} so virtual-thread keepalive status updates do not pin carrier threads.
    */
   private static final class DirectPostgresPgoutputStream implements PostgresPgoutputStream {
     private final PGReplicationStream delegate;
+    private final ReentrantLock lock = new ReentrantLock();
 
     private DirectPostgresPgoutputStream(PGReplicationStream delegate) {
       this.delegate = Objects.requireNonNull(delegate, "delegate");
@@ -70,39 +102,69 @@ public final class JdbcPostgresPgoutputStreamFactory implements PostgresPgoutput
 
     @Override
     public Optional<ByteBuffer> readPending() throws SQLException {
-      ByteBuffer buffer = delegate.readPending();
-      return buffer == null ? Optional.empty() : Optional.of(buffer.asReadOnlyBuffer());
+      lock.lock();
+      try {
+        ByteBuffer buffer = delegate.readPending();
+        return buffer == null ? Optional.empty() : Optional.of(buffer.asReadOnlyBuffer());
+      } finally {
+        lock.unlock();
+      }
     }
 
     @Override
     public Optional<PostgresLsn> lastReceiveLsn() throws SQLException {
-      LogSequenceNumber lsn = delegate.getLastReceiveLSN();
-      if (lsn == null || lsn.asLong() == 0L) {
-        return Optional.empty();
+      lock.lock();
+      try {
+        LogSequenceNumber lsn = delegate.getLastReceiveLSN();
+        if (lsn == null || lsn.asLong() == 0L) {
+          return Optional.empty();
+        }
+        return Optional.of(PostgresLsn.fromLong(lsn.asLong()));
+      } finally {
+        lock.unlock();
       }
-      return Optional.of(PostgresLsn.fromLong(lsn.asLong()));
     }
 
     @Override
     public void setAppliedLsn(PostgresLsn lsn) throws SQLException {
       Objects.requireNonNull(lsn, "lsn");
-      delegate.setAppliedLSN(LogSequenceNumber.valueOf(lsn.asLong()));
+      lock.lock();
+      try {
+        delegate.setAppliedLSN(LogSequenceNumber.valueOf(lsn.asLong()));
+      } finally {
+        lock.unlock();
+      }
     }
 
     @Override
     public void setFlushedLsn(PostgresLsn lsn) throws SQLException {
       Objects.requireNonNull(lsn, "lsn");
-      delegate.setFlushedLSN(LogSequenceNumber.valueOf(lsn.asLong()));
+      lock.lock();
+      try {
+        delegate.setFlushedLSN(LogSequenceNumber.valueOf(lsn.asLong()));
+      } finally {
+        lock.unlock();
+      }
     }
 
     @Override
     public void forceUpdateStatus() throws SQLException {
-      delegate.forceUpdateStatus();
+      lock.lock();
+      try {
+        delegate.forceUpdateStatus();
+      } finally {
+        lock.unlock();
+      }
     }
 
     @Override
     public void close() throws SQLException {
-      delegate.close();
+      lock.lock();
+      try {
+        delegate.close();
+      } finally {
+        lock.unlock();
+      }
     }
   }
 }

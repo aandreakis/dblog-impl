@@ -5,7 +5,12 @@ import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import io.github.aandreakis.dblog.controlplane.service.ControlPlaneCommandService;
 import io.github.aandreakis.dblog.controlplane.service.ControlPlaneQueryService;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.request.DumpRequest;
+import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
+import io.github.aandreakis.dblog.core.schema.PrimaryKeyTupleCodec;
+import io.github.aandreakis.dblog.core.schema.PrimaryKeyValue;
+import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.state.api.DumpRequestNotFoundException;
 import io.github.aandreakis.dblog.tap.TapHttpHandler;
 import java.io.ByteArrayOutputStream;
@@ -15,13 +20,21 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
@@ -31,6 +44,10 @@ public final class ControlPlaneHttpServer {
   private static final int DEFAULT_EXECUTOR_MAX_THREADS = 8;
   private static final int DEFAULT_EXECUTOR_QUEUE_CAPACITY = 64;
   private static final int DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576;
+  private static final int TAP_EXECUTOR_MAX_THREADS = 2;
+  private static final int TAP_EXECUTOR_QUEUE_CAPACITY = 8;
+  private static final int MAX_TABLE_IDENTIFIER_LENGTH = 255;
+  private static final int MAX_PRIMARY_KEY_LITERAL_LENGTH = 8192;
 
   private final ControlPlaneQueryService queryService;
   private final ControlPlaneCommandService commandService;
@@ -42,7 +59,10 @@ public final class ControlPlaneHttpServer {
   private final int maxRequestBodyBytes;
 
   private volatile HttpServer server;
-  private volatile ExecutorService executor;
+  private volatile ThreadPoolExecutor dispatchExecutor;
+  private volatile ThreadPoolExecutor executor;
+  private volatile ThreadPoolExecutor tapExecutor;
+  private volatile HttpHandler dispatchHandler;
   private volatile int boundPort = -1;
   private volatile TapHttpHandler tapHttpHandler;
 
@@ -103,45 +123,92 @@ public final class ControlPlaneHttpServer {
       return;
     }
     enforceLoopbackPolicy();
+    ThreadPoolExecutor localDispatchExecutor = null;
+    ThreadPoolExecutor localWorkExecutor = null;
+    ThreadPoolExecutor localTapExecutor = null;
+    HttpServer localServer = null;
     try {
-      HttpServer localServer = HttpServer.create(new InetSocketAddress(host, port), 0);
-      localServer.createContext("/api/v1", new ApiHandler());
-      ThreadPoolExecutor localExecutor =
-          new ThreadPoolExecutor(
-              executorMaxThreads,
-              executorMaxThreads,
-              60L,
-              TimeUnit.SECONDS,
-              new ArrayBlockingQueue<>(executorQueueCapacity),
-              Thread.ofPlatform().name("dblog-controlplane-http-", 0).factory(),
-              new ThreadPoolExecutor.CallerRunsPolicy());
-      localExecutor.allowCoreThreadTimeOut(true);
-      localServer.setExecutor(localExecutor);
+      localServer = HttpServer.create(new InetSocketAddress(host, port), 0);
+      localWorkExecutor =
+          newBoundedAbortExecutor(
+              executorMaxThreads, executorQueueCapacity, "dblog-controlplane-http-");
+      localDispatchExecutor =
+          newBoundedAbortExecutor(
+              Math.max(2, executorMaxThreads),
+              Math.max(DEFAULT_EXECUTOR_QUEUE_CAPACITY, executorQueueCapacity),
+              "dblog-controlplane-dispatch-");
+      localTapExecutor =
+          newBoundedAbortExecutor(
+              TAP_EXECUTOR_MAX_THREADS, TAP_EXECUTOR_QUEUE_CAPACITY, "dblog-controlplane-tap-");
+
+      HttpHandler localDispatchHandler =
+          new DispatchingHandler(new ApiHandler(), localWorkExecutor, localTapExecutor);
+      localServer.createContext("/api/v1", localDispatchHandler);
+      localServer.setExecutor(localDispatchExecutor);
       localServer.start();
       this.server = localServer;
-      this.executor = localExecutor;
+      this.dispatchExecutor = localDispatchExecutor;
+      this.executor = localWorkExecutor;
+      this.tapExecutor = localTapExecutor;
+      this.dispatchHandler = localDispatchHandler;
       this.boundPort = localServer.getAddress().getPort();
-    } catch (IOException e) {
-      throw new IllegalStateException("failed to start control-plane HTTP server", e);
+    } catch (IOException | RuntimeException e) {
+      if (localServer != null) {
+        localServer.stop(0);
+      }
+      shutdownExecutor(localDispatchExecutor);
+      shutdownExecutor(localWorkExecutor);
+      shutdownExecutor(localTapExecutor);
+      if (e instanceof IOException ioe) {
+        throw new IllegalStateException("failed to start control-plane HTTP server", ioe);
+      }
+      throw (RuntimeException) e;
     }
   }
 
   public synchronized void stop() {
-    TapHttpHandler localTap = tapHttpHandler;
-    if (localTap != null) {
-      localTap.stopAll();
-    }
     HttpServer localServer = server;
     if (localServer != null) {
       localServer.stop(0);
     }
-    ExecutorService localExecutor = executor;
-    if (localExecutor != null) {
-      localExecutor.shutdownNow();
+    shutdownExecutor(dispatchExecutor);
+    TapHttpHandler localTap = tapHttpHandler;
+    if (localTap != null) {
+      localTap.stopAll();
     }
+    shutdownExecutor(executor);
+    shutdownExecutor(tapExecutor);
     server = null;
+    dispatchExecutor = null;
     executor = null;
+    tapExecutor = null;
+    dispatchHandler = null;
     boundPort = -1;
+  }
+
+  HttpHandler dispatchHandler() {
+    return dispatchHandler;
+  }
+
+  private static ThreadPoolExecutor newBoundedAbortExecutor(
+      int maxThreads, int queueCapacity, String threadNamePrefix) {
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            maxThreads,
+            maxThreads,
+            60L,
+            TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(queueCapacity),
+            Thread.ofPlatform().name(threadNamePrefix, 0).factory(),
+            new ThreadPoolExecutor.AbortPolicy());
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
+
+  private static void shutdownExecutor(ExecutorService pool) {
+    if (pool != null) {
+      pool.shutdownNow();
+    }
   }
 
   /**
@@ -199,15 +266,74 @@ public final class ControlPlaneHttpServer {
             + " or change dblog.control-plane.host to a loopback address.");
   }
 
+  /**
+   * Non-blocking request admission handler mounted on {@link HttpServer}. Offloads actual
+   * request execution to the bounded worker pool (or dedicated tap streaming pool) with
+   * {@link ThreadPoolExecutor.AbortPolicy}, returning HTTP {@code 503 Service Unavailable}
+   * immediately on saturation instead of stalling the NIO dispatcher thread.
+   */
+  private final class DispatchingHandler implements HttpHandler {
+    private final ApiHandler apiHandler;
+    private final ThreadPoolExecutor workExecutor;
+    private final ThreadPoolExecutor tapStreamExecutor;
+
+    private DispatchingHandler(
+        ApiHandler apiHandler,
+        ThreadPoolExecutor workExecutor,
+        ThreadPoolExecutor tapStreamExecutor) {
+      this.apiHandler = apiHandler;
+      this.workExecutor = workExecutor;
+      this.tapStreamExecutor = tapStreamExecutor;
+    }
+
+    @Override
+    public void handle(HttpExchange exchange) throws IOException {
+      String rawPath = normalizeRoutePath(exchange.getRequestURI().getRawPath());
+      boolean isTapStream =
+          "/api/v1/tap/stream".equals(rawPath)
+              && "GET".equalsIgnoreCase(exchange.getRequestMethod())
+              && tapHttpHandler != null;
+      ThreadPoolExecutor targetExecutor = isTapStream ? tapStreamExecutor : workExecutor;
+      try {
+        targetExecutor.execute(
+            () -> {
+              try {
+                apiHandler.handle(exchange);
+              } catch (IOException ioe) {
+                log.debug("control-plane HTTP response I/O failure: {}", ioe.getMessage());
+              }
+            });
+      } catch (RejectedExecutionException rejected) {
+        try {
+          exchange.getResponseHeaders().set("Retry-After", "1");
+          exchange.getResponseHeaders().set("Connection", "close");
+          writeError(
+              exchange,
+              503,
+              "service_unavailable",
+              "Control plane server is busy; retry shortly",
+              null);
+        } catch (IOException ioe) {
+          log.debug("failed writing 503 overload response: {}", ioe.getMessage());
+        } finally {
+          exchange.close();
+        }
+      }
+    }
+  }
+
   private final class ApiHandler implements HttpHandler {
     @Override
     public void handle(HttpExchange exchange) throws IOException {
       try {
+        enforceBrowserAndHostGuards(exchange);
         URI requestUri = exchange.getRequestURI();
-        String path = normalizeRoutePath(requestUri.getPath());
+        String rawPath = normalizeRoutePath(requestUri.getRawPath());
+        String path = rawPath == null ? "" : rawPath;
         Map<String, String> query = parseQuery(requestUri);
 
         if (path.equals("/api/v1/tap/stream")) {
+          requireMethod(exchange, "GET");
           TapHttpHandler handler = tapHttpHandler;
           if (handler == null) {
             writeJson(
@@ -265,10 +391,11 @@ public final class ControlPlaneHttpServer {
           writeJson(exchange, 200, queryService.eventSummaryPayload());
           return;
         }
-        if (path.startsWith("/api/v1/events/tables/")) {
+        if (hasSinglePathSegment(path, "/api/v1/events/tables/")) {
           requireMethod(exchange, "GET");
           int limit = parseLimitQueryParam(query, 10);
-          String tableDisplayName = urlDecode(path.substring("/api/v1/events/tables/".length()));
+          String tableDisplayName =
+              decodePathSegment(path.substring("/api/v1/events/tables/".length()));
           writeJson(exchange, 200, queryService.tableEventsPayload(tableDisplayName, limit));
           return;
         }
@@ -279,8 +406,17 @@ public final class ControlPlaneHttpServer {
             return;
           }
           if (exchange.getRequestMethod().equalsIgnoreCase("POST")) {
+            requireJsonContentType(exchange);
             Map<String, Object> payload = parseJsonObjectBody(exchange);
-            DumpRequest request = commandService.submit(toRequestPayload(payload));
+            ControlPlaneCommandService.RequestPayload requestPayload = toRequestPayload(payload);
+            validateEncodedPrimaryKeyBounds(requestPayload);
+            DumpRequest request;
+            try {
+              request = commandService.submit(requestPayload);
+            } catch (DateTimeParseException e) {
+              throw new IllegalArgumentException(
+                  "invalid temporal value in request: " + e.getMessage(), e);
+            }
             writeJson(
                 exchange,
                 201,
@@ -291,31 +427,57 @@ public final class ControlPlaneHttpServer {
           }
           throw MethodNotAllowedException.forMethods(exchange.getRequestMethod(), "GET", "POST");
         }
-        if (path.startsWith("/api/v1/requests/")) {
-          String suffix = path.substring("/api/v1/requests/".length());
+        if (hasSinglePathSegment(path, "/api/v1/requests/")) {
           requireMethod(exchange, "GET");
-          writeJson(exchange, 200, queryService.requestPayload(urlDecode(suffix)));
+          String requestId = decodePathSegment(path.substring("/api/v1/requests/".length()));
+          writeJson(exchange, 200, queryService.requestPayload(requestId));
           return;
         }
 
         writeJson(exchange, 404, Map.of("error", "not_found", "message", "No route matches " + path));
+      } catch (ForbiddenException e) {
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 403, "forbidden", e.getMessage(), null);
+        }
+      } catch (UnsupportedMediaTypeException e) {
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 415, "unsupported_media_type", e.getMessage(), null);
+        }
       } catch (MethodNotAllowedException e) {
-        writeError(exchange, 405, "method_not_allowed", e.getMessage(), e.allowHeaderValue());
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 405, "method_not_allowed", e.getMessage(), e.allowHeaderValue());
+        }
       } catch (DumpRequestNotFoundException e) {
-        writeError(exchange, 404, "not_found", e.getMessage(), null);
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 404, "not_found", e.getMessage(), null);
+        }
       } catch (ControlPlaneCommandService.RequestSubmissionUnavailableException e) {
-        writeError(exchange, 503, "service_unavailable", e.getMessage(), null);
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 503, "service_unavailable", e.getMessage(), null);
+        }
       } catch (RequestTooLargeException e) {
-        writeError(exchange, 413, "request_too_large", e.getMessage(), null);
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 413, "request_too_large", e.getMessage(), null);
+        }
       } catch (IllegalArgumentException e) {
-        writeError(exchange, 400, "bad_request", e.getMessage(), null);
+        if (exchange.getResponseCode() == -1) {
+          writeError(exchange, 400, "bad_request", e.getMessage(), null);
+        }
       } catch (RuntimeException e) {
-        writeError(
-            exchange,
-            500,
-            "internal_error",
-            e.getMessage() == null ? "Unexpected internal failure" : e.getMessage(),
-            null);
+        if (exchange.getResponseCode() == -1) {
+          writeError(
+              exchange,
+              500,
+              "internal_error",
+              e.getMessage() == null ? "Unexpected internal failure" : e.getMessage(),
+              null);
+        } else {
+          log.warn(
+              "control-plane handler failed after response headers were sent (status={}): {}",
+              exchange.getResponseCode(),
+              e.getMessage(),
+              e);
+        }
       } finally {
         exchange.close();
       }
@@ -328,14 +490,152 @@ public final class ControlPlaneHttpServer {
     }
   }
 
+  private void enforceBrowserAndHostGuards(HttpExchange exchange) {
+    List<String> fetchSiteValues = exchange.getRequestHeaders().get("Sec-Fetch-Site");
+    if (fetchSiteValues != null) {
+      for (String value : fetchSiteValues) {
+        if (value != null && "cross-site".equalsIgnoreCase(value.trim())) {
+          throw new ForbiddenException("cross-site browser requests are forbidden");
+        }
+      }
+    }
+
+    HostPort requestHost = parseOptionalHostHeader(exchange);
+    if (!allowNonLoopback && requestHost != null && !isLoopbackHost(requestHost.host())) {
+      throw new ForbiddenException(
+          "Host header must target a loopback address when allow-non-loopback is false");
+    }
+
+    List<String> originValues = exchange.getRequestHeaders().get("Origin");
+    if (originValues != null && !originValues.isEmpty()) {
+      if (originValues.size() != 1 || requestHost == null) {
+        throw new ForbiddenException("cross-origin browser requests are forbidden");
+      }
+      HostPort originHost = parseHttpOrigin(originValues.get(0));
+      if (originHost == null
+          || !originHost.host().equals(requestHost.host())
+          || originHost.port() != requestHost.port()) {
+        throw new ForbiddenException("cross-origin browser requests are forbidden");
+      }
+    }
+  }
+
+  private static HostPort parseOptionalHostHeader(HttpExchange exchange) {
+    List<String> hostValues = exchange.getRequestHeaders().get("Host");
+    if (hostValues == null || hostValues.isEmpty()) {
+      return null;
+    }
+    if (hostValues.size() != 1) {
+      throw new ForbiddenException("multiple Host headers are not permitted");
+    }
+    String raw = hostValues.get(0);
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    HostPort parsed = parseHostPort(raw);
+    if (parsed == null) {
+      throw new ForbiddenException("invalid Host header");
+    }
+    return parsed;
+  }
+
+  private static HostPort parseHttpOrigin(String rawOrigin) {
+    if (rawOrigin == null) {
+      return null;
+    }
+    String trimmed = rawOrigin.trim();
+    if (trimmed.length() <= "http://".length()
+        || !trimmed.regionMatches(true, 0, "http://", 0, "http://".length())) {
+      return null;
+    }
+    return parseHostPort(trimmed.substring("http://".length()));
+  }
+
+  private static HostPort parseHostPort(String rawAuthority) {
+    if (rawAuthority == null) {
+      return null;
+    }
+    String trimmed = rawAuthority.trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    for (int index = 0; index < trimmed.length(); index++) {
+      char ch = trimmed.charAt(index);
+      if (ch <= 0x20 || ch == '@' || ch == '/' || ch == '?' || ch == '#') {
+        return null;
+      }
+    }
+    if (trimmed.startsWith("[")) {
+      int closeBracket = trimmed.indexOf(']');
+      if (closeBracket <= 1) {
+        return null;
+      }
+      String hostPart = trimmed.substring(0, closeBracket + 1).toLowerCase(Locale.ROOT);
+      String remainder = trimmed.substring(closeBracket + 1);
+      if (remainder.isEmpty()) {
+        return new HostPort(hostPart, 80);
+      }
+      if (!remainder.startsWith(":")) {
+        return null;
+      }
+      int parsedPort = parseTcpPort(remainder.substring(1));
+      return parsedPort < 0 ? null : new HostPort(hostPart, parsedPort);
+    }
+    int colon = trimmed.indexOf(':');
+    if (colon < 0) {
+      return new HostPort(trimmed.toLowerCase(Locale.ROOT), 80);
+    }
+    if (trimmed.indexOf(':', colon + 1) >= 0) {
+      return null;
+    }
+    String hostPart = trimmed.substring(0, colon).toLowerCase(Locale.ROOT);
+    if (hostPart.isEmpty()) {
+      return null;
+    }
+    int parsedPort = parseTcpPort(trimmed.substring(colon + 1));
+    return parsedPort < 0 ? null : new HostPort(hostPart, parsedPort);
+  }
+
+  private static int parseTcpPort(String rawPort) {
+    if (rawPort.isEmpty() || rawPort.length() > 5) {
+      return -1;
+    }
+    int value = 0;
+    for (int index = 0; index < rawPort.length(); index++) {
+      char ch = rawPort.charAt(index);
+      if (ch < '0' || ch > '9') {
+        return -1;
+      }
+      value = value * 10 + (ch - '0');
+    }
+    return value >= 1 && value <= 65535 ? value : -1;
+  }
+
+  private static boolean isLoopbackHost(String normalizedHost) {
+    return "localhost".equals(normalizedHost)
+        || "127.0.0.1".equals(normalizedHost)
+        || "[::1]".equals(normalizedHost);
+  }
+
+  private static void requireJsonContentType(HttpExchange exchange) {
+    List<String> values = exchange.getRequestHeaders().get("Content-Type");
+    if (values == null || values.size() != 1) {
+      throw new UnsupportedMediaTypeException("Content-Type must be application/json");
+    }
+    String raw = values.get(0);
+    if (raw == null || raw.isBlank()) {
+      throw new UnsupportedMediaTypeException("Content-Type must be application/json");
+    }
+    int semicolon = raw.indexOf(';');
+    String mediaType = (semicolon >= 0 ? raw.substring(0, semicolon) : raw).trim();
+    if (!"application/json".equalsIgnoreCase(mediaType)) {
+      throw new UnsupportedMediaTypeException("Content-Type must be application/json");
+    }
+  }
+
   /**
-   * Normalises a request path for route matching. Currently strips a single trailing
-   * slash when the path is not the bare root, so {@code /api/v1/runtime/} matches the
-   * same route as {@code /api/v1/runtime}. Previously trailing slashes produced a 404
-   * because every route used strict {@code equals(...)} matching.
-   *
-   * <p>The raw path is still available via {@code exchange.getRequestURI().getPath()}
-   * if a future handler needs to distinguish — this helper only affects routing.
+   * Normalises a raw request path for route matching by stripping a single trailing slash when
+   * the path is not the bare root, so {@code /api/v1/runtime/} matches {@code /api/v1/runtime}.
    */
   private static String normalizeRoutePath(String path) {
     if (path == null || path.length() <= 1) {
@@ -345,6 +645,77 @@ public final class ControlPlaneHttpServer {
       return path.substring(0, path.length() - 1);
     }
     return path;
+  }
+
+  private static boolean hasSinglePathSegment(String rawPath, String prefix) {
+    if (!rawPath.startsWith(prefix)) {
+      return false;
+    }
+    String rawSegment = rawPath.substring(prefix.length());
+    return !rawSegment.isEmpty() && rawSegment.indexOf('/') < 0;
+  }
+
+  /**
+   * Decodes a single raw URI path segment once per RFC 3986 percent-encoding rules. Unlike
+   * {@link java.net.URLDecoder}, literal {@code +} characters remain {@code +} and encoded
+   * sequences such as {@code %25} are decoded exactly once.
+   */
+  static String decodePathSegment(String rawSegment) {
+    if (rawSegment.indexOf('%') < 0) {
+      return rawSegment;
+    }
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream(rawSegment.length());
+    int length = rawSegment.length();
+    for (int index = 0; index < length; index++) {
+      char ch = rawSegment.charAt(index);
+      if (ch == '%') {
+        if (index + 2 >= length) {
+          throw new IllegalArgumentException(
+              "malformed percent-encoding in URL path segment: " + rawSegment);
+        }
+        int hi = asciiHexDigit(rawSegment.charAt(index + 1));
+        int lo = asciiHexDigit(rawSegment.charAt(index + 2));
+        if (hi < 0 || lo < 0) {
+          throw new IllegalArgumentException(
+              "malformed percent-encoding in URL path segment: " + rawSegment);
+        }
+        bytes.write((hi << 4) | lo);
+        index += 2;
+      } else if (ch < 0x80) {
+        bytes.write(ch);
+      } else {
+        int codePoint = rawSegment.codePointAt(index);
+        if (Character.isSupplementaryCodePoint(codePoint)) {
+          index++;
+        }
+        byte[] utf8 = new String(Character.toChars(codePoint)).getBytes(StandardCharsets.UTF_8);
+        bytes.write(utf8, 0, utf8.length);
+      }
+    }
+    try {
+      return StandardCharsets.UTF_8
+          .newDecoder()
+          .onMalformedInput(CodingErrorAction.REPORT)
+          .onUnmappableCharacter(CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(bytes.toByteArray()))
+          .toString();
+    } catch (CharacterCodingException e) {
+      throw new IllegalArgumentException(
+          "invalid UTF-8 percent-encoding in URL path segment: " + rawSegment, e);
+    }
+  }
+
+  private static int asciiHexDigit(char ch) {
+    if (ch >= '0' && ch <= '9') {
+      return ch - '0';
+    }
+    if (ch >= 'a' && ch <= 'f') {
+      return 10 + (ch - 'a');
+    }
+    if (ch >= 'A' && ch <= 'F') {
+      return 10 + (ch - 'A');
+    }
+    return -1;
   }
 
   /**
@@ -386,6 +757,13 @@ public final class ControlPlaneHttpServer {
       String message,
       String allowHeaderValue)
       throws IOException {
+    if (exchange.getResponseCode() != -1) {
+      log.debug(
+          "suppressing {} ({}) error response because response headers were already sent",
+          statusCode,
+          errorCode);
+      return;
+    }
     if (allowHeaderValue != null) {
       exchange.getResponseHeaders().set("Allow", allowHeaderValue);
     }
@@ -399,7 +777,7 @@ public final class ControlPlaneHttpServer {
 
   private String readBody(HttpExchange exchange) throws IOException {
     try (InputStream inputStream = exchange.getRequestBody()) {
-      int declaredLength = parseContentLength(exchange);
+      long declaredLength = parseContentLength(exchange);
       if (declaredLength > maxRequestBodyBytes) {
         throw new RequestTooLargeException(
             "request body exceeds the configured control-plane limit of "
@@ -408,7 +786,7 @@ public final class ControlPlaneHttpServer {
       }
       ByteArrayOutputStream buffer = new ByteArrayOutputStream();
       byte[] chunk = new byte[8192];
-      int total = 0;
+      long total = 0L;
       int read;
       while ((read = inputStream.read(chunk)) > 0) {
         total += read;
@@ -424,15 +802,15 @@ public final class ControlPlaneHttpServer {
     }
   }
 
-  private int parseContentLength(HttpExchange exchange) {
+  private long parseContentLength(HttpExchange exchange) {
     String raw = exchange.getRequestHeaders().getFirst("Content-Length");
     if (raw == null || raw.isBlank()) {
-      return -1;
+      return -1L;
     }
     try {
-      return Integer.parseInt(raw.trim());
+      return Long.parseLong(raw.trim());
     } catch (NumberFormatException ignored) {
-      return -1;
+      return -1L;
     }
   }
 
@@ -457,6 +835,7 @@ public final class ControlPlaneHttpServer {
 
   private ControlPlaneCommandService.RequestPayload toRequestPayload(Map<String, Object> payload) {
     Objects.requireNonNull(payload, "payload");
+    String scope = requireOptionalString(payload.get("scope"), "scope");
     Object rawTable = payload.get("table");
     if (rawTable != null && !(rawTable instanceof Map<?, ?>)) {
       throw new IllegalArgumentException("table must be a JSON object when provided");
@@ -467,23 +846,138 @@ public final class ControlPlaneHttpServer {
     }
     @SuppressWarnings("unchecked")
     Map<String, Object> table = (Map<String, Object>) rawTable;
-    List<String> primaryKeyLiterals =
-        rawPrimaryKeyLiterals instanceof List<?> values
-            ? values.stream().map(String::valueOf).toList()
-            : List.of();
+    List<String> primaryKeyLiterals = extractPrimaryKeyLiterals(rawPrimaryKeyLiterals);
     return new ControlPlaneCommandService.RequestPayload(
-        payload.get("scope") == null ? null : String.valueOf(payload.get("scope")),
+        scope,
         table == null
             ? null
             : new ControlPlaneCommandService.TablePayload(
-                stringValue(table.get("databaseName")),
-                stringValue(table.get("schemaName")),
-                stringValue(table.get("tableName"))),
+                requireOptionalBoundedString(
+                    table.get("databaseName"), "table.databaseName", MAX_TABLE_IDENTIFIER_LENGTH),
+                requireOptionalBoundedString(
+                    table.get("schemaName"), "table.schemaName", MAX_TABLE_IDENTIFIER_LENGTH),
+                requireOptionalBoundedString(
+                    table.get("tableName"), "table.tableName", MAX_TABLE_IDENTIFIER_LENGTH)),
         primaryKeyLiterals);
   }
 
-  private static String stringValue(Object value) {
-    return value == null ? null : String.valueOf(value);
+  private void validateEncodedPrimaryKeyBounds(
+      ControlPlaneCommandService.RequestPayload requestPayload) {
+    if (!queryService.isRequestSubmissionAvailable()) {
+      return;
+    }
+    if (requestPayload.scope() == null
+        || !"PRIMARY_KEYS".equalsIgnoreCase(requestPayload.scope().trim())) {
+      return;
+    }
+    ControlPlaneCommandService.TablePayload table = requestPayload.table();
+    List<String> literals = requestPayload.primaryKeyLiterals();
+    if (table == null
+        || literals == null
+        || literals.isEmpty()
+        || literals.size() > DumpRequest.MAX_PRIMARY_KEY_LITERALS) {
+      return;
+    }
+    if (table.databaseName() == null
+        || table.databaseName().isBlank()
+        || table.schemaName() == null
+        || table.schemaName().isBlank()
+        || table.tableName() == null
+        || table.tableName().isBlank()) {
+      return;
+    }
+    if (commandService.stateStore().schemas() == null) {
+      return;
+    }
+    TableId tableId =
+        new TableId(
+            table.databaseName().trim(), table.schemaName().trim(), table.tableName().trim());
+    Optional<TableSchema> schema =
+        commandService
+            .stateStore()
+            .schemas()
+            .loadContractSchema(tableId.displayName())
+            .or(() -> commandService.stateStore().schemas().loadObservedSchema(tableId.displayName()));
+    if (schema.isEmpty()) {
+      return;
+    }
+    TableSchema resolvedSchema = schema.orElseThrow();
+    for (int index = 0; index < literals.size(); index++) {
+      PrimaryKeyTuple tuple;
+      try {
+        tuple = resolvedSchema.primaryKeyTupleFromLiteral(literals.get(index));
+      } catch (IllegalArgumentException ignored) {
+        // Defer schema canonicalization errors to commandService.submit() so validation order
+        // stays centralized in the command service.
+        continue;
+      }
+      for (PrimaryKeyValue value : tuple.values()) {
+        if (value.literal().length() > MAX_PRIMARY_KEY_LITERAL_LENGTH) {
+          throw new IllegalArgumentException(
+              "primaryKeyLiterals["
+                  + index
+                  + "] expands past maximum storage length of "
+                  + MAX_PRIMARY_KEY_LITERAL_LENGTH
+                  + " characters");
+        }
+      }
+      if (PrimaryKeyTupleCodec.encode(tuple).length() > MAX_PRIMARY_KEY_LITERAL_LENGTH) {
+        throw new IllegalArgumentException(
+            "primaryKeyLiterals["
+                + index
+                + "] exceeds maximum encoded storage length of "
+                + MAX_PRIMARY_KEY_LITERAL_LENGTH
+                + " characters");
+      }
+    }
+  }
+
+  private static List<String> extractPrimaryKeyLiterals(Object rawPrimaryKeyLiterals) {
+    if (!(rawPrimaryKeyLiterals instanceof List<?> values)) {
+      return List.of();
+    }
+    List<String> literals = new ArrayList<>(values.size());
+    for (int index = 0; index < values.size(); index++) {
+      Object entry = values.get(index);
+      if (entry == null) {
+        throw new IllegalArgumentException(
+            "primaryKeyLiterals[" + index + "] must not be null");
+      }
+      if (!(entry instanceof String literal)) {
+        throw new IllegalArgumentException(
+            "primaryKeyLiterals[" + index + "] must be a JSON string");
+      }
+      if (literal.length() > MAX_PRIMARY_KEY_LITERAL_LENGTH) {
+        throw new IllegalArgumentException(
+            "primaryKeyLiterals["
+                + index
+                + "] must not exceed "
+                + MAX_PRIMARY_KEY_LITERAL_LENGTH
+                + " characters");
+      }
+      literals.add(literal);
+    }
+    return List.copyOf(literals);
+  }
+
+  private static String requireOptionalString(Object value, String fieldName) {
+    if (value == null) {
+      return null;
+    }
+    if (!(value instanceof String string)) {
+      throw new IllegalArgumentException(fieldName + " must be a JSON string");
+    }
+    return string;
+  }
+
+  private static String requireOptionalBoundedString(
+      Object value, String fieldName, int maxLength) {
+    String string = requireOptionalString(value, fieldName);
+    if (string != null && string.length() > maxLength) {
+      throw new IllegalArgumentException(
+          fieldName + " must not exceed " + maxLength + " characters");
+    }
+    return string;
   }
 
   private static Map<String, String> parseQuery(URI uri) {
@@ -535,4 +1029,18 @@ public final class ControlPlaneHttpServer {
       super(message);
     }
   }
+
+  private static final class ForbiddenException extends RuntimeException {
+    private ForbiddenException(String message) {
+      super(message);
+    }
+  }
+
+  private static final class UnsupportedMediaTypeException extends RuntimeException {
+    private UnsupportedMediaTypeException(String message) {
+      super(message);
+    }
+  }
+
+  private record HostPort(String host, int port) {}
 }

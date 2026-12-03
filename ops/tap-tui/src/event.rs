@@ -15,8 +15,8 @@
 //! - `@JsonInclude(NON_NULL)` on the server: optional fields are OMITTED on
 //!   the wire, not emitted as `null`. `#[serde(default)]` on our side handles
 //!   that correctly
-//! - `seq` is `Option<u64>` — null on the two out-of-band kinds
-//!   (`stream.standby`, `stream.resumed`)
+//! - `seq` is `Option<u64>`, null on the three out-of-band kinds
+//!   (`stream.standby`, `stream.resumed`, `tap.displaced`)
 //! - `ts` always has exactly six fractional digits; `DateTime<Utc>` parses fine
 
 use chrono::{DateTime, Utc};
@@ -220,6 +220,30 @@ pub struct ChunkCompletedBody {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ChunkAbortedBody {
+    pub v: u32,
+    pub seq: Option<u64>,
+    pub ts: DateTime<Utc>,
+    pub run_id: String,
+    pub source_id: String,
+    pub chunk_id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TapDisplacedBody {
+    pub v: u32,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    pub ts: DateTime<Utc>,
+    #[serde(default)]
+    pub run_id: String,
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CheckpointAdvancedBody {
     pub v: u32,
     pub seq: Option<u64>,
@@ -319,6 +343,8 @@ pub enum TapEvent {
     ChunkCollision(ChunkCollisionBody),
     #[serde(rename = "chunk.completed")]
     ChunkCompleted(ChunkCompletedBody),
+    #[serde(rename = "chunk.aborted")]
+    ChunkAborted(ChunkAbortedBody),
     #[serde(rename = "checkpoint.advanced")]
     CheckpointAdvanced(CheckpointAdvancedBody),
     #[serde(rename = "request.transition")]
@@ -331,6 +357,8 @@ pub enum TapEvent {
     StreamStandby(StreamStandbyBody),
     #[serde(rename = "stream.resumed")]
     StreamResumed(StreamResumedBody),
+    #[serde(rename = "tap.displaced")]
+    TapDisplaced(TapDisplacedBody),
 }
 
 macro_rules! delegate {
@@ -343,12 +371,14 @@ macro_rules! delegate {
             TapEvent::ChunkSelected(b) => &b.$field,
             TapEvent::ChunkCollision(b) => &b.$field,
             TapEvent::ChunkCompleted(b) => &b.$field,
+            TapEvent::ChunkAborted(b) => &b.$field,
             TapEvent::CheckpointAdvanced(b) => &b.$field,
             TapEvent::RequestTransition(b) => &b.$field,
             TapEvent::Error(b) => &b.$field,
             TapEvent::StreamHeartbeat(b) => &b.$field,
             TapEvent::StreamStandby(b) => &b.$field,
             TapEvent::StreamResumed(b) => &b.$field,
+            TapEvent::TapDisplaced(b) => &b.$field,
         }
     };
 }
@@ -358,7 +388,7 @@ macro_rules! delegate {
 /// that the UI should surface to the operator.
 #[derive(Debug)]
 pub enum LineParse {
-    Event(TapEvent),
+    Event(Box<TapEvent>),
     UnknownKind { kind: String },
     Malformed(serde_json::Error),
 }
@@ -374,21 +404,23 @@ pub const KNOWN_KINDS: &[&str] = &[
     "chunk.selected",
     "chunk.collision",
     "chunk.completed",
+    "chunk.aborted",
     "checkpoint.advanced",
     "request.transition",
     "error",
     "stream.heartbeat",
     "stream.standby",
     "stream.resumed",
+    "tap.displaced",
 ];
 
-/// Lenient NDJSON-line parser. Peeks at `kind`; if unknown, returns
+/// Lenient NDJSON-line parser. Peeks at `kind`, and if unknown returns
 /// `UnknownKind` so the caller can skip without raising a parse-error
 /// banner. Malformed JSON or schema mismatches bubble up as `Malformed`,
 /// including the two contract checks the serde types cannot enforce:
 ///   - seq MUST be integer on every non-OOB kind (schema uses `Option`
-///     there only because seq is only omitted on the two OOB kinds).
-///   - seq MUST be null/missing on `stream.standby` and `stream.resumed`.
+///     there only because seq is omitted on the three OOB kinds).
+///   - seq MUST be null/missing on `stream.standby`, `stream.resumed`, and `tap.displaced`.
 pub fn parse_line(line: &str) -> LineParse {
     #[derive(Deserialize)]
     struct KindPeek<'a> {
@@ -422,7 +454,7 @@ pub fn parse_line(line: &str) -> LineParse {
                     )),
                 );
             }
-            LineParse::Event(ev)
+            LineParse::Event(Box::new(ev))
         }
         Err(e) => LineParse::Malformed(e),
     }
@@ -451,17 +483,22 @@ impl TapEvent {
             TapEvent::ChunkSelected(_) => "chunk.selected",
             TapEvent::ChunkCollision(_) => "chunk.collision",
             TapEvent::ChunkCompleted(_) => "chunk.completed",
+            TapEvent::ChunkAborted(_) => "chunk.aborted",
             TapEvent::CheckpointAdvanced(_) => "checkpoint.advanced",
             TapEvent::RequestTransition(_) => "request.transition",
             TapEvent::Error(_) => "error",
             TapEvent::StreamHeartbeat(_) => "stream.heartbeat",
             TapEvent::StreamStandby(_) => "stream.standby",
             TapEvent::StreamResumed(_) => "stream.resumed",
+            TapEvent::TapDisplaced(_) => "tap.displaced",
         }
     }
     /// Is this event out-of-band (no seq, written by the HTTP writer thread)?
     pub fn is_oob(&self) -> bool {
-        matches!(self, TapEvent::StreamStandby(_) | TapEvent::StreamResumed(_))
+        matches!(
+            self,
+            TapEvent::StreamStandby(_) | TapEvent::StreamResumed(_) | TapEvent::TapDisplaced(_)
+        )
     }
 }
 
@@ -550,22 +587,47 @@ mod tests {
         assert!(matches!(parse_line(bad), LineParse::Malformed(_)));
         // Well-formed known-kind still produces Event.
         let ok = r#"{"v":1,"kind":"cdc","seq":1,"ts":"2026-04-20T12:07:22.000000Z","run_id":"r","source_id":"s","lsn":"l","op":"INSERT","table":"t","pk":"p"}"#;
-        assert!(matches!(parse_line(ok), LineParse::Event(TapEvent::Cdc(_))));
+        assert!(matches!(
+            parse_line(ok),
+            LineParse::Event(ev) if matches!(*ev, TapEvent::Cdc(_))
+        ));
     }
 
     #[test]
     fn parse_line_rejects_seq_contract_violations() {
-        // Non-OOB kind with null seq — server contract violation.
+        // Non-OOB kind with null seq -- server contract violation.
         let null_seq = r#"{"v":1,"kind":"cdc","seq":null,"ts":"2026-04-20T12:07:22.000000Z","run_id":"r","source_id":"s","lsn":"l","op":"INSERT","table":"t","pk":"p"}"#;
         assert!(matches!(parse_line(null_seq), LineParse::Malformed(_)));
-        // Non-OOB kind with missing seq — same violation.
+        // Non-OOB kind with missing seq -- same violation.
         let no_seq = r#"{"v":1,"kind":"cdc","ts":"2026-04-20T12:07:22.000000Z","run_id":"r","source_id":"s","lsn":"l","op":"INSERT","table":"t","pk":"p"}"#;
         assert!(matches!(parse_line(no_seq), LineParse::Malformed(_)));
-        // OOB kind with a seq value — also a violation (schema pins seq to null).
+        // OOB kind with a seq value -- also a violation (schema pins seq to null).
         let oob_with_seq = r#"{"v":1,"kind":"stream.standby","seq":5,"ts":"2026-04-20T12:07:22.000000Z","run_id":"r","source_id":"s","queue_full_ms":1,"queue_capacity":1,"reason":"queue_full","message":""}"#;
         assert!(matches!(parse_line(oob_with_seq), LineParse::Malformed(_)));
-        // OOB with null seq — the schema-compliant shape.
+        // OOB with null seq -- the schema-compliant shape.
         let oob_ok = r#"{"v":1,"kind":"stream.standby","seq":null,"ts":"2026-04-20T12:07:22.000000Z","run_id":"r","source_id":"s","queue_full_ms":1,"queue_capacity":1,"reason":"queue_full","message":""}"#;
-        assert!(matches!(parse_line(oob_ok), LineParse::Event(TapEvent::StreamStandby(_))));
+        assert!(matches!(
+            parse_line(oob_ok),
+            LineParse::Event(ev) if matches!(*ev, TapEvent::StreamStandby(_))
+        ));
+    }
+
+    #[test]
+    fn parse_line_recognises_chunk_aborted_and_tap_displaced() {
+        let aborted = r#"{"v":1,"kind":"chunk.aborted","seq":9,"ts":"2026-04-20T12:07:22.000000Z","run_id":"r","source_id":"s","chunk_id":7}"#;
+        assert!(
+            matches!(parse_line(aborted), LineParse::Event(_)),
+            "chunk.aborted must parse as known event"
+        );
+        let displaced = r#"{"v":1,"seq":null,"ts":"2026-04-20T12:07:24.000000Z","run_id":"r","source_id":"s","kind":"tap.displaced","reason":"displaced by newer subscriber"}"#;
+        assert!(
+            matches!(parse_line(displaced), LineParse::Event(_)),
+            "tap.displaced with null seq must parse as known event"
+        );
+        let displaced_with_seq = r#"{"v":1,"seq":5,"ts":"2026-04-20T12:07:24.000000Z","run_id":"r","source_id":"s","kind":"tap.displaced","reason":"displaced by newer subscriber"}"#;
+        assert!(
+            matches!(parse_line(displaced_with_seq), LineParse::Malformed(_)),
+            "tap.displaced with non-null seq must be rejected as OOB seq violation"
+        );
     }
 }

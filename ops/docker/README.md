@@ -3,14 +3,14 @@
 This directory contains the Docker pieces used by the demos, the
 integration-test fixtures, and the packaged example deployment.
 
-These are example assets, not a production deployment blueprint.
+These are example setups for local testing, not a production deployment.
 
 ## Database fixtures
 
 `compose.yml` is the base local database stack used by the shipped demos and
 by the Docker-backed integration / end-to-end tests.
 
-Current images:
+Bundled images:
 
 - MySQL 8.4
 - PostgreSQL 18
@@ -85,6 +85,22 @@ Start the packaged example:
 ```bash
 docker compose -f ops/docker/compose.yml -f ops/docker/compose.runtime.yml up -d --build
 ```
+
+The packaged container runs as UID/GID `1000:1000` by default and writes H2
+state to the bind-mounted `ops/docker/example-state/...` directory. On Linux
+hosts where your user UID or GID is not `1000:1000`, pass `DBLOG_UID` and
+`DBLOG_GID` so the container matches the host owner of the bind mount.
+
+```bash
+DBLOG_UID=$(id -u) DBLOG_GID=$(id -g) docker compose \
+  -f ops/docker/compose.yml \
+  -f ops/docker/compose.runtime.yml \
+  up -d --build
+```
+
+The same `DBLOG_UID` and `DBLOG_GID` variables apply to
+`compose.mysql-to-postgres-with-ndjson.yml`, `compose.mysql-startup-check.yml`,
+and `compose.postgres-startup-check.yml`.
 
 Start the packaged example with the additional NDJSON inspection sink:
 

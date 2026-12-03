@@ -12,6 +12,7 @@ import io.github.aandreakis.dblog.core.schema.SchemaPolicyEngine;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.runtime.host.RetryingWatermarkWindowRuntime;
 import io.github.aandreakis.dblog.runtime.host.RuntimeSession;
+import io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability;
 import io.github.aandreakis.dblog.runtime.telemetry.RuntimeMeasurementWrappers;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
 import io.github.aandreakis.dblog.sink.api.SinkSchemaValidator;
@@ -111,14 +112,25 @@ public final class RelationalRuntimeBootstrap {
       return openedRuntime;
     }
     @SuppressWarnings({"rawtypes", "unchecked"})
-    OpenedSourceRuntime<? extends SourceTransaction<?>> retryingRuntime =
-        new OpenedSourceRuntime(
-            new RetryingWatermarkWindowRuntime(
+    RetryingWatermarkWindowRuntime retrying =
+        request.observability() != null
+            ? new RetryingWatermarkWindowRuntime(
+                request.adapter().key(),
+                request.observability(),
+                request.meterRegistry(),
+                (WatermarkWindowRuntime) watermarkRuntime,
+                retrySettings.reconnectBackoff(),
+                () -> reopenRetryHandle(request, contractSchemas))
+            : new RetryingWatermarkWindowRuntime(
                 request.adapter().key(),
                 request.meterRegistry(),
                 (WatermarkWindowRuntime) watermarkRuntime,
                 retrySettings.reconnectBackoff(),
-                () -> reopenRetryHandle(request, contractSchemas)),
+                () -> reopenRetryHandle(request, contractSchemas));
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    OpenedSourceRuntime<? extends SourceTransaction<?>> retryingRuntime =
+        new OpenedSourceRuntime(
+            retrying,
             openedRuntime.chunkReader(),
             openedRuntime.loadedCheckpointDisplayValue());
     return retryingRuntime;
@@ -197,13 +209,6 @@ public final class RelationalRuntimeBootstrap {
 
   private static SQLException sqlExceptionForReopenFailure(
       String adapterDisplayName, RuntimeException failure) {
-    Throwable current = failure;
-    while (current != null) {
-      if (current instanceof SQLException sqlException) {
-        return sqlException;
-      }
-      current = current.getCause();
-    }
     return new SQLException(adapterDisplayName + " source runtime reopen failed", failure);
   }
 
@@ -221,6 +226,7 @@ public final class RelationalRuntimeBootstrap {
       RuntimeStateStore stateStore,
       ChangeEventSink sink,
       MeterRegistry meterRegistry,
+      DbLogRuntimeObservability observability,
       Tap tap) {
     public BootstrapRequest {
       Objects.requireNonNull(adapter, "adapter");
@@ -235,7 +241,7 @@ public final class RelationalRuntimeBootstrap {
         RelationalSourceConfig sourceConfig,
         RuntimeStateStore stateStore,
         ChangeEventSink sink) {
-      this(adapter, sourceConfig, stateStore, sink, null, NoopTap.INSTANCE);
+      this(adapter, sourceConfig, stateStore, sink, null, null, NoopTap.INSTANCE);
     }
 
     public BootstrapRequest(
@@ -244,7 +250,17 @@ public final class RelationalRuntimeBootstrap {
         RuntimeStateStore stateStore,
         ChangeEventSink sink,
         MeterRegistry meterRegistry) {
-      this(adapter, sourceConfig, stateStore, sink, meterRegistry, NoopTap.INSTANCE);
+      this(adapter, sourceConfig, stateStore, sink, meterRegistry, null, NoopTap.INSTANCE);
+    }
+
+    public BootstrapRequest(
+        SourceAdapter adapter,
+        RelationalSourceConfig sourceConfig,
+        RuntimeStateStore stateStore,
+        ChangeEventSink sink,
+        MeterRegistry meterRegistry,
+        Tap tap) {
+      this(adapter, sourceConfig, stateStore, sink, meterRegistry, null, tap);
     }
   }
 

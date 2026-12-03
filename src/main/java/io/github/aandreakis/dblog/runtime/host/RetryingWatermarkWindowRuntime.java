@@ -93,7 +93,7 @@ public final class RetryingWatermarkWindowRuntime<
   public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
       TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) throws SQLException {
     try {
-      return retrySupport.currentHandle().executeChunkReadInWatermarkWindow(table, reader, work);
+      return retrySupport.requireCurrentHandle().executeChunkReadInWatermarkWindow(table, reader, work);
     } catch (SQLException failure) {
       retrySupport.recoverAfterFailure(failure);
       throw failure;
@@ -114,11 +114,27 @@ public final class RetryingWatermarkWindowRuntime<
 
   @Override
   public void acknowledge(TX transaction) throws SQLException {
-    retrySupport.executeWithRetry(
-        handle -> {
-          handle.acknowledge(transaction);
-          return null;
-        });
+    Objects.requireNonNull(transaction, "transaction");
+    H handle = retrySupport.requireCurrentHandle();
+    String expectedRunId = handle.currentRunId();
+    boolean acknowledgedOnSameHandle =
+        retrySupport.readOrReopen(
+            current -> {
+              if (current != handle || !Objects.equals(expectedRunId, current.currentRunId())) {
+                return Boolean.FALSE;
+              }
+              current.acknowledge(transaction);
+              return Boolean.TRUE;
+            },
+            Boolean.FALSE);
+    if (!acknowledgedOnSameHandle) {
+      log.warn(
+          "Source runtime handle changed while acknowledging checkpoint {} (run {} -> {}), "
+              + "skipping stale acknowledge replay on reopened handle",
+          transaction.checkpointPosition().displayValue(),
+          expectedRunId,
+          currentRunId());
+    }
   }
 
   @Override
@@ -130,17 +146,18 @@ public final class RetryingWatermarkWindowRuntime<
 
   @Override
   public List<TableSchema> currentCapturedSchemas() {
-    return retrySupport.currentHandle().currentCapturedSchemas();
+    return retrySupport.requireCurrentHandle().currentCapturedSchemas();
   }
 
   @Override
   public void updateCapturedSchema(TableSchema schema) {
-    retrySupport.currentHandle().updateCapturedSchema(schema);
+    retrySupport.requireCurrentHandle().updateCapturedSchema(schema);
   }
 
   @Override
   public String currentRunId() {
-    return retrySupport.currentHandle().currentRunId();
+    H handle = retrySupport.currentHandle();
+    return handle == null ? null : handle.currentRunId();
   }
 
   @Override

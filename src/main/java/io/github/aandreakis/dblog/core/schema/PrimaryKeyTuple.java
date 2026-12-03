@@ -2,10 +2,12 @@ package io.github.aandreakis.dblog.core.schema;
 
 import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 public final class PrimaryKeyTuple implements Comparable<PrimaryKeyTuple> {
   private final List<String> columnNames;
@@ -23,6 +25,16 @@ public final class PrimaryKeyTuple implements Comparable<PrimaryKeyTuple> {
     if (this.columnNames.size() != this.values.size()) {
       throw new IllegalArgumentException(
           "primary key column names and values must have the same size");
+    }
+    Set<String> seenColumns = new HashSet<>(this.columnNames.size() * 2);
+    for (String columnName : this.columnNames) {
+      if (columnName.isBlank()) {
+        throw new IllegalArgumentException("primary key column name must not be blank");
+      }
+      if (!seenColumns.add(columnName)) {
+        throw new IllegalArgumentException(
+            "primary key tuple contains duplicate column name: " + columnName);
+      }
     }
     this.hashCode = Objects.hash(this.columnNames, this.values, this.literal);
   }
@@ -70,15 +82,29 @@ public final class PrimaryKeyTuple implements Comparable<PrimaryKeyTuple> {
     return new PrimaryKeyTuple(columnNames, values, literalFor(columnNames, values));
   }
 
+  /**
+   * Parses a primary-key literal strictly according to key arity. Single-column keys always parse
+   * the literal verbatim via {@link PrimaryKeyValue#fromLiteral(ColumnDefinition, String)} so
+   * values containing parentheses, braces, commas, or {@code =} round-trip losslessly; composite
+   * keys ({@code columns.size() > 1}) parse named {@code {col=val,...}} or positional
+   * {@code (val1,val2,...)} tuple syntax.
+   */
   public static PrimaryKeyTuple fromLiteral(List<ColumnDefinition> columns, String literal) {
     Objects.requireNonNull(literal, "literal");
     List<ColumnDefinition> requiredColumns = requireColumns(columns);
-    if (requiredColumns.size() == 1 && !looksComposite(literal)) {
-      ColumnDefinition column = requiredColumns.get(0);
-      PrimaryKeyValue single = PrimaryKeyValue.fromLiteral(column, literal);
-      return new PrimaryKeyTuple(List.of(column.name()), List.of(single), single.literal());
+    if (requiredColumns.size() == 1) {
+      return parseSingleColumnLiteral(requiredColumns.get(0), literal);
     }
+    return parseCompositeLiteral(requiredColumns, literal);
+  }
 
+  private static PrimaryKeyTuple parseSingleColumnLiteral(ColumnDefinition column, String literal) {
+    PrimaryKeyValue single = PrimaryKeyValue.fromLiteral(column, literal);
+    return new PrimaryKeyTuple(List.of(column.name()), List.of(single), single.literal());
+  }
+
+  private static PrimaryKeyTuple parseCompositeLiteral(
+      List<ColumnDefinition> requiredColumns, String literal) {
     Map<String, String> encodedValues =
         looksNamedComposite(literal)
             ? parseNamedCompositeLiteral(literal)
@@ -154,10 +180,6 @@ public final class PrimaryKeyTuple implements Comparable<PrimaryKeyTuple> {
       throw new IllegalArgumentException("primary key tuple must contain at least one column");
     }
     return requiredColumns;
-  }
-
-  private static boolean looksComposite(String literal) {
-    return looksNamedComposite(literal) || looksPositionalComposite(literal);
   }
 
   private static boolean looksNamedComposite(String literal) {

@@ -4,6 +4,7 @@ import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.adapter.api.SourceVisibilityPendingException;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.FullDumpRequiredSignal;
+import io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple;
 import io.github.aandreakis.dblog.core.schema.SchemaDriftException;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.state.api.DumpRequestRepository;
@@ -38,6 +39,8 @@ import org.slf4j.LoggerFactory;
  */
 public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransaction<?>>
     implements DumpRequestCoordinator<TX> {
+  public static final int DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS = 5;
+
   private static final Logger log = LoggerFactory.getLogger(RuntimeStateDumpRequestCoordinator.class);
   private static final long INITIAL_VISIBILITY_RETRY_DELAY_NANOS = Duration.ofSeconds(1).toNanos();
   private static final long MAX_VISIBILITY_RETRY_DELAY_NANOS = Duration.ofSeconds(30).toNanos();
@@ -52,6 +55,7 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
   private final Supplier<List<TableSchema>> capturedSchemasSupplier;
   private final int chunkSize;
   private final Tap tap;
+  private final int maxConsecutiveWindowTimeouts;
   private final LongSupplier nanoClock;
 
   private long visibilityRetryDelayNanos = INITIAL_VISIBILITY_RETRY_DELAY_NANOS;
@@ -59,6 +63,12 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
   private long visibilityRetryAtNanos;
   private boolean visibilityPendingLogged;
   private long visibilityPendingLoggedAtNanos;
+
+  private int consecutiveWindowTimeouts;
+  private String timeoutStreakRequestId;
+  private boolean windowTimeoutRetryScheduled;
+  private long windowTimeoutRetryAtNanos;
+  private long windowTimeoutRetryDelayNanos;
 
   public RuntimeStateDumpRequestCoordinator(
       String adapterLabel,
@@ -80,11 +90,37 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
         capturedSchemasSupplier,
         chunkSize,
         tap,
+        DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS,
+        System::nanoTime);
+  }
+
+  public RuntimeStateDumpRequestCoordinator(
+      String adapterLabel,
+      String sourceId,
+      DumpRequestRepository dumpRequests,
+      SchemaStateRepository schemas,
+      DumpWindowCoordinator<TX> dumpWindowCoordinator,
+      TargetedRepairCoordinator<TX> targetedRepairCoordinator,
+      Supplier<List<TableSchema>> capturedSchemasSupplier,
+      int chunkSize,
+      Tap tap,
+      int maxConsecutiveWindowTimeouts) {
+    this(
+        adapterLabel,
+        sourceId,
+        dumpRequests,
+        schemas,
+        dumpWindowCoordinator,
+        targetedRepairCoordinator,
+        capturedSchemasSupplier,
+        chunkSize,
+        tap,
+        maxConsecutiveWindowTimeouts,
         System::nanoTime);
   }
 
   /**
-   * @param nanoClock monotonic nanosecond clock for the visibility retry time (tests inject one)
+   * @param nanoClock monotonic nanosecond clock for retry deferrals (tests inject one)
    */
   public RuntimeStateDumpRequestCoordinator(
       String adapterLabel,
@@ -96,6 +132,32 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
       Supplier<List<TableSchema>> capturedSchemasSupplier,
       int chunkSize,
       Tap tap,
+      LongSupplier nanoClock) {
+    this(
+        adapterLabel,
+        sourceId,
+        dumpRequests,
+        schemas,
+        dumpWindowCoordinator,
+        targetedRepairCoordinator,
+        capturedSchemasSupplier,
+        chunkSize,
+        tap,
+        DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS,
+        nanoClock);
+  }
+
+  public RuntimeStateDumpRequestCoordinator(
+      String adapterLabel,
+      String sourceId,
+      DumpRequestRepository dumpRequests,
+      SchemaStateRepository schemas,
+      DumpWindowCoordinator<TX> dumpWindowCoordinator,
+      TargetedRepairCoordinator<TX> targetedRepairCoordinator,
+      Supplier<List<TableSchema>> capturedSchemasSupplier,
+      int chunkSize,
+      Tap tap,
+      int maxConsecutiveWindowTimeouts,
       LongSupplier nanoClock) {
     this.adapterLabel = requireNonBlank(adapterLabel, "adapterLabel");
     this.sourceId = requireNonBlank(sourceId, "sourceId");
@@ -110,149 +172,212 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
     if (chunkSize <= 0) {
       throw new IllegalArgumentException("chunkSize must be > 0");
     }
+    if (maxConsecutiveWindowTimeouts < 0) {
+      throw new IllegalArgumentException("maxConsecutiveWindowTimeouts must be >= 0");
+    }
     this.chunkSize = chunkSize;
     this.tap = Objects.requireNonNull(tap, "tap");
+    this.maxConsecutiveWindowTimeouts = maxConsecutiveWindowTimeouts;
     this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+  }
+
+  public int maxConsecutiveWindowTimeouts() {
+    return maxConsecutiveWindowTimeouts;
   }
 
   @Override
   public Optional<ScheduledRequestBatch<TX>> coordinateNextBatch() {
+    return coordinateNextBatchInternal(null);
+  }
+
+  @Override
+  public Optional<ScheduledRequestBatch<TX>> coordinateNextBatch(
+      WindowLogConsumer<TX> logConsumer) {
+    return coordinateNextBatchInternal(Objects.requireNonNull(logConsumer, "logConsumer"));
+  }
+
+  private Optional<ScheduledRequestBatch<TX>> coordinateNextBatchInternal(
+      WindowLogConsumer<TX> suppliedConsumer) {
+    WindowLogConsumer<TX> sharedGuardedConsumer =
+        suppliedConsumer == null
+            ? null
+            : suppliedConsumer instanceof WindowLogConsumer.Buffering<TX>
+                ? suppliedConsumer
+                : (requestId, activeTableId, transaction, logEvents) -> {
+                  try {
+                    suppliedConsumer.onInWindowLogTransaction(
+                        requestId, activeTableId, transaction, logEvents);
+                  } catch (RuntimeException failure) {
+                    throw new WindowLogConsumerFailureException(failure);
+                  }
+                };
     List<TableSchema> orderedSchemas = List.copyOf(capturedSchemasSupplier.get());
     Map<TableId, TableSchema> schemasById = schemasById(orderedSchemas);
 
-    for (DumpRequest request : dumpRequests.loadPending()) {
-      Optional<DumpRequestStatus> status = dumpRequests.loadStatus(request.requestId());
-      if (status.isPresent()) {
-        DumpRequestState persistedState = status.orElseThrow().state();
-        if (persistedState == DumpRequestState.COMPLETED
-            || persistedState == DumpRequestState.FAILED) {
-          continue;
+    try {
+      for (DumpRequest request : dumpRequests.loadPending()) {
+        // Fresh Buffering consumer per request iteration for no-arg callers so events from one
+        // request attempt cannot leak into a subsequent request in the same poll cycle.
+        WindowLogConsumer<TX> guardedConsumer =
+            sharedGuardedConsumer != null
+                ? sharedGuardedConsumer
+                : new WindowLogConsumer.Buffering<>();
+        Optional<DumpRequestStatus> status = dumpRequests.loadStatus(request.requestId());
+        if (status.isPresent()) {
+          DumpRequestState persistedState = status.orElseThrow().state();
+          if (persistedState == DumpRequestState.COMPLETED
+              || persistedState == DumpRequestState.FAILED) {
+            continue;
+          }
         }
-      }
-      switch (request.scope()) {
-        case TABLE -> {
-          TableSchema schema = resolveTableSchema(request, schemasById);
-          if (schema == null) {
-            failRequestWarn(
-                request,
-                adapterLabel
-                    + " dump request targets a table that is not present in the current capturedSchemas set: "
-                    + (request.tableId() == null ? "<none>" : request.tableId().displayName()));
-            continue;
-          }
-          if (!supportsCurrentDumpContract(schema)) {
-            failRequestAndRequireFullDump(
-                request,
-                adapterLabel
-                    + " cannot continue TABLE dump request because the current primary-key shape no longer supports dump ordering for "
-                    + schema.tableId().displayName());
-            continue;
-          }
-          if (status.isEmpty() || status.orElseThrow().state() != DumpRequestState.ACTIVE) {
-            if (!saveRuntimeOwnedStatus(
-                request,
-                DumpRequestStatus.active(request),
-                previousState(status),
-                null,
-                true)) {
+        switch (request.scope()) {
+          case TABLE -> {
+            TableSchema schema = resolveTableSchema(request, schemasById);
+            if (schema == null) {
+              failRequestWarn(
+                  request,
+                  adapterLabel
+                      + " dump request targets a table that is not present in the current capturedSchemas set: "
+                      + (request.tableId() == null ? "<none>" : request.tableId().displayName()));
               continue;
             }
-          }
-          if (windowCallsDeferred()) {
-            continue;
-          }
-          Optional<DumpWindowOutcome<TX>> outcome;
-          try {
-            outcome = dumpWindowCoordinator.coordinateNextTableChunk(request.requestId(), schema, chunkSize);
-          } catch (SchemaDriftException schemaDrift) {
-            failRequestAndRequireFullDump(
-                request,
-                adapterLabel
-                    + " detected schema drift while running TABLE dump request: "
-                    + schemaDrift.getMessage());
-            continue;
-          } catch (SourceVisibilityPendingException visibilityPending) {
-            return deferWindowCalls(request, visibilityPending);
-          }
-          if (outcome.isEmpty()) {
-            saveRuntimeOwnedStatus(
-                request,
-                DumpRequestStatus.completed(request, List.of()),
-                DumpRequestState.ACTIVE,
-                null,
-                false);
-            continue;
-          }
-          windowCompleted();
-          return Optional.of(ScheduledRequestBatch.table(request, outcome.orElseThrow()));
-        }
-        case PRIMARY_KEYS -> {
-          TableSchema schema = resolveTableSchema(request, schemasById);
-          if (schema == null) {
-            failRequestWarn(
-                request,
-                adapterLabel
-                    + " dump request targets a table that is not present in the current capturedSchemas set: "
-                    + (request.tableId() == null ? "<none>" : request.tableId().displayName()));
-            continue;
-          }
-          if (!supportsCurrentDumpContract(schema)) {
-            failRequestAndRequireFullDump(
-                request,
-                adapterLabel
-                    + " cannot continue PRIMARY_KEYS request because the current primary-key shape no longer supports targeted repair for "
-                    + schema.tableId().displayName());
-            continue;
-          }
-          Optional<ScheduledRequestBatch<TX>> batch;
-          try {
-            batch = coordinatePrimaryKeyRequest(request, status, schema);
-          } catch (SchemaDriftException schemaDrift) {
-            failRequestAndRequireFullDump(
-                request,
-                adapterLabel
-                    + " detected schema drift while running PRIMARY_KEYS request: "
-                    + schemaDrift.getMessage());
-            continue;
-          } catch (IllegalArgumentException invalidRequest) {
-            failRequestWarn(
-                request,
-                adapterLabel
-                    + " PRIMARY_KEYS request contains invalid primary-key literal input for "
-                    + schema.tableId().displayName()
-                    + ": "
-                    + invalidRequest.getMessage());
-            continue;
-          } catch (SourceVisibilityPendingException visibilityPending) {
-            return deferWindowCalls(request, visibilityPending);
-          }
-          if (batch.isPresent()) {
+            if (!supportsCurrentDumpContract(schema)) {
+              failRequestAndRequireFullDump(
+                  request,
+                  adapterLabel
+                      + " cannot continue TABLE dump request because the current primary-key shape no longer supports dump ordering for "
+                      + schema.tableId().displayName());
+              continue;
+            }
+            if (windowCallsDeferred()) {
+              continue;
+            }
+            if (status.isEmpty() || status.orElseThrow().state() != DumpRequestState.ACTIVE) {
+              if (!saveRuntimeOwnedStatus(
+                  request,
+                  DumpRequestStatus.active(request),
+                  previousState(status),
+                  null,
+                  true)) {
+                continue;
+              }
+            }
+            Optional<DumpWindowOutcome<TX>> outcome;
+            try {
+              outcome =
+                  dumpWindowCoordinator.coordinateNextTableChunk(
+                      request.requestId(), schema, chunkSize, guardedConsumer);
+            } catch (SchemaDriftException schemaDrift) {
+              tap.onChunkAborted();
+              failRequestAndRequireFullDump(
+                  request,
+                  adapterLabel
+                      + " detected schema drift while running TABLE dump request: "
+                      + schemaDrift.getMessage());
+              continue;
+            } catch (SourceVisibilityPendingException visibilityPending) {
+              return deferWindowCalls(request, visibilityPending);
+            } catch (WindowWaitTimeoutException timeout) {
+              handleWindowTimeout(
+                  request, schema, dumpWindowCoordinator.transactionWaitTimeout(), timeout);
+              continue;
+            }
+            if (outcome.isEmpty()) {
+              resetVisibilityRetryBackoff();
+              resetWindowTimeoutStreakIfMatches(request.requestId());
+              saveRuntimeOwnedStatus(
+                  request,
+                  DumpRequestStatus.completed(request, List.of()),
+                  DumpRequestState.ACTIVE,
+                  null,
+                  false);
+              continue;
+            }
             windowCompleted();
-            return batch;
+            return Optional.of(ScheduledRequestBatch.table(request, outcome.orElseThrow()));
           }
-        }
-        case ALL_TABLES -> {
-          Optional<ScheduledRequestBatch<TX>> batch;
-          try {
-            batch = coordinateAllTablesRequest(request, status, orderedSchemas);
-          } catch (SchemaDriftException schemaDrift) {
-            failRequestAndRequireFullDump(
-                request,
-                adapterLabel
-                    + " detected schema drift while running ALL_TABLES request: "
-                    + schemaDrift.getMessage());
-            continue;
-          } catch (SourceVisibilityPendingException visibilityPending) {
-            return deferWindowCalls(request, visibilityPending);
+          case PRIMARY_KEYS -> {
+            TableSchema schema = resolveTableSchema(request, schemasById);
+            if (schema == null) {
+              failRequestWarn(
+                  request,
+                  adapterLabel
+                      + " dump request targets a table that is not present in the current capturedSchemas set: "
+                      + (request.tableId() == null ? "<none>" : request.tableId().displayName()));
+              continue;
+            }
+            if (!supportsCurrentDumpContract(schema)) {
+              failRequestAndRequireFullDump(
+                  request,
+                  adapterLabel
+                      + " cannot continue PRIMARY_KEYS request because the current primary-key shape no longer supports targeted repair for "
+                      + schema.tableId().displayName());
+              continue;
+            }
+            try {
+              validatePrimaryKeyRequestTuples(request, schema);
+            } catch (IllegalArgumentException invalidRequest) {
+              failRequestWarn(
+                  request,
+                  adapterLabel
+                      + " PRIMARY_KEYS request contains invalid primary-key literal input for "
+                      + schema.tableId().displayName()
+                      + ": "
+                      + invalidRequest.getMessage());
+              continue;
+            }
+            if (windowCallsDeferred()) {
+              continue;
+            }
+            Optional<ScheduledRequestBatch<TX>> batch;
+            try {
+              batch = coordinatePrimaryKeyRequest(request, status, schema, guardedConsumer);
+            } catch (SchemaDriftException schemaDrift) {
+              tap.onChunkAborted();
+              failRequestAndRequireFullDump(
+                  request,
+                  adapterLabel
+                      + " detected schema drift while running PRIMARY_KEYS request: "
+                      + schemaDrift.getMessage());
+              continue;
+            } catch (SourceVisibilityPendingException visibilityPending) {
+              return deferWindowCalls(request, visibilityPending);
+            } catch (WindowWaitTimeoutException timeout) {
+              handleWindowTimeout(
+                  request, schema, targetedRepairCoordinator.transactionWaitTimeout(), timeout);
+              continue;
+            }
+            if (batch.isPresent()) {
+              windowCompleted();
+              return batch;
+            }
           }
-          if (batch.isPresent()) {
-            windowCompleted();
-            return batch;
+          case ALL_TABLES -> {
+            Optional<ScheduledRequestBatch<TX>> batch;
+            try {
+              batch = coordinateAllTablesRequest(request, status, orderedSchemas, guardedConsumer);
+            } catch (SchemaDriftException schemaDrift) {
+              tap.onChunkAborted();
+              failRequestAndRequireFullDump(
+                  request,
+                  adapterLabel
+                      + " detected schema drift while running ALL_TABLES request: "
+                      + schemaDrift.getMessage());
+              continue;
+            } catch (SourceVisibilityPendingException visibilityPending) {
+              return deferWindowCalls(request, visibilityPending);
+            }
+            if (batch.isPresent()) {
+              windowCompleted();
+              return batch;
+            }
           }
         }
       }
+      return Optional.empty();
+    } catch (WindowLogConsumerFailureException consumerFailure) {
+      throw consumerFailure.unwrap();
     }
-    return Optional.empty();
   }
 
   @Override
@@ -290,8 +415,28 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
     return dumpRequests.countPending();
   }
 
+  private static void validatePrimaryKeyRequestTuples(DumpRequest request, TableSchema schema) {
+    List<String> expectedColumns = schema.primaryKeyColumns();
+    for (PrimaryKeyTuple tuple : request.primaryKeyTuples()) {
+      if (!expectedColumns.equals(tuple.columnNames())) {
+        throw new IllegalArgumentException(
+            "requested primary-key columns "
+                + tuple.columnNames()
+                + " do not match schema primary-key columns "
+                + expectedColumns);
+      }
+      schema.primaryKeyTupleFromLiteral(tuple.literal());
+    }
+  }
+
   private Optional<ScheduledRequestBatch<TX>> coordinatePrimaryKeyRequest(
-      DumpRequest request, Optional<DumpRequestStatus> status, TableSchema schema) {
+      DumpRequest request,
+      Optional<DumpRequestStatus> status,
+      TableSchema schema,
+      WindowLogConsumer<TX> logConsumer) {
+    if (windowCallsDeferred()) {
+      return Optional.empty();
+    }
     DumpRequestStatus activeStatus =
         status.filter(saved -> saved.state() == DumpRequestState.ACTIVE).orElse(null);
     if (activeStatus == null) {
@@ -304,16 +449,16 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
         return Optional.empty();
       }
     }
-    if (windowCallsDeferred()) {
-      return Optional.empty();
-    }
-    return coordinateFreshPrimaryKeyRequest(request, schema);
+    return coordinateFreshPrimaryKeyRequest(request, schema, logConsumer);
   }
 
   private Optional<ScheduledRequestBatch<TX>> coordinateFreshPrimaryKeyRequest(
-      DumpRequest request, TableSchema schema) {
-    TargetedRepairResult<TX> result = targetedRepairCoordinator.coordinate(request, schema);
+      DumpRequest request, TableSchema schema, WindowLogConsumer<TX> logConsumer) {
+    TargetedRepairResult<TX> result =
+        targetedRepairCoordinator.coordinate(request, schema, logConsumer);
     if (result.outcome().isEmpty()) {
+      resetVisibilityRetryBackoff();
+      resetWindowTimeoutStreakIfMatches(request.requestId());
       saveRuntimeOwnedStatus(
           request,
           DumpRequestStatus.completed(request, result.missingPrimaryKeyTuples()),
@@ -324,7 +469,7 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
     }
 
     TargetedRepairOutcome<TX> outcome = result.outcome().orElseThrow();
-    // The save-status call here re-confirms ACTIVE over ACTIVE; no state transition, so no
+    // The save-status call here re-confirms ACTIVE over ACTIVE, no state transition, so no
     // request.transition event is emitted (saveRuntimeOwnedStatus filters on previous != current).
     if (!saveRuntimeOwnedStatus(
         request,
@@ -332,6 +477,7 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
         DumpRequestState.ACTIVE,
         null,
         false)) {
+      tap.onChunkAborted();
       return Optional.empty();
     }
     return Optional.of(ScheduledRequestBatch.targetedRepair(request, outcome));
@@ -340,7 +486,44 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
   private Optional<ScheduledRequestBatch<TX>> coordinateAllTablesRequest(
       DumpRequest request,
       Optional<DumpRequestStatus> status,
-      List<TableSchema> capturedSchemas) {
+      List<TableSchema> capturedSchemas,
+      WindowLogConsumer<TX> logConsumer) {
+    if (capturedSchemas.isEmpty()) {
+      if (status.isEmpty() || status.orElseThrow().state() != DumpRequestState.ACTIVE) {
+        if (!saveRuntimeOwnedStatus(
+            request,
+            DumpRequestStatus.active(request),
+            previousState(status),
+            null,
+            true)) {
+          return Optional.empty();
+        }
+      }
+      resetWindowTimeoutStreakIfMatches(request.requestId());
+      saveRuntimeOwnedStatus(
+          request,
+          DumpRequestStatus.completed(request, List.of()),
+          DumpRequestState.ACTIVE,
+          null,
+          false);
+      return Optional.empty();
+    }
+
+    for (TableSchema schema : capturedSchemas) {
+      if (!supportsCurrentDumpContract(schema)) {
+        failRequestAndRequireFullDump(
+            request,
+            adapterLabel
+                + " cannot continue ALL_TABLES request because the current primary-key shape no longer supports dump ordering for "
+                + schema.tableId().displayName());
+        return Optional.empty();
+      }
+    }
+
+    if (windowCallsDeferred()) {
+      return Optional.empty();
+    }
+
     if (status.isEmpty() || status.orElseThrow().state() != DumpRequestState.ACTIVE) {
       if (!saveRuntimeOwnedStatus(
           request,
@@ -354,34 +537,31 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
 
     for (int index = 0; index < capturedSchemas.size(); index++) {
       TableSchema schema = capturedSchemas.get(index);
-      if (!supportsCurrentDumpContract(schema)) {
-        failRequestAndRequireFullDump(
-            request,
-            adapterLabel
-                + " cannot continue ALL_TABLES request because the current primary-key shape no longer supports dump ordering for "
-                + schema.tableId().displayName());
+      Optional<DumpWindowOutcome<TX>> outcome;
+      try {
+        outcome =
+            dumpWindowCoordinator.coordinateNextTableChunk(
+                request.requestId(), schema, chunkSize, logConsumer);
+      } catch (WindowWaitTimeoutException timeout) {
+        handleWindowTimeout(
+            request, schema, dumpWindowCoordinator.transactionWaitTimeout(), timeout);
         return Optional.empty();
       }
-      if (windowCallsDeferred()) {
-        // Deferred, not done: leave the request ACTIVE and resume at this table later.
-        return Optional.empty();
-      }
-
-      Optional<DumpWindowOutcome<TX>> outcome =
-          dumpWindowCoordinator.coordinateNextTableChunk(request.requestId(), schema, chunkSize);
       if (outcome.isEmpty()) {
         continue;
       }
 
       // ALL_TABLES batches never carry finalRequestBatch=true. Eagerly proving "no later table
       // has work" required one chunk-sized SELECT per unstarted later table at every table
-      // transition — O(N^2) wasted SELECTs per dump. The natural completion path below marks
+      // transition (O(N^2) wasted SELECTs per dump). The natural completion path below marks
       // the request COMPLETED on the next coordinator poll once every table has hit its
       // persisted upper bound (a pure in-memory check). That poll happens within one idle
-      // refresh tick (~250ms); callers see the same COMPLETED status, just slightly later.
+      // refresh tick (~250ms), and callers see the same COMPLETED status slightly later.
       return Optional.of(ScheduledRequestBatch.table(request, outcome.orElseThrow(), false));
     }
 
+    resetVisibilityRetryBackoff();
+    resetWindowTimeoutStreakIfMatches(request.requestId());
     saveRuntimeOwnedStatus(
         request,
         DumpRequestStatus.completed(request, List.of()),
@@ -391,9 +571,138 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
     return Optional.empty();
   }
 
-  /** True while window-opening calls wait for the retry time after a visibility refusal. */
+  /**
+   * True while window-opening calls wait for a retry deferral after either a visibility refusal or
+   * a watermark-window timeout.
+   */
   private boolean windowCallsDeferred() {
-    return visibilityRetryScheduled && nanoClock.getAsLong() - visibilityRetryAtNanos < 0;
+    long now = nanoClock.getAsLong();
+    return (visibilityRetryScheduled && now - visibilityRetryAtNanos < 0L)
+        || (windowTimeoutRetryScheduled && now - windowTimeoutRetryAtNanos < 0L);
+  }
+
+  private void handleWindowTimeout(
+      DumpRequest request,
+      TableSchema activeSchema,
+      Duration coordinatorWaitTimeout,
+      WindowWaitTimeoutException timeout) {
+    if (!Objects.equals(timeoutStreakRequestId, request.requestId())) {
+      timeoutStreakRequestId = request.requestId();
+      consecutiveWindowTimeouts = 0;
+      windowTimeoutRetryDelayNanos = initialWindowTimeoutDelayNanos(coordinatorWaitTimeout);
+    }
+    consecutiveWindowTimeouts++;
+
+    if (maxConsecutiveWindowTimeouts == 0
+        || consecutiveWindowTimeouts < maxConsecutiveWindowTimeouts) {
+      long now = nanoClock.getAsLong();
+      long delayNanos =
+          windowTimeoutRetryDelayNanos > 0L
+              ? windowTimeoutRetryDelayNanos
+              : initialWindowTimeoutDelayNanos(coordinatorWaitTimeout);
+      windowTimeoutRetryScheduled = true;
+      windowTimeoutRetryAtNanos = now + delayNanos;
+      windowTimeoutRetryDelayNanos =
+          delayNanos >= MAX_VISIBILITY_RETRY_DELAY_NANOS / 2L
+              ? MAX_VISIBILITY_RETRY_DELAY_NANOS
+              : delayNanos * 2L;
+      throw timeout;
+    }
+
+    int attempts = consecutiveWindowTimeouts;
+    resetWindowTimeoutStreak();
+    String reason = buildWindowTimeoutEscalationReason(request, activeSchema, timeout, attempts);
+    String activeTableName =
+        activeSchema != null ? activeSchema.tableId().displayName() : tableIdOrAllTables(request);
+    tap.onChunkAborted();
+    tap.onError(
+        "WindowWaitTimeoutException",
+        reason,
+        Map.of(
+            "request_id", request.requestId(),
+            "scope", request.scope().name(),
+            "table", activeTableName,
+            "attempts", attempts,
+            "timeout_kind", timeout.kind().name(),
+            "low_watermark_received", timeout.lowWatermarkReceived()));
+    if ((request.scope() == DumpScope.TABLE || request.scope() == DumpScope.ALL_TABLES)
+        && activeSchema != null) {
+      dumpWindowCoordinator.abortActiveChunk(request.requestId(), activeSchema);
+    }
+    failRequestWarn(request, DumpRequestState.ACTIVE, reason);
+    if (!timeout.consumedLogEvents().isEmpty()) {
+      throw timeout;
+    }
+  }
+
+  private long initialWindowTimeoutDelayNanos(Duration coordinatorWaitTimeout) {
+    if (coordinatorWaitTimeout == null
+        || coordinatorWaitTimeout.isZero()
+        || coordinatorWaitTimeout.isNegative()) {
+      return INITIAL_VISIBILITY_RETRY_DELAY_NANOS;
+    }
+    long waitNanos;
+    try {
+      waitNanos = coordinatorWaitTimeout.toNanos();
+    } catch (ArithmeticException overflow) {
+      return INITIAL_VISIBILITY_RETRY_DELAY_NANOS;
+    }
+    return Math.min(INITIAL_VISIBILITY_RETRY_DELAY_NANOS, waitNanos);
+  }
+
+  private String buildWindowTimeoutEscalationReason(
+      DumpRequest request,
+      TableSchema activeSchema,
+      WindowWaitTimeoutException timeout,
+      int attempts) {
+    String targetTable =
+        activeSchema != null ? activeSchema.tableId().displayName() : tableIdOrAllTables(request);
+    long elapsedMs = Math.max(0L, timeout.elapsed().toMillis());
+    if (!timeout.lowWatermarkReceived()) {
+      return adapterLabel
+          + " failed "
+          + request.scope()
+          + " request for "
+          + targetTable
+          + " after "
+          + attempts
+          + " consecutive watermark-window timeouts without receiving the LOW watermark"
+          + " (lastKind="
+          + timeout.kind()
+          + ", limit="
+          + timeout.configuredLimit()
+          + ", elapsed="
+          + elapsedMs
+          + "ms, transactionsObserved="
+          + timeout.transactionsObserved()
+          + ", lowWatermarkReceived=false)."
+          + " Check that dblog_meta.watermarks is included in a USER_MANAGED PostgreSQL"
+          + " publication (ALTER PUBLICATION <pub> ADD TABLE dblog_meta.watermarks) or not"
+          + " excluded by MySQL binlog-do-db/binlog-ignore-db filters, or check for extreme"
+          + " replication lag exceeding dblog.runtime.transaction-wait-timeout /"
+          + " dblog.runtime.max-window-duration.";
+    }
+    return adapterLabel
+        + " failed "
+        + request.scope()
+        + " request for "
+        + targetTable
+        + " after "
+        + attempts
+        + " consecutive watermark-window timeouts where the LOW watermark arrived"
+        + " (dblog_meta.watermarks replication is active) but HIGH did not arrive in time"
+        + " (lastKind="
+        + timeout.kind()
+        + ", limit="
+        + timeout.configuredLimit()
+        + ", elapsed="
+        + elapsedMs
+        + "ms, transactionsObserved="
+        + timeout.transactionsObserved()
+        + ", lowWatermarkReceived=true)."
+        + " Inspect heavy or long-running source transactions or increase"
+        + " dblog.runtime.max-window-duration (and dblog.runtime.transaction-wait-timeout if idle"
+        + " decode pauses occurred).";
   }
 
   /**
@@ -429,25 +738,47 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
     return Optional.empty();
   }
 
-  /** A window completed: window calls are no longer deferred and the delay resets to 1 s. */
+  /** A window completed: window calls are no longer deferred and retry streaks reset. */
   private void windowCompleted() {
+    resetVisibilityRetryBackoff();
+    resetWindowTimeoutStreak();
+  }
+
+  private void resetVisibilityRetryBackoff() {
     visibilityRetryScheduled = false;
     visibilityRetryDelayNanos = INITIAL_VISIBILITY_RETRY_DELAY_NANOS;
   }
 
-  private void failRequestWarn(DumpRequest request, String reason) {
-    failRequest(request, reason, true);
+  private void resetWindowTimeoutStreak() {
+    consecutiveWindowTimeouts = 0;
+    timeoutStreakRequestId = null;
+    windowTimeoutRetryScheduled = false;
+    windowTimeoutRetryDelayNanos = 0L;
   }
 
-  private void failRequest(DumpRequest request, String reason, boolean warnOnly) {
-    // `previous` is passed as null because failRequest is invoked from paths that have not
-    // loaded the current status row; the tap event's prev_state field is documented as
-    // optional, so omitting it is acceptable.
+  private void resetWindowTimeoutStreakIfMatches(String requestId) {
+    if (Objects.equals(timeoutStreakRequestId, requestId)) {
+      resetWindowTimeoutStreak();
+    }
+  }
+
+  private void failRequestWarn(DumpRequest request, String reason) {
+    failRequest(request, null, reason, true);
+  }
+
+  private void failRequestWarn(
+      DumpRequest request, DumpRequestState previousState, String reason) {
+    failRequest(request, previousState, reason, true);
+  }
+
+  private void failRequest(
+      DumpRequest request, DumpRequestState previousState, String reason, boolean warnOnly) {
+    resetWindowTimeoutStreakIfMatches(request.requestId());
     boolean saved =
         saveRuntimeOwnedStatus(
             request,
             DumpRequestStatus.failed(request, reason),
-            null,
+            previousState,
             reason,
             true);
     if (!saved) {
@@ -473,7 +804,7 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
   }
 
   private void failRequestAndRequireFullDump(DumpRequest request, String reason) {
-    failRequest(request, reason, false);
+    failRequest(request, null, reason, false);
     schemas.saveFullDumpRequiredSignal(
         new FullDumpRequiredSignal(sourceId, request.tableId(), reason, Instant.now()));
   }
@@ -562,5 +893,26 @@ public final class RuntimeStateDumpRequestCoordinator<TX extends SourceTransacti
       throw new IllegalArgumentException(name + " must not be blank");
     }
     return value;
+  }
+
+  /**
+   * Internal sentinel used to propagate mid-window {@link WindowLogConsumer} failures past all
+   * request-coordination {@code catch} blocks while still allowing window coordinators to run
+   * chunk-abort and local-progress rollback cleanup.
+   */
+  private static final class WindowLogConsumerFailureException extends RuntimeException {
+    private final RuntimeException original;
+
+    private WindowLogConsumerFailureException(RuntimeException original) {
+      super(original.getMessage(), original, true, false);
+      this.original = original;
+    }
+
+    private RuntimeException unwrap() {
+      for (Throwable suppressed : getSuppressed()) {
+        original.addSuppressed(suppressed);
+      }
+      return original;
+    }
   }
 }

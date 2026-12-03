@@ -3,6 +3,7 @@ package io.github.aandreakis.dblog.config.validation;
 import io.github.aandreakis.dblog.config.DbLogProperties;
 import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
+import java.time.Duration;
 
 public final class TargetConfigurationValidator
     implements ConstraintValidator<ValidTargetConfiguration, DbLogProperties> {
@@ -39,7 +40,29 @@ public final class TargetConfigurationValidator
               "target",
               "username");
     }
+    Duration connectionTimeout = properties.getTarget().getConnectionTimeout();
+    if (!isPositive(connectionTimeout)) {
+      valid &=
+          violation(
+              context,
+              "dblog.target.connection-timeout must be > 0 when dblog.target.enabled=true",
+              "target",
+              "connectionTimeout");
+    }
+    Duration retryBackoff = properties.getTarget().getRetryBackoff();
+    if (!isPositive(retryBackoff)) {
+      valid &=
+          violation(
+              context,
+              "dblog.target.retry-backoff must be > 0 when dblog.target.enabled=true",
+              "target",
+              "retryBackoff");
+    }
     return valid;
+  }
+
+  private static boolean isPositive(Duration duration) {
+    return duration != null && !duration.isZero() && !duration.isNegative();
   }
 
   private static boolean violation(

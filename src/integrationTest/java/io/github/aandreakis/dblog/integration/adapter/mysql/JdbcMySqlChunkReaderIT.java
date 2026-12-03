@@ -24,21 +24,13 @@ import org.testcontainers.utility.DockerImageName;
 @Tag("integration-docker")
 class JdbcMySqlChunkReaderIT {
   /**
-   * Proves against the real driver that a {@code TIME(n)} chunk read keeps its millisecond field.
-   * Connector/J surfaces the column as {@link java.sql.Time}, which does carry milliseconds, but
-   * {@code java.sql.Time#toLocalTime()} used to discard them, truncating every chunk-read
-   * time-of-day to a whole second.
-   *
-   * <p>Milliseconds, not microseconds, is the right target here: the binlog path cannot do better.
-   * {@code AbstractRowsEventDataDeserializer#deserializeTimeV2} constructs a {@code
-   * new java.sql.Time(millis)}, so MySQL {@code TIME(4..6)} loses its last three digits on the log
-   * path no matter what the chunk path does. Reading the chunk side at microsecond precision would
-   * therefore make the snapshot row disagree with the log event for the same row instead of
-   * closing the gap. Both paths now meet at the binlog's ceiling. (PostgreSQL is not limited this
-   * way — pgoutput delivers text, so that adapter matches at full microsecond precision.)
+   * Proves against the real driver that a {@code TIME(6)} chunk read keeps full microsecond
+   * precision. Both the chunk path (via {@code getObject(col, LocalTime.class)}) and the live
+   * binlog path (via {@code CompatibilityMode.DATE_AND_TIME_AS_LONG_MICRO}) preserve microseconds
+   * so snapshot rows and log events agree across all fractional widths.
    */
   @Test
-  void readsFractionalTimeColumnsAtTheBinlogPrecisionCeiling() throws Exception {
+  void readsFractionalTimeColumnsAtFullMicrosecondPrecision() throws Exception {
     assumeDockerIsAvailable();
 
     try (MySQLContainer mysql = LiveMySqlTestContainers.newDefaultContainer()) {
@@ -80,7 +72,7 @@ class JdbcMySqlChunkReaderIT {
             .satisfies(
                 row ->
                     assertThat(row.get("observed_at"))
-                        .isEqualTo(LocalTime.of(10, 15, 30, 123_000_000)));
+                        .isEqualTo(LocalTime.of(10, 15, 30, 123_456_000)));
       }
     }
   }

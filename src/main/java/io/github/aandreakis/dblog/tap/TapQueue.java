@@ -1,9 +1,12 @@
 package io.github.aandreakis.dblog.tap;
 
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+import java.util.ArrayDeque;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -11,32 +14,53 @@ import org.slf4j.LoggerFactory;
  * Bounded byte-array queue sitting between the pump thread (producer) and the HTTP streaming
  * thread (consumer). Deliberately small so the TUI's pace reaches back to the producer as
  * backpressure; {@link #put(byte[])} blocks when the queue is full so the pump stalls until the
- * subscriber drains space. That's the educational mechanism — it would be a terrible idea in
- * production.
+ * subscriber drains space.
  *
- * <p>The producer stores the moment {@link #put(byte[])} last found the queue full in
- * {@link #queueFullSinceNanos()} and clears it once the blocked put completes or a non-blocking
- * {@link #offer(byte[])} succeeds. The HTTP streaming thread polls that field to decide when to
- * emit the {@code stream.standby} / {@code stream.resumed} control events.
+ * <p>The producer records the start of a continuous saturation episode in
+ * {@link #queueFullSinceNanos()}. Saturation remains active while producers are waiting or the
+ * queue depth stays above the resume low-water mark ({@code capacity / 2}), clearing only once
+ * no producers are blocked and the subscriber has drained back down to {@code <= capacity / 2}.
+ * This prevents slow single-line draining from resetting the saturation timer on every line and
+ * restores accurate {@code stream.standby} / {@code stream.resumed} wire events.
  *
- * <p>The first time the pump thread blocks on {@link #put(byte[])} we log a one-shot WARN so an
- * operator who enabled the tap and forgot to attach a subscriber gets a clear signal rather than
- * a silently stalled DBLog. The signal is deliberately rate-limited to one WARN per queue
- * lifetime; the subsequent {@code stream.standby} events on the wire handle recurring stalls.
+ * <p>HTTP streaming consumers poll with a monotonically assigned subscriber token obtained from
+ * {@link #activateSubscriber()}. As soon as a new subscriber activates or subscribers are
+ * deactivated, stale tokens immediately receive {@code null} from
+ * {@link #poll(long, long, TimeUnit)} and can never steal lines from the active subscriber.
  */
 final class TapQueue {
   private static final Logger log = LoggerFactory.getLogger(TapQueue.class);
-  private final BlockingQueue<byte[]> queue;
+  private static final long NOT_FULL = -1L;
+  private static final long NO_SUBSCRIBER = 0L;
+
+  private final ReentrantLock lock = new ReentrantLock();
+  private final Condition notEmpty = lock.newCondition();
+  private final Condition notFull = lock.newCondition();
+  private final ArrayDeque<byte[]> items;
   private final int capacity;
-  private volatile long queueFullSinceNanos = -1L;
+  private final int resumeDepthThreshold;
+  private final LongSupplier nanoClock;
   private final AtomicBoolean firstBlockWarned = new AtomicBoolean(false);
 
+  private volatile long queueFullSinceNanos = NOT_FULL;
+  private int waitingProducers = 0;
+  private long nextSubscriberToken = 0L;
+  private long activeSubscriberToken = NO_SUBSCRIBER;
+  private boolean hadActiveSubscriber = false;
+  private boolean stopped = false;
+
   TapQueue(int capacity) {
+    this(capacity, System::nanoTime);
+  }
+
+  TapQueue(int capacity, LongSupplier nanoClock) {
     if (capacity < 16) {
       throw new IllegalArgumentException("queue capacity must be >= 16, got " + capacity);
     }
     this.capacity = capacity;
-    this.queue = new ArrayBlockingQueue<>(capacity);
+    this.resumeDepthThreshold = capacity / 2;
+    this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+    this.items = new ArrayDeque<>(capacity);
   }
 
   int capacity() {
@@ -44,38 +68,123 @@ final class TapQueue {
   }
 
   int depth() {
-    return queue.size();
+    lock.lock();
+    try {
+      return items.size();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  long activateSubscriber() {
+    lock.lock();
+    try {
+      long token = ++nextSubscriberToken;
+      activeSubscriberToken = token;
+      hadActiveSubscriber = true;
+      notEmpty.signalAll();
+      return token;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  void deactivateSubscriber(long token) {
+    lock.lock();
+    try {
+      if (activeSubscriberToken == token) {
+        activeSubscriberToken = NO_SUBSCRIBER;
+        notEmpty.signalAll();
+        notFull.signalAll();
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  void deactivateAllSubscribers() {
+    lock.lock();
+    try {
+      activeSubscriberToken = NO_SUBSCRIBER;
+      notEmpty.signalAll();
+      notFull.signalAll();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  void stop() {
+    lock.lock();
+    try {
+      stopped = true;
+      activeSubscriberToken = NO_SUBSCRIBER;
+      notEmpty.signalAll();
+      notFull.signalAll();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private boolean shouldUnblockFullProducerLocked() {
+    return stopped || (hadActiveSubscriber && activeSubscriberToken == NO_SUBSCRIBER);
   }
 
   /**
-   * Blocking enqueue used by the pump thread. Blocks until space is available. Updates
-   * {@link #queueFullSinceNanos()} so the standby detector can observe how long the producer has
-   * been waiting. Logs a one-shot WARN the very first time the pump blocks on a full queue, so
-   * an operator who enabled the tap and forgot to attach a subscriber gets a clear signal.
-   * Subsequent stalls are surfaced on the wire via {@code stream.standby} events; no further
-   * server-side logs are emitted to keep the log stream clean.
+   * Blocking enqueue used by the pump thread. Blocks until space is available while a subscriber
+   * can drain, or unblocks and drops overflow lines when stopped or after an active subscriber
+   * disconnects so cooperative shutdown never wedges the pump. Marks continuous saturation in
+   * {@link #queueFullSinceNanos()} and logs a one-shot WARN the very first time the pump blocks on
+   * a full queue.
    */
   void put(byte[] line) throws InterruptedException {
-    if (queue.offer(line)) {
-      queueFullSinceNanos = -1L;
-      return;
-    }
-    if (queueFullSinceNanos == -1L) {
-      queueFullSinceNanos = System.nanoTime();
-    }
-    if (firstBlockWarned.compareAndSet(false, true)) {
-      log.warn(
-          "DBLog tap queue is full (capacity={}). The pump thread is now blocked waiting for the"
-              + " subscriber to drain. This is the intended educational backpressure mechanism"
-              + " — attach a reader to GET /api/v1/tap/stream, or turn the tap off with"
-              + " dblog.tap.enabled=false. This WARN fires once per queue lifetime; subsequent"
-              + " stalls surface as stream.standby events on the wire.",
-          capacity);
-    }
+    Objects.requireNonNull(line, "line");
+    boolean warnFirstBlock = false;
+    lock.lockInterruptibly();
     try {
-      queue.put(line);
+      if (stopped) {
+        return;
+      }
+      if (items.size() < capacity) {
+        items.addLast(line);
+        maybeClearSaturationLocked();
+        notEmpty.signalAll();
+        return;
+      }
+      if (shouldUnblockFullProducerLocked()) {
+        return;
+      }
+      markSaturatedLocked();
+      warnFirstBlock = firstBlockWarned.compareAndSet(false, true);
     } finally {
-      queueFullSinceNanos = -1L;
+      lock.unlock();
+    }
+
+    if (warnFirstBlock) {
+      logFirstBlockWarning();
+    }
+
+    lock.lockInterruptibly();
+    try {
+      waitingProducers++;
+      try {
+        while (items.size() >= capacity) {
+          if (shouldUnblockFullProducerLocked()) {
+            return;
+          }
+          markSaturatedLocked();
+          notFull.await();
+        }
+        if (stopped) {
+          return;
+        }
+        items.addLast(line);
+        notEmpty.signalAll();
+      } finally {
+        waitingProducers--;
+        maybeClearSaturationLocked();
+      }
+    } finally {
+      lock.unlock();
     }
   }
 
@@ -84,20 +193,104 @@ final class TapQueue {
    * contention is preferable to blocking the pump thread.
    */
   boolean offer(byte[] line) {
-    boolean accepted = queue.offer(line);
-    if (accepted) {
-      queueFullSinceNanos = -1L;
-    } else if (queueFullSinceNanos == -1L) {
-      queueFullSinceNanos = System.nanoTime();
+    Objects.requireNonNull(line, "line");
+    lock.lock();
+    try {
+      if (stopped) {
+        return false;
+      }
+      if (items.size() < capacity) {
+        items.addLast(line);
+        maybeClearSaturationLocked();
+        notEmpty.signalAll();
+        return true;
+      }
+      markSaturatedLocked();
+      return false;
+    } finally {
+      lock.unlock();
     }
-    return accepted;
+  }
+
+  /**
+   * Subscriber-gated poll used by {@link TapHttpHandler}. Returns {@code null} immediately if
+   * {@code subscriberToken} is no longer the active subscriber, guaranteeing a displaced client
+   * can never steal queued lines from its successor.
+   */
+  byte[] poll(long subscriberToken, long timeout, TimeUnit unit) throws InterruptedException {
+    if (subscriberToken <= NO_SUBSCRIBER) {
+      return null;
+    }
+    long remainingNanos = unit.toNanos(timeout);
+    lock.lockInterruptibly();
+    try {
+      while (true) {
+        if (activeSubscriberToken != subscriberToken) {
+          return null;
+        }
+        byte[] item = items.pollFirst();
+        if (item != null) {
+          maybeClearSaturationLocked();
+          notFull.signal();
+          return item;
+        }
+        if (remainingNanos <= 0L) {
+          return null;
+        }
+        remainingNanos = notEmpty.awaitNanos(remainingNanos);
+      }
+    } finally {
+      lock.unlock();
+    }
   }
 
   byte[] poll(long timeout, TimeUnit unit) throws InterruptedException {
-    return queue.poll(timeout, unit);
+    long remainingNanos = unit.toNanos(timeout);
+    lock.lockInterruptibly();
+    try {
+      while (true) {
+        byte[] item = items.pollFirst();
+        if (item != null) {
+          maybeClearSaturationLocked();
+          notFull.signal();
+          return item;
+        }
+        if (remainingNanos <= 0L) {
+          return null;
+        }
+        remainingNanos = notEmpty.awaitNanos(remainingNanos);
+      }
+    } finally {
+      lock.unlock();
+    }
   }
 
   long queueFullSinceNanos() {
     return queueFullSinceNanos;
+  }
+
+  private void markSaturatedLocked() {
+    if (queueFullSinceNanos == NOT_FULL) {
+      long now = nanoClock.getAsLong();
+      queueFullSinceNanos = now == NOT_FULL ? 0L : now;
+    }
+  }
+
+  private void maybeClearSaturationLocked() {
+    if (queueFullSinceNanos != NOT_FULL
+        && waitingProducers == 0
+        && items.size() <= resumeDepthThreshold) {
+      queueFullSinceNanos = NOT_FULL;
+    }
+  }
+
+  private void logFirstBlockWarning() {
+    log.warn(
+        "DBLog tap queue is full (capacity={}). The pump thread is now blocked waiting for the"
+            + " subscriber to drain. This is the intended educational backpressure mechanism;"
+            + " attach a reader to GET /api/v1/tap/stream, or turn the tap off with"
+            + " dblog.tap.enabled=false. This WARN fires once per queue lifetime; subsequent"
+            + " stalls surface as stream.standby events on the wire.",
+        capacity);
   }
 }

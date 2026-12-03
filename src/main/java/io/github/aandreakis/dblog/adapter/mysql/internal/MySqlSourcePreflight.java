@@ -1,8 +1,8 @@
 package io.github.aandreakis.dblog.adapter.mysql.internal;
 
 import io.github.aandreakis.dblog.DbLogRuntimeException;
-import io.github.aandreakis.dblog.adapter.api.AdapterConnectionSupport;
 import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig;
+import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfigValidator;
 import io.github.aandreakis.dblog.adapter.api.SourcePreflight;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlDialect;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
@@ -41,7 +41,17 @@ public final class MySqlSourcePreflight implements SourcePreflight {
     Objects.requireNonNull(config, "config");
     Objects.requireNonNull(contractSchemas, "contractSchemas");
     try (Connection connection = connectionFactory.apply(config)) {
-      schemaInspector.readServerCapabilities(connection).requireStreamingPrerequisites();
+      MySqlServerCapabilities capabilities = schemaInspector.readServerCapabilities(connection);
+      capabilities.requireStreamingPrerequisites();
+      String jdbcDatabase =
+          RelationalSourceConfigValidator.databaseNameFromJdbcUrl(
+              config.jdbcUrl(), MySqlDialect.JDBC_PREFIX, MySqlDialect.DISPLAY_NAME);
+      String effectiveDatabase =
+          config.databaseName() == null ? jdbcDatabase : config.databaseName();
+      JdbcMySqlSourceSchemaInspector.validateConfiguredTableDatabaseCasing(
+          effectiveDatabase, config.capturedTables(), capabilities.lowerCaseTableNames());
+      JdbcMySqlSourceSchemaInspector.validateContractSchemaDatabaseCasing(
+          effectiveDatabase, contractSchemas, capabilities.lowerCaseTableNames());
     } catch (SQLException failure) {
       throw new DbLogRuntimeException(failure);
     }
@@ -49,8 +59,7 @@ public final class MySqlSourcePreflight implements SourcePreflight {
 
   private static Connection openConnection(RelationalSourceConfig config) {
     try {
-      return AdapterConnectionSupport.openConfiguredSqlConnection(
-          config, MySqlDialect.DISPLAY_NAME);
+      return MySqlSessionTimeZone.openUtcSqlConnection(config);
     } catch (SQLException failure) {
       throw new DbLogRuntimeException(failure);
     }

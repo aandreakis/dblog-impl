@@ -459,6 +459,8 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "signal-hook",
+ "unicode-width 0.2.0",
  "ureq",
 ]
 

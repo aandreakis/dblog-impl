@@ -99,9 +99,33 @@ def main() -> None:
             request_id = lib.extract_request_id(request_response)
             print(f"ALL_TABLES dump request submitted: {request_id}.")
 
-            lib.wait_for_sql_value(
-                lambda: lib.mysql_exec("USE demo; SELECT COUNT(*) FROM sample_orders"),
-                expected="2",
+            lib.wait_for_request_completed(
+                control_plane_port,
+                request_id,
+                timeout=60,
+                runtime_proc=runtime_proc,
+                log_path=log_file,
+            )
+            lib.wait_for_sample_orders_rows(
+                lambda: lib.mysql_exec(
+                    "USE demo; SET SESSION time_zone = '+00:00'; "
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM sample_orders ORDER BY id;"
+                ),
+                [
+                    (1, "seed-pg-one", "PENDING"),
+                    (2, "seed-pg-two", "READY"),
+                ],
+                delimiter="\t",
+                source_count_query=lambda: lib.postgres_exec(
+                    "SELECT COUNT(*) FROM demo.sample_orders;"
+                ),
+                source_rows_query=lambda: lib.postgres_exec(
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM demo.sample_orders ORDER BY id;"
+                ),
+                source_delimiter="|",
+                allow_second_rounding=True,
                 timeout=60,
             )
             print("Initial dump converged.")
@@ -118,31 +142,33 @@ def main() -> None:
             )
             lib.postgres_exec("DELETE FROM demo.sample_orders WHERE id=2;")
 
-            lib.wait_for_sql_value(
+            verified_rows = lib.wait_for_sample_orders_rows(
                 lambda: lib.mysql_exec(
-                    "USE demo; SELECT status FROM sample_orders WHERE id = 1"
+                    "USE demo; SET SESSION time_zone = '+00:00'; "
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM sample_orders ORDER BY id;"
                 ),
-                expected="SYNCED",
-                timeout=60,
-            )
-            lib.wait_for_sql_value(
-                lambda: lib.mysql_exec(
-                    "USE demo; SELECT COUNT(*) FROM sample_orders WHERE id = 3"
+                [
+                    (1, "seed-pg-one", "SYNCED"),
+                    (3, "live-pg-three", "NEW"),
+                ],
+                delimiter="\t",
+                source_count_query=lambda: lib.postgres_exec(
+                    "SELECT COUNT(*) FROM demo.sample_orders;"
                 ),
-                expected="1",
-                timeout=60,
-            )
-            lib.wait_for_sql_value(
-                lambda: lib.mysql_exec(
-                    "USE demo; SELECT COUNT(*) FROM sample_orders WHERE id = 2"
+                source_rows_query=lambda: lib.postgres_exec(
+                    "SELECT id, customer_name, status, updated_at "
+                    "FROM demo.sample_orders ORDER BY id;"
                 ),
-                expected="0",
+                source_delimiter="|",
+                allow_second_rounding=True,
                 timeout=60,
             )
             print("Live changes converged.")
 
-            target_rows = lib.mysql_exec(
-                "USE demo; SELECT id, customer_name, status FROM sample_orders ORDER BY id;"
+            target_rows = "\n".join(
+                f"{row_id}\t{customer_name}\t{status}"
+                for row_id, customer_name, status, _ in verified_rows
             )
 
             print("Demo succeeded.")

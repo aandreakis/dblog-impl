@@ -1,7 +1,10 @@
 package io.github.aandreakis.dblog.controlplane.service;
 
+import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
 import io.github.aandreakis.dblog.core.model.TableId;
+import io.github.aandreakis.dblog.core.request.DumpRequestState;
 import io.github.aandreakis.dblog.core.request.DumpRequestStatus;
+import io.github.aandreakis.dblog.core.request.DumpTableProgress;
 import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
 import io.github.aandreakis.dblog.core.schema.FullDumpRequiredSignal;
 import io.github.aandreakis.dblog.core.schema.SchemaUncertaintySignal;
@@ -12,8 +15,11 @@ import io.github.aandreakis.dblog.state.api.DumpRequestNotFoundException;
 import io.github.aandreakis.dblog.state.api.RuntimeStateStore;
 import io.github.aandreakis.dblog.state.api.StoredDumpRequest;
 import io.github.aandreakis.dblog.state.api.StoredDumpRequestDetail;
+import io.github.aandreakis.dblog.state.jdbc.JdbcDumpRequestRepository;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +63,10 @@ public final class ControlPlaneQueryService {
 
   public RuntimeStateStore stateStore() {
     return stateStore;
+  }
+
+  public boolean isRequestSubmissionAvailable() {
+    return runtimeStatusProvider.snapshot().requestSubmissionAvailable();
   }
 
   public Map<String, Object> runtimePayload() {
@@ -161,10 +171,14 @@ public final class ControlPlaneQueryService {
   }
 
   public Map<String, Object> requestPayload(String requestId) {
-    RequestView request =
-        stateStore.dumpRequests().loadRequestDetailedWithStatus(requestId)
-            .map(this::toRequestView)
+    StoredDumpRequestDetail detail =
+        stateStore
+            .dumpRequests()
+            .loadRequestDetailedWithStatus(requestId)
             .orElseThrow(() -> new DumpRequestNotFoundException(requestId));
+    Map<String, Map<String, Object>> activeWindows = loadActiveWindowsFor(List.of(detail));
+    RequestView request =
+        toRequestView(detail, activeWindows.get(detail.storedRequest().request().requestId()));
     return requestPayload(request);
   }
 
@@ -175,13 +189,17 @@ public final class ControlPlaneQueryService {
     Map<String, SchemaUncertaintySignal> uncertaintyByTable = indexSchemaUncertaintySignals(uncertaintySignals);
 
     List<TableSchema> contractSchemas = stateStore.schemas().loadAllContractSchemas();
+    Map<String, TableSchema> observedByTable =
+        indexSchemasByTable(stateStore.schemas().loadAllObservedSchemas());
 
     return Map.of(
         "stateStoreConfigured", true,
         "count", contractSchemas.size(),
         "schemas",
         contractSchemas.stream()
-            .map(schema -> schemaViewPayload(schema, fullDumpByTable, uncertaintyByTable))
+            .map(
+                schema ->
+                    schemaViewPayload(schema, observedByTable, fullDumpByTable, uncertaintyByTable))
             .toList());
   }
 
@@ -218,19 +236,118 @@ public final class ControlPlaneQueryService {
 
   public Map<String, Object> tableEventsPayload(String tableDisplayName, int limit) {
     Objects.requireNonNull(tableDisplayName, "tableDisplayName");
+    List<ControlPlaneEventStore.RecordedEvent> events =
+        eventStore.recentEventsForTable(tableDisplayName, limit);
     return Map.of(
         "tableDisplayName", tableDisplayName,
-        "recentEventCount", eventStore.recentEventsForTable(tableDisplayName, limit).size(),
-        "events",
-        eventStore.recentEventsForTable(tableDisplayName, limit).stream()
-            .map(this::recordedEventPayload)
-            .toList());
+        "recentEventCount", events.size(),
+        "events", events.stream().map(this::recordedEventPayload).toList());
   }
 
   private List<RequestView> loadAllRequestViews() {
-    return stateStore.dumpRequests().loadAllDetailedWithStatus().stream()
-        .map(this::toRequestView)
+    List<StoredDumpRequestDetail> details = stateStore.dumpRequests().loadAllDetailedWithStatus();
+    Map<String, Map<String, Object>> activeWindows = loadActiveWindowsFor(details);
+    return details.stream()
+        .map(
+            detail ->
+                toRequestView(
+                    detail, activeWindows.get(detail.storedRequest().request().requestId())))
         .toList();
+  }
+
+  private Map<String, Map<String, Object>> loadActiveWindowsFor(
+      List<StoredDumpRequestDetail> details) {
+    List<StoredDumpRequestDetail> activeDetails =
+        details.stream()
+            .filter(
+                detail ->
+                    detail.status() != null && detail.status().state() == DumpRequestState.ACTIVE)
+            .toList();
+    if (activeDetails.isEmpty()) {
+      return Map.of();
+    }
+    LinkedHashMap<String, Map<String, Object>> result = new LinkedHashMap<>();
+    if (stateStore.dumpRequests() instanceof JdbcDumpRequestRepository jdbcDumpRequests) {
+      List<String> activeRequestIds =
+          activeDetails.stream()
+              .map(detail -> detail.storedRequest().request().requestId())
+              .toList();
+      Map<String, JdbcDumpRequestRepository.ActiveChunkWindow> activeChunkWindows =
+          jdbcDumpRequests.loadActiveChunkWindows(activeRequestIds);
+      for (Map.Entry<String, JdbcDumpRequestRepository.ActiveChunkWindow> entry :
+          activeChunkWindows.entrySet()) {
+        JdbcDumpRequestRepository.ActiveChunkWindow window = entry.getValue();
+        result.put(
+            entry.getKey(),
+            activeWindowPayload(
+                window.tableDisplayName(),
+                window.lowWatermark(),
+                window.highWatermark(),
+                window.activeChunkStartAfter(),
+                window.lastCompletedPrimaryKey(),
+                window.requestUpperBoundPrimaryKey()));
+      }
+      return result;
+    }
+
+    List<TableSchema> contractSchemas = null;
+    for (StoredDumpRequestDetail detail : activeDetails) {
+      var request = detail.storedRequest().request();
+      DumpTableProgress activeProgress = null;
+      if (request.tableId() != null) {
+        activeProgress =
+            stateStore
+                .dumpProgress()
+                .load(request.requestId(), request.tableId().displayName())
+                .filter(DumpTableProgress::hasActiveChunk)
+                .orElse(null);
+      } else {
+        if (contractSchemas == null) {
+          contractSchemas = stateStore.schemas().loadAllContractSchemas();
+        }
+        for (TableSchema schema : contractSchemas) {
+          Optional<DumpTableProgress> candidate =
+              stateStore
+                  .dumpProgress()
+                  .load(request.requestId(), schema.tableId().displayName())
+                  .filter(DumpTableProgress::hasActiveChunk);
+          if (candidate.isPresent()) {
+            activeProgress = candidate.orElseThrow();
+            break;
+          }
+        }
+      }
+      if (activeProgress != null) {
+        result.put(
+            request.requestId(),
+            activeWindowPayload(
+                activeProgress.tableName(),
+                activeProgress.activeLowWatermark(),
+                activeProgress.activeHighWatermark(),
+                activeProgress.activeChunkStartAfter(),
+                activeProgress.lastCompletedPrimaryKey(),
+                activeProgress.requestUpperBoundPrimaryKey()));
+      }
+    }
+    return result;
+  }
+
+  private static Map<String, Object> activeWindowPayload(
+      String tableDisplayName,
+      String lowWatermark,
+      String highWatermark,
+      String activeChunkStartAfter,
+      String lastCompletedPrimaryKey,
+      String requestUpperBoundPrimaryKey) {
+    LinkedHashMap<String, Object> payload = new LinkedHashMap<>();
+    payload.put("table", tableDisplayName);
+    payload.put("lowWatermark", lowWatermark);
+    payload.put("highWatermark", highWatermark);
+    payload.put("chunkActive", true);
+    payload.put("activeChunkStartAfter", activeChunkStartAfter);
+    payload.put("lastCompletedPrimaryKey", lastCompletedPrimaryKey);
+    payload.put("requestUpperBoundPrimaryKey", requestUpperBoundPrimaryKey);
+    return Collections.unmodifiableMap(payload);
   }
 
   private List<RequestView> filterRequestViews(
@@ -253,7 +370,8 @@ public final class ControlPlaneQueryService {
     return filteredViews.subList(0, limit);
   }
 
-  private RequestView toRequestView(StoredDumpRequestDetail storedRequestDetail) {
+  private RequestView toRequestView(
+      StoredDumpRequestDetail storedRequestDetail, Map<String, Object> activeWindow) {
     StoredDumpRequest storedRequest = storedRequestDetail.storedRequest();
     var request = storedRequest.request();
     DumpRequestStatus status = storedRequestDetail.status();
@@ -266,7 +384,7 @@ public final class ControlPlaneQueryService {
         state,
         request.primaryKeyLiterals(),
         status == null ? List.of() : status.missingPrimaryKeyLiterals(),
-        null,
+        activeWindow,
         status == null ? null : status.failureReason(),
         storedRequest.createdAt(),
         storedRequest.updatedAt());
@@ -289,10 +407,11 @@ public final class ControlPlaneQueryService {
 
   private Map<String, Object> schemaViewPayload(
       TableSchema contractSchema,
+      Map<String, TableSchema> observedByTable,
       Map<String, FullDumpRequiredSignal> fullDumpByTable,
       Map<String, SchemaUncertaintySignal> uncertaintyByTable) {
     String tableDisplayName = contractSchema.tableId().displayName();
-    TableSchema observedSchema = stateStore.schemas().loadObservedSchema(tableDisplayName).orElse(null);
+    TableSchema observedSchema = observedByTable.get(tableDisplayName);
     FullDumpRequiredSignal fullDumpSignal = fullDumpByTable.get(tableDisplayName);
     SchemaUncertaintySignal uncertaintySignal = uncertaintyByTable.get(tableDisplayName);
     String schemaStatus =
@@ -370,10 +489,23 @@ public final class ControlPlaneQueryService {
     payload.put("table", tablePayload(recordedEvent.event().tableId()));
     payload.put("operationType", recordedEvent.event().operationType().name());
     payload.put("captureOrigin", recordedEvent.event().captureOrigin().name());
-    payload.put("primaryKey", recordedEvent.event().primaryKey());
+    payload.put("primaryKey", primaryKeyPayload(recordedEvent.event().primaryKey()));
     payload.put("sourcePosition", recordedEvent.event().sourcePosition().displayValue());
     payload.put("dumpId", recordedEvent.event().dumpId());
     return payload;
+  }
+
+  private static Map<String, Object> primaryKeyPayload(ImmutableRowImage primaryKey) {
+    LinkedHashMap<String, Object> map = new LinkedHashMap<>(primaryKey.size());
+    primaryKey.forEach((column, value) -> map.put(column, formatPrimaryKeyValue(value)));
+    return Collections.unmodifiableMap(map);
+  }
+
+  private static Object formatPrimaryKeyValue(Object value) {
+    if (value instanceof byte[] bytes) {
+      return "hex:" + HexFormat.of().formatHex(bytes);
+    }
+    return value;
   }
 
   private Map<String, Object> tableSummaryPayload(ControlPlaneEventStore.TableEventSummary summary) {
@@ -493,6 +625,16 @@ public final class ControlPlaneQueryService {
         "acknowledgeDurationMillisTotal", snapshot.acknowledgeDurationMillisTotal());
     payload.put("acknowledgeDurationMillisMax", snapshot.acknowledgeDurationMillisMax());
     return payload;
+  }
+
+  private Map<String, TableSchema> indexSchemasByTable(List<TableSchema> schemas) {
+    LinkedHashMap<String, TableSchema> indexed = new LinkedHashMap<>();
+    for (TableSchema schema : schemas) {
+      if (schema != null && schema.tableId() != null) {
+        indexed.put(schema.tableId().displayName(), schema);
+      }
+    }
+    return indexed;
   }
 
   private Map<String, FullDumpRequiredSignal> indexFullDumpSignals(

@@ -1,6 +1,6 @@
 # Contributing
 
-This repository is published under the MIT license and is intentionally low-maintenance.
+This repository is published under the MIT License and has no feature roadmap or support commitment.
 
 To keep the scope small and the semantics stable, it is **not accepting** feature requests, feature pull requests, roadmap asks, or support requests. Issues or pull requests of that shape may be closed without review.
 

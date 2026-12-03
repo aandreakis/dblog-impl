@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="548" viewBox="0 0 960 548" role="img" aria-labelledby="c1nl-title c1nl-desc">
-  <title id="c1nl-title">dblog-impl: one chunk reconciled against the live log (DBLog watermark algorithm)</title>
-  <desc id="c1nl-desc">The connector pauses log consumption, writes a LOW watermark, selects chunk rows pk=41, 42 and 43 into an in-memory buffer, writes a HIGH watermark and resumes. Replaying the log from the pause point, live changes pass through to the output in log order. UPDATE pk=42 lands inside the collision window (pause point to HIGH), so buffered row 42 is evicted: the log wins. When HIGH is observed, the surviving rows 41 and 43 are emitted in key order and LOW and HIGH are omitted from the output; the later changes to pk=46 and pk=39 then pass through in log order.</desc>
+  <title id="c1nl-title">dblog-impl, one chunk reconciled against the live log (DBLog watermark algorithm)</title>
+  <desc id="c1nl-desc">The connector pauses log consumption, writes a LOW watermark, selects chunk rows pk=41, 42 and 43 into an in-memory buffer, writes a HIGH watermark and resumes. Replaying the log from the pause point, live changes pass through to the output in log order. UPDATE pk=42 lands inside the collision window (pause point to HIGH), so buffered row 42 is evicted because the log wins. When HIGH is observed, the surviving rows 41 and 43 are emitted in key order, LOW and HIGH are omitted from the output, and the later changes to pk=46 and pk=39 pass through in log order.</desc>
   <style>
     /* Typography */
     .sans{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
@@ -96,7 +96,7 @@
   <text class="mono eb" x="32" y="40">DBLOG-IMPL · WATERMARK ALGORITHM</text>
   <text class="mono eb" x="928" y="40" text-anchor="end">ONE CHUNK · PK 41-43</text>
   <text class="sans ttl" x="32" y="66">A chunk read, interleaved with the live log</text>
-  <text class="sans dk" x="32" y="90">Chunk rows wait in memory until HIGH; a key the log changes inside the window is dropped from the buffer.</text>
+  <text class="sans dk" x="32" y="90">Chunk rows wait in memory until HIGH. Any key touched by the log inside the window is dropped.</text>
   <path class="trk" d="M100 126H860"/>
   <path class="prg a m-prog" d="M100 126H860"/>
   <circle class="nb" cx="100" cy="126" r="10"/>

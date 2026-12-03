@@ -104,18 +104,20 @@ public final class AdaptiveColumnDecodeSupport {
     if (rawValue instanceof byte[] || rawValue instanceof ByteBuffer) {
       return NeutralColumnType.BINARY;
     }
+    // Check java.sql.Date and java.sql.Time before java.util.Date because both subclass
+    // java.util.Date and throw UnsupportedOperationException on toInstant().
+    if (rawValue instanceof java.time.LocalDate || rawValue instanceof java.sql.Date) {
+      return NeutralColumnType.DATE;
+    }
+    if (rawValue instanceof java.time.LocalTime || rawValue instanceof java.sql.Time) {
+      return NeutralColumnType.TIME;
+    }
     if (rawValue instanceof java.time.Instant
         || rawValue instanceof java.time.OffsetDateTime
         || rawValue instanceof java.time.LocalDateTime
         || rawValue instanceof java.sql.Timestamp
         || rawValue instanceof java.util.Date) {
       return NeutralColumnType.TIMESTAMP;
-    }
-    if (rawValue instanceof java.time.LocalDate || rawValue instanceof java.sql.Date) {
-      return NeutralColumnType.DATE;
-    }
-    if (rawValue instanceof java.time.LocalTime || rawValue instanceof java.sql.Time) {
-      return NeutralColumnType.TIME;
     }
     if (rawValue instanceof java.util.UUID) {
       return NeutralColumnType.UUID;
@@ -186,7 +188,9 @@ public final class AdaptiveColumnDecodeSupport {
     return switch (neutralType) {
       case BOOLEAN -> normalizedValue instanceof Boolean;
       case INTEGER -> normalizedValue instanceof Long || normalizedValue instanceof java.math.BigInteger;
-      case FLOAT, DECIMAL -> normalizedValue instanceof java.math.BigDecimal;
+      case FLOAT, DECIMAL ->
+          normalizedValue instanceof java.math.BigDecimal
+              || (normalizedValue instanceof Double doubleValue && !Double.isFinite(doubleValue));
       case STRING, ENUM_STRING, JSON, XML -> normalizedValue instanceof String;
       case BINARY -> normalizedValue instanceof byte[];
       case DATE -> normalizedValue instanceof java.time.LocalDate;

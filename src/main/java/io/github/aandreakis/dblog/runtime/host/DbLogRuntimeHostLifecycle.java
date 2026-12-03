@@ -9,6 +9,14 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+/**
+ * Legacy/internal streaming-drain lifecycle wrapper retained for unit and integration test
+ * harnesses ({@code DbLogBootstrapTests}, {@code DbLogBootstrapModeIT}).
+ *
+ * <p>The production runtime resume and execution path runs through
+ * {@code NextPrimaryRuntimeSupport#runRuntimeDefault}, {@code DbLogApplication#open},
+ * {@code RelationalRuntimeBootstrap}, and {@code RuntimeRequestPump#runUntilStopped}.
+ */
 public final class DbLogRuntimeHostLifecycle<TX extends SourceTransaction<?>> implements AutoCloseable {
   private final RuntimeSession<TX> session;
   private final CheckpointFlushPolicy checkpointFlushPolicy;

@@ -51,13 +51,17 @@ import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.DockerClientFactory;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.lifecycle.Startables;
 import org.testcontainers.mysql.MySQLContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -71,9 +75,9 @@ class LiveModeSourceOutageReconnectTests {
   void mysqlSourceContainerRestartReconnectsInPlaceAndContinuesStreaming() throws Exception {
     assumeDockerIsAvailable();
 
-    try (MySQLContainer source = restartableMySqlSourceContainer("223721");
+    try (MySQLContainer source = startRestartableMySqlSourceContainer("223721");
         PostgreSQLContainer target = LivePostgresTestContainers.newBaseContainer()) {
-      Startables.deepStart(source, target).join();
+      target.start();
       MySqlTestUserGrants.applyDblogUserGrants(source, "appdb");
       initializeMySqlSource(source);
       initializePostgresTarget(target);
@@ -135,14 +139,16 @@ class LiveModeSourceOutageReconnectTests {
       throws Exception {
     assumeDockerIsAvailable();
 
-    try (MySQLContainer source = restartableMySqlSourceContainer("223726");
+    try (MySQLContainer source = startRestartableMySqlSourceContainer("223726");
         PostgreSQLContainer target = LivePostgresTestContainers.newBaseContainer()) {
-      Startables.deepStart(source, target).join();
+      target.start();
       MySqlTestUserGrants.applyDblogUserGrants(source, "appdb");
       initializeMySqlSource(source);
       initializePostgresTarget(target);
 
       AtomicBoolean outageTriggered = new AtomicBoolean();
+      AtomicReference<Thread> restarterRef = new AtomicReference<>();
+      AtomicReference<Throwable> restarterError = new AtomicReference<>();
       SourceChunkReader outageChunkReader =
           interruptingChunkReader(
               new JdbcMySqlChunkReader(),
@@ -155,13 +161,12 @@ class LiveModeSourceOutageReconnectTests {
                             try {
                               Thread.sleep(Duration.ofMillis(500).toMillis());
                               startMySqlContainer(source);
-                            } catch (Exception failure) {
-                              throw new AssertionError(
-                                  "failed to restart MySQL source after active-window outage",
-                                  failure);
+                            } catch (Throwable failure) {
+                              restarterError.compareAndSet(null, failure);
                             }
                           },
                           "mysql-active-window-source-restarter");
+                  restarterRef.set(restarter);
                   restarter.start();
                   throw new SQLTransientConnectionException(
                       "simulated MySQL source outage during active watermark window");
@@ -182,43 +187,50 @@ class LiveModeSourceOutageReconnectTests {
                   "mysql.reconnectBackoff", "PT0.1S"),
               false);
 
-      try (H2RuntimeStateStore stateStore =
-              new H2RuntimeStateStore(tempDir.resolve("mysql-active-window-outage-state"));
-          JdbcApplyChangeEventSink sink =
-              JdbcApplyChangeEventSink.forTarget(
-                  JdbcApplyTargetDialect.POSTGRES,
-                  target.getJdbcUrl(),
-                  target.getUsername(),
-                  target.getPassword(),
-                  4);
-          DbLogApplication<?> app =
-              DbLogApplication.open(
-                  mySqlAdapter(outageChunkReader), config, stateStore, null, sink, 1)) {
-        DumpRequest request = app.submit(DumpScope.ALL_TABLES, null, List.of());
+      try {
+        try (H2RuntimeStateStore stateStore =
+                new H2RuntimeStateStore(tempDir.resolve("mysql-active-window-outage-state"));
+            JdbcApplyChangeEventSink sink =
+                JdbcApplyChangeEventSink.forTarget(
+                    JdbcApplyTargetDialect.POSTGRES,
+                    target.getJdbcUrl(),
+                    target.getUsername(),
+                    target.getPassword(),
+                    4);
+            DbLogApplication<?> app =
+                DbLogApplication.open(
+                    mySqlAdapter(outageChunkReader), config, stateStore, null, sink, 1)) {
+          DumpRequest request = app.submit(DumpScope.ALL_TABLES, null, List.of());
 
-        assertThatThrownBy(() -> app.processPendingRequests(Duration.ofMillis(20)))
-            .isInstanceOf(CoreRequestExecutionException.class)
-            .hasRootCauseMessage("simulated MySQL source outage during active watermark window");
-        assertThat(stateStore.dumpRequests().loadStatus(request.requestId()).orElseThrow().state())
-            .isEqualTo(DumpRequestState.ACTIVE);
-        assertThat(loadPostgresRows(target)).isEmpty();
+          assertThatThrownBy(() -> app.processPendingRequests(Duration.ofMillis(20)))
+              .isInstanceOf(CoreRequestExecutionException.class)
+              .hasRootCauseMessage("simulated MySQL source outage during active watermark window");
+          assertThat(stateStore.dumpRequests().loadStatus(request.requestId()).orElseThrow().state())
+              .isEqualTo(DumpRequestState.ACTIVE);
+          assertThat(loadPostgresRows(target)).isEmpty();
 
-        app.processPendingRequests(Duration.ofMillis(20));
-        LiveModeMySqlAllTablesConvergenceTests.drainUntilIdle(app);
+          app.processPendingRequests(Duration.ofMillis(20));
+          LiveModeMySqlAllTablesConvergenceTests.drainUntilIdle(app);
 
-        assertThat(stateStore.dumpRequests().loadStatus(request.requestId()).orElseThrow().state())
-            .isEqualTo(DumpRequestState.COMPLETED);
-        assertThat(loadPostgresRows(target)).isEqualTo(List.of("1|mysql-one|PENDING"));
+          assertThat(stateStore.dumpRequests().loadStatus(request.requestId()).orElseThrow().state())
+              .isEqualTo(DumpRequestState.COMPLETED);
+          assertThat(loadPostgresRows(target)).isEqualTo(List.of("1|mysql-one|PENDING"));
 
-        try (Connection connection =
-                DriverManager.getConnection(
-                    source.getJdbcUrl(), source.getUsername(), source.getPassword());
-            Statement statement = connection.createStatement()) {
-          statement.execute("UPDATE appdb.widgets SET status = 'AFTER_WINDOW_RETRY' WHERE id = 1");
+          try (Connection connection =
+                  DriverManager.getConnection(
+                      source.getJdbcUrl(), source.getUsername(), source.getPassword());
+              Statement statement = connection.createStatement()) {
+            statement.execute("UPDATE appdb.widgets SET status = 'AFTER_WINDOW_RETRY' WHERE id = 1");
+          }
+          LiveModeMySqlAllTablesConvergenceTests.drainUntilIdle(app);
+          assertThat(loadPostgresRows(target)).isEqualTo(List.of("1|mysql-one|AFTER_WINDOW_RETRY"));
         }
-        LiveModeMySqlAllTablesConvergenceTests.drainUntilIdle(app);
-        assertThat(loadPostgresRows(target)).isEqualTo(List.of("1|mysql-one|AFTER_WINDOW_RETRY"));
+      } finally {
+        joinThread(restarterRef.get());
       }
+      assertThat(restarterError.get())
+          .as("background MySQL container restarter must succeed")
+          .isNull();
     }
   }
 
@@ -279,11 +291,11 @@ class LiveModeSourceOutageReconnectTests {
       throws Exception {
     assumeDockerIsAvailable();
 
-    try (PostgreSQLContainer source = restartablePostgresSourceContainer();
+    try (PostgreSQLContainer source = startRestartablePostgresSourceContainer();
         MySQLContainer target =
             LiveMySqlTestContainers.newContainer(
                 DockerImageName.parse(LiveMySqlTestContainers.DEFAULT_IMAGE), "223723")) {
-      Startables.deepStart(source, target).join();
+      target.start();
       initializePostgresSource(source);
       initializeMySqlTarget(target);
 
@@ -299,7 +311,7 @@ class LiveModeSourceOutageReconnectTests {
                   "postgres.publicationName", "dblog_outage_pub",
                   "postgres.slotName", "dblog_outage_slot",
                   "postgres.retryLogConnectionLoss", "true",
-                  "postgres.reconnectBackoff", "PT3S"),
+                  "postgres.reconnectBackoff", "PT0.2S"),
               false);
       TargetTableResolver resolver =
           TargetTableResolver.of(
@@ -328,9 +340,10 @@ class LiveModeSourceOutageReconnectTests {
             .isEqualTo(DumpRequestState.COMPLETED);
         assertThat(loadMySqlRows(target)).isEqualTo(List.of("1|postgres-one|PENDING"));
 
-        Thread.sleep(Duration.ofSeconds(6).toMillis());
+        // Stop PostgreSQL immediately without sleeping past statusInterval (5s) so pgJDBC reads
+        // PostgreSQL's real 57P01 admin_shutdown ErrorResponse instead of masking it behind a
+        // status-update socket write failure (08006).
         stopContainer(source.getContainerId());
-        Thread.sleep(Duration.ofMillis(500).toMillis());
         startPostgresContainer(source);
         try (Connection connection = PostgresLiveE2eSupport.openRuntimeConnection(source);
             Statement statement = connection.createStatement()) {
@@ -344,6 +357,114 @@ class LiveModeSourceOutageReconnectTests {
             .isEqualTo(List.of("1|postgres-one|RECONNECTED", "2|postgres-two|NEW"));
       }
     }
+  }
+
+  @Test
+  void postgresGracefulRestartDuringActivePumpRecoversAcross57P01And57P03() throws Exception {
+    assumeDockerIsAvailable();
+
+    try (PostgreSQLContainer source = startRestartablePostgresSourceContainer();
+        MySQLContainer target =
+            LiveMySqlTestContainers.newContainer(
+                DockerImageName.parse(LiveMySqlTestContainers.DEFAULT_IMAGE), "223729")) {
+      target.start();
+      initializePostgresSource(source);
+      initializeMySqlTarget(target);
+
+      RelationalSourceConfig config =
+          new RelationalSourceConfig(
+              "sourceA",
+              source.getJdbcUrl(),
+              PostgresLiveE2eSupport.RUNTIME_USERNAME,
+              PostgresLiveE2eSupport.RUNTIME_PASSWORD,
+              source.getDatabaseName(),
+              List.of("public.widgets"),
+              Map.of(
+                  "postgres.publicationName", "dblog_live_outage_pub",
+                  "postgres.slotName", "dblog_live_outage_slot",
+                  "postgres.retryLogConnectionLoss", "true",
+                  "postgres.reconnectBackoff", "PT0.15S"),
+              false);
+      TargetTableResolver resolver =
+          TargetTableResolver.of(
+              Map.of(
+                  new TableId(source.getDatabaseName(), "public", "widgets"),
+                  new TableId("appdb", "appdb", "widgets")));
+
+      try (H2RuntimeStateStore stateStore =
+              new H2RuntimeStateStore(tempDir.resolve("postgres-live-outage-state"));
+          JdbcApplyChangeEventSink sink =
+              JdbcApplyChangeEventSink.forTarget(
+                  JdbcApplyTargetDialect.MYSQL,
+                  target.getJdbcUrl(),
+                  target.getUsername(),
+                  target.getPassword(),
+                  4,
+                  Duration.ofSeconds(2),
+                  resolver);
+          DbLogApplication<?> app =
+              DbLogApplication.open(new PostgresSourceAdapter(), config, stateStore, null, sink, 1)) {
+        DumpRequest request = app.submit(DumpScope.ALL_TABLES, null, List.of());
+        app.processPendingRequests(Duration.ofMillis(20));
+        LiveModePostgresAllTablesConvergenceTests.drainUntilIdle(app);
+
+        assertThat(stateStore.dumpRequests().loadStatus(request.requestId()).orElseThrow().state())
+            .isEqualTo(DumpRequestState.COMPLETED);
+        assertThat(loadMySqlRows(target)).isEqualTo(List.of("1|postgres-one|PENDING"));
+
+        // Keep the runtime pump actively polling while PostgreSQL executes a graceful shutdown
+        // (57P01) and restarts through startup recovery (57P03) with no pre-stop sleep.
+        AtomicReference<Throwable> pumpFailure = new AtomicReference<>();
+        Thread pumpThread =
+            new Thread(
+                () -> {
+                  try {
+                    runAppRequestLoop(app);
+                  } catch (Throwable failure) {
+                    pumpFailure.set(failure);
+                  }
+                },
+                "postgres-live-outage-pump");
+        pumpThread.start();
+        try {
+          stopContainer(source.getContainerId());
+          DockerClientFactory.instance().client().startContainerCmd(source.getContainerId()).exec();
+          awaitPostgresReachable(source, Duration.ofSeconds(60));
+
+          try (Connection connection = PostgresLiveE2eSupport.openRuntimeConnection(source);
+              Statement statement = connection.createStatement()) {
+            statement.execute("UPDATE public.widgets SET status = 'RECONNECTED_LIVE' WHERE id = 1");
+            statement.execute(
+                "INSERT INTO public.widgets (id, name, status) VALUES (2, 'postgres-live-two', 'AFTER_57P03')");
+          }
+
+          List<String> expectedRows =
+              List.of("1|postgres-one|RECONNECTED_LIVE", "2|postgres-live-two|AFTER_57P03");
+          long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+          while (System.nanoTime() < deadline && !expectedRows.equals(loadMySqlRows(target))) {
+            assertThat(pumpFailure.get())
+                .as("active pump must recover cleanly across 57P01 and 57P03")
+                .isNull();
+            Thread.sleep(100L);
+          }
+          assertThat(loadMySqlRows(target)).isEqualTo(expectedRows);
+        } finally {
+          app.stack().requestPump().requestStop();
+          pumpThread.join(10_000);
+          if (pumpThread.isAlive()) {
+            pumpThread.interrupt();
+            pumpThread.join(5_000);
+          }
+        }
+        assertThat(pumpThread.isAlive()).isFalse();
+        assertThat(pumpFailure.get()).isNull();
+      }
+    }
+  }
+
+  private static <TX extends SourceTransaction<?>> void runAppRequestLoop(DbLogApplication<TX> app)
+      throws Exception {
+    app.stack().requestPump().runUntilStopped(app.stack().coordinator(), "runtime-streaming");
   }
 
   @Test
@@ -421,26 +542,79 @@ class LiveModeSourceOutageReconnectTests {
     }
   }
 
-  private static MySQLContainer restartableMySqlSourceContainer(String serverId) throws Exception {
-    MySQLContainer container =
-        LiveMySqlTestContainers
-            .newContainer(DockerImageName.parse(LiveMySqlTestContainers.DEFAULT_IMAGE), serverId)
-            .withCreateContainerCmdModifier(
-                command -> command.getHostConfig().withAutoRemove(false));
-    // Random Docker port mappings did not remain reachable after raw restart on Docker Desktop.
-    container.setPortBindings(List.of(availableHostPort() + ":3306"));
-    return container;
+  private static final int MAX_PORT_BIND_START_ATTEMPTS = 4;
+
+  private static MySQLContainer startRestartableMySqlSourceContainer(String serverId)
+      throws Exception {
+    return startWithPortBindRetry(() -> restartableMySqlSourceContainer(serverId), 3306);
   }
 
-  private static PostgreSQLContainer restartablePostgresSourceContainer() throws Exception {
-    PostgreSQLContainer container =
-        LivePostgresTestContainers
-            .newDefaultContainer()
-            .withCreateContainerCmdModifier(
-                command -> command.getHostConfig().withAutoRemove(false));
-    // Random Docker port mappings did not remain reachable after raw restart on Docker Desktop.
-    container.setPortBindings(List.of(availableHostPort() + ":5432"));
-    return container;
+  private static PostgreSQLContainer startRestartablePostgresSourceContainer() throws Exception {
+    return startWithPortBindRetry(LiveModeSourceOutageReconnectTests::restartablePostgresSourceContainer, 5432);
+  }
+
+  private static <C extends GenericContainer<?>> C startWithPortBindRetry(
+      Supplier<C> containerFactory, int containerPort) throws Exception {
+    for (int attempt = 1; attempt <= MAX_PORT_BIND_START_ATTEMPTS; attempt++) {
+      C container = containerFactory.get();
+      // Random Docker port mappings did not remain reachable after raw restart on Docker Desktop.
+      container.setPortBindings(List.of(availableHostPort() + ":" + containerPort));
+      try {
+        container.start();
+        return container;
+      } catch (RuntimeException failure) {
+        try {
+          container.close();
+        } catch (RuntimeException suppressed) {
+          failure.addSuppressed(suppressed);
+        }
+        if (attempt == MAX_PORT_BIND_START_ATTEMPTS || !isPortBindConflict(failure)) {
+          throw failure;
+        }
+      }
+    }
+    throw new IllegalStateException("unreachable");
+  }
+
+  private static MySQLContainer restartableMySqlSourceContainer(String serverId) {
+    return LiveMySqlTestContainers
+        .newContainer(DockerImageName.parse(LiveMySqlTestContainers.DEFAULT_IMAGE), serverId)
+        .withCreateContainerCmdModifier(command -> command.getHostConfig().withAutoRemove(false));
+  }
+
+  private static PostgreSQLContainer restartablePostgresSourceContainer() {
+    return LivePostgresTestContainers
+        .newDefaultContainer()
+        .withCreateContainerCmdModifier(command -> command.getHostConfig().withAutoRemove(false));
+  }
+
+  private static boolean isPortBindConflict(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 20; depth++) {
+      String message = current.getMessage();
+      if (message != null) {
+        String lower = message.toLowerCase(Locale.ROOT);
+        if (lower.contains("port is already allocated")
+            || lower.contains("address already in use")
+            || lower.contains("failed to bind host port")
+            || (lower.contains("bind for ") && lower.contains("failed"))) {
+          return true;
+        }
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
+  private static void joinThread(Thread thread) throws InterruptedException {
+    if (thread == null) {
+      return;
+    }
+    thread.join(15_000);
+    if (thread.isAlive()) {
+      thread.interrupt();
+      thread.join(5_000);
+    }
   }
 
   private static void closeIgnoringSqlFailure(AutoCloseable closeable) throws Exception {

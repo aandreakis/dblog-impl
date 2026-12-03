@@ -17,6 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * Coordinates a targeted primary-key repair through one source watermark window.
@@ -55,13 +56,11 @@ import java.util.Optional;
 public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction<?>>
     implements TargetedRepairCoordinator<TX> {
   private final String adapterLabel;
-  private final String transactionLabel;
   private final WatermarkWindowRuntime<TX> runtime;
   private final SourceChunkReader chunkReader;
   private final WindowReconciler windowReconciler;
   private final SchemaPolicyEngine schemaPolicyEngine;
-  private final Duration transactionWaitTimeout;
-  private final Duration pollInterval;
+  private final WindowTransactionWaiter<TX> transactionWaiter;
   private final Tap tap;
 
   public DefaultTargetedRepairCoordinator(
@@ -73,21 +72,121 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
       Duration transactionWaitTimeout,
       Duration pollInterval,
       Tap tap) {
+    this(
+        adapterLabel,
+        transactionLabel,
+        runtime,
+        chunkReader,
+        windowReconciler,
+        transactionWaitTimeout,
+        WindowTransactionWaiter.defaultMaxWindowDuration(transactionWaitTimeout),
+        pollInterval,
+        tap,
+        System::nanoTime,
+        WindowTransactionWaiter.Sleeper.threadSleep());
+  }
+
+  public DefaultTargetedRepairCoordinator(
+      String adapterLabel,
+      String transactionLabel,
+      WatermarkWindowRuntime<TX> runtime,
+      SourceChunkReader chunkReader,
+      WindowReconciler windowReconciler,
+      Duration transactionWaitTimeout,
+      Duration maxWindowDuration,
+      Duration pollInterval,
+      Tap tap) {
+    this(
+        adapterLabel,
+        transactionLabel,
+        runtime,
+        chunkReader,
+        windowReconciler,
+        transactionWaitTimeout,
+        maxWindowDuration,
+        pollInterval,
+        tap,
+        System::nanoTime,
+        WindowTransactionWaiter.Sleeper.threadSleep());
+  }
+
+  DefaultTargetedRepairCoordinator(
+      String adapterLabel,
+      String transactionLabel,
+      WatermarkWindowRuntime<TX> runtime,
+      SourceChunkReader chunkReader,
+      WindowReconciler windowReconciler,
+      Duration transactionWaitTimeout,
+      Duration pollInterval,
+      Tap tap,
+      LongSupplier nanoClock,
+      WindowTransactionWaiter.Sleeper sleeper) {
+    this(
+        adapterLabel,
+        transactionLabel,
+        runtime,
+        chunkReader,
+        windowReconciler,
+        transactionWaitTimeout,
+        WindowTransactionWaiter.defaultMaxWindowDuration(transactionWaitTimeout),
+        pollInterval,
+        tap,
+        nanoClock,
+        sleeper);
+  }
+
+  DefaultTargetedRepairCoordinator(
+      String adapterLabel,
+      String transactionLabel,
+      WatermarkWindowRuntime<TX> runtime,
+      SourceChunkReader chunkReader,
+      WindowReconciler windowReconciler,
+      Duration transactionWaitTimeout,
+      Duration maxWindowDuration,
+      Duration pollInterval,
+      Tap tap,
+      LongSupplier nanoClock,
+      WindowTransactionWaiter.Sleeper sleeper) {
     this.adapterLabel = requireNonBlank(adapterLabel, "adapterLabel");
-    this.transactionLabel = requireNonBlank(transactionLabel, "transactionLabel");
+    String requiredTransactionLabel = requireNonBlank(transactionLabel, "transactionLabel");
     this.runtime = Objects.requireNonNull(runtime, "runtime");
     this.chunkReader = Objects.requireNonNull(chunkReader, "chunkReader");
     this.windowReconciler = Objects.requireNonNull(windowReconciler, "windowReconciler");
     this.schemaPolicyEngine = new SchemaPolicyEngine();
-    this.transactionWaitTimeout = positiveDuration(transactionWaitTimeout, "transactionWaitTimeout");
-    this.pollInterval = positiveDuration(pollInterval, "pollInterval");
+    this.transactionWaiter =
+        new WindowTransactionWaiter<>(
+            this.adapterLabel,
+            requiredTransactionLabel,
+            "targeted repair window",
+            this.runtime,
+            transactionWaitTimeout,
+            maxWindowDuration,
+            pollInterval,
+            nanoClock,
+            sleeper);
     this.tap = Objects.requireNonNull(tap, "tap");
   }
 
   @Override
+  public Duration transactionWaitTimeout() {
+    return transactionWaiter.idleWaitTimeout();
+  }
+
+  public Duration maxWindowDuration() {
+    return transactionWaiter.maxWindowDuration();
+  }
+
+  @Override
   public TargetedRepairResult<TX> coordinate(DumpRequest request, TableSchema schema) {
+    return coordinate(request, schema, new WindowLogConsumer.Buffering<>());
+  }
+
+  @Override
+  public TargetedRepairResult<TX> coordinate(
+      DumpRequest request, TableSchema schema, WindowLogConsumer<TX> logConsumer) {
     Objects.requireNonNull(request, "request");
     Objects.requireNonNull(schema, "schema");
+    Objects.requireNonNull(logConsumer, "logConsumer");
     validateRequest(request, schema);
 
     List<PrimaryKeyTuple> canonicalRequestedKeys = canonicalRequestedKeys(request.primaryKeyTuples());
@@ -97,19 +196,27 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
     // still drive the in-flight transactions through a reconciler session so log events that
     // committed before the HW reach the sink (they would otherwise be destructively popped
     // from the source queue by an HW-search loop).
-    OpenedWindow opened = openWindow(request, schema, canonicalRequestedKeys);
-    if (opened.chunk().isEmpty()) {
-      TargetedRepairDrainBatch<TX> drain =
-          readUntilDrainComplete(request, opened, canonicalRequestedKeys);
-      return new TargetedRepairResult<>(Optional.of(drain), canonicalRequestedKeys);
-    }
+    try {
+      OpenedWindow opened = openWindow(request, schema, canonicalRequestedKeys);
+      if (opened.chunk().isEmpty()) {
+        TargetedRepairDrainBatch<TX> drain =
+            readUntilDrainComplete(request, schema, opened, canonicalRequestedKeys, logConsumer);
+        return new TargetedRepairResult<>(Optional.of(drain), canonicalRequestedKeys);
+      }
 
-    Chunk chunk = opened.chunk().orElseThrow();
-    runtime.updateCapturedSchema(chunk.schema());
-    List<PrimaryKeyTuple> missingPrimaryKeys = missingRequestedKeys(canonicalRequestedKeys, chunk);
-    tap.onChunkSelected(request.requestId(), chunk);
-    TargetedRepairBatch<TX> batch = readUntilRepairComplete(request, chunk, opened, missingPrimaryKeys);
-    return new TargetedRepairResult<>(Optional.of(batch), missingPrimaryKeys);
+      Chunk chunk = opened.chunk().orElseThrow();
+      runtime.updateCapturedSchema(chunk.schema());
+      List<PrimaryKeyTuple> missingPrimaryKeys = missingRequestedKeys(canonicalRequestedKeys, chunk);
+      tap.onChunkSelected(request.requestId(), chunk);
+      TargetedRepairBatch<TX> batch =
+          readUntilRepairComplete(request, chunk, opened, missingPrimaryKeys, logConsumer);
+      return new TargetedRepairResult<>(Optional.of(batch), missingPrimaryKeys);
+    } catch (RuntimeException | Error ex) {
+      if (!hasConsumedLogEventsToFlush(ex)) {
+        tap.onChunkAborted();
+      }
+      throw ex;
+    }
   }
 
   /**
@@ -145,12 +252,17 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
   public void acknowledge(TargetedRepairOutcome<TX> outcome) {
     Objects.requireNonNull(outcome, "outcome");
     if (outcome instanceof TargetedRepairBatch<TX> batch) {
-      executeSql(
-          () -> {
-            runtime.acknowledge(batch.checkpointTransaction());
-            return null;
-          },
-          "acknowledge targeted repair batch");
+      try {
+        executeSql(
+            () -> {
+              runtime.acknowledge(batch.checkpointTransaction());
+              return null;
+            },
+            "acknowledge targeted repair batch");
+      } catch (RuntimeException | Error ex) {
+        tap.onChunkAborted();
+        throw ex;
+      }
       tap.onChunkCompleted(
           batch.request().requestId(),
           batch.chunk(),
@@ -159,12 +271,16 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
       return;
     }
     if (outcome instanceof TargetedRepairDrainBatch<TX> drain) {
-      executeSql(
-          () -> {
-            runtime.acknowledge(drain.checkpointTransaction());
-            return null;
-          },
-          "acknowledge drained targeted repair window");
+      try {
+        executeSql(
+            () -> {
+              runtime.acknowledge(drain.checkpointTransaction());
+              return null;
+            },
+            "acknowledge drained targeted repair window");
+      } finally {
+        tap.onChunkAborted();
+      }
       return;
     }
     throw new IllegalArgumentException(
@@ -174,103 +290,46 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
   /**
    * Drives a {@link WindowReconciler.ReconciliationSession} across an empty-chunk drain window.
    * The session handles LW/HW state transitions via the reconciler's strict state machine and
-   * collects every non-watermark log event committed between LW and HW, so nothing is lost when
-   * the targeted-primary-key SELECT returned zero rows.
+   * forwards every non-watermark log event committed before the HW through {@code logConsumer}, so
+   * nothing is lost when the targeted-primary-key SELECT returned zero rows.
    */
   private TargetedRepairDrainBatch<TX> readUntilDrainComplete(
-      DumpRequest request, OpenedWindow opened, List<PrimaryKeyTuple> missingPrimaryKeys) {
-    WindowReconciler.ReconciliationSession session = opened.session();
-    while (true) {
-      TX transaction = awaitTransaction(opened.runId());
-      session.apply(transaction.events());
-      if (session.chunkCompleted()) {
-        return new TargetedRepairDrainBatch<>(
-            request, opened.window(), missingPrimaryKeys, session.emittedEvents(), transaction);
-      }
-    }
-  }
-
-  /**
-   * Waits for the next committed transaction of the window's run. Before every read it checks that
-   * the runtime was not reopened since the window started: a read that reopens the runtime returns
-   * an empty poll (see {@code RetryingWatermarkWindowRuntime}), so the window aborts before it
-   * consumes anything from the reopened runtime, whose log restarts at the last checkpoint and
-   * must reach the next reader intact. It checks again after an empty poll, so a reopen aborts the
-   * window right away, also when the reconnect outlasted the wait deadline.
-   */
-  private TX awaitTransaction(String windowRunId) {
-    long deadline = System.nanoTime() + transactionWaitTimeout.toNanos();
-    while (System.nanoTime() < deadline) {
-      requireWindowRun(windowRunId);
-      try {
-        Optional<TX> transaction = runtime.readPendingTransaction();
-        if (transaction.isPresent()) {
-          return transaction.orElseThrow();
-        }
-      } catch (RuntimeException ex) {
-        throw ex;
-      } catch (Exception ex) {
-        throw executionFailure("await " + transactionLabel, ex);
-      }
-      // Also after an empty poll: a reopen that outlasted the wait deadline still aborts the
-      // window as retryable instead of ending in the timeout.
-      requireWindowRun(windowRunId);
-      sleepPollInterval();
-    }
-    throw new IllegalStateException(
-        "Timed out waiting for a committed "
-            + transactionLabel
-            + " while coordinating a targeted repair window");
+      DumpRequest request,
+      TableSchema schema,
+      OpenedWindow opened,
+      List<PrimaryKeyTuple> missingPrimaryKeys,
+      WindowLogConsumer<TX> logConsumer) {
+    WindowTransactionWaiter.ReconciledWindow<TX> reconciled =
+        transactionWaiter.reconcileUntilHigh(
+            request.requestId(), schema.tableId(), opened.runId(), opened.session(), logConsumer);
+    return new TargetedRepairDrainBatch<>(
+        request,
+        opened.window(),
+        missingPrimaryKeys,
+        reconciled.finalBatchEvents(),
+        reconciled.checkpointTransaction());
   }
 
   private TargetedRepairBatch<TX> readUntilRepairComplete(
       DumpRequest request,
       Chunk chunk,
       OpenedWindow opened,
-      List<PrimaryKeyTuple> missingPrimaryKeys) {
-    WindowReconciler.ReconciliationSession reconciliationSession = opened.session();
-    while (true) {
-      TX transaction = awaitTransaction(opened.runId());
-      reconciliationSession.apply(transaction.events());
-      if (reconciliationSession.chunkCompleted()) {
-        return new TargetedRepairBatch<>(
-            request,
-            chunk,
-            opened.window(),
-            missingPrimaryKeys,
-            reconciliationSession.emittedEvents(),
-            transaction);
-      }
-    }
-  }
-
-  /**
-   * Fails the open window when the runtime was reopened after the window call returned (for
-   * example by the source retry path after a lost connection). A reopened runtime has a new run
-   * id, drops the old run's watermarks and restarts the log from the last checkpoint, so the
-   * window's high watermark would never arrive. The failure is retryable: the repair reruns.
-   * It runs only before a read, never between a read and applying its transaction, so it
-   * discards nothing: the transactions the abandoned window applied are replayed by the
-   * reopened runtime from the last checkpoint.
-   */
-  private void requireWindowRun(String windowRunId) {
-    if (!Objects.equals(windowRunId, runtime.currentRunId())) {
-      throw new CoreRequestExecutionException(
-          adapterLabel + " runtime reopened during an open window; the window will be retried");
-    }
-  }
-
-  private void sleepPollInterval() {
-    try {
-      Thread.sleep(pollInterval.toMillis());
-    } catch (InterruptedException ex) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException(
-          "Interrupted while waiting for "
-              + transactionLabel
-              + "s during targeted repair coordination",
-          ex);
-    }
+      List<PrimaryKeyTuple> missingPrimaryKeys,
+      WindowLogConsumer<TX> logConsumer) {
+    WindowTransactionWaiter.ReconciledWindow<TX> reconciled =
+        transactionWaiter.reconcileUntilHigh(
+            request.requestId(),
+            chunk.schema().tableId(),
+            opened.runId(),
+            opened.session(),
+            logConsumer);
+    return new TargetedRepairBatch<>(
+        request,
+        chunk,
+        opened.window(),
+        missingPrimaryKeys,
+        reconciled.finalBatchEvents(),
+        reconciled.checkpointTransaction());
   }
 
   private static List<PrimaryKeyTuple> canonicalRequestedKeys(List<PrimaryKeyTuple> requestedKeys) {
@@ -318,14 +377,6 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
     return chunk.schema().equals(reconciled) ? chunk : chunk.withSchema(reconciled);
   }
 
-  private static Duration positiveDuration(Duration duration, String name) {
-    Objects.requireNonNull(duration, name);
-    if (duration.isZero() || duration.isNegative()) {
-      throw new IllegalArgumentException(name + " must be > 0");
-    }
-    return duration;
-  }
-
   private static String requireNonBlank(String value, String name) {
     Objects.requireNonNull(value, name);
     if (value.isBlank()) {
@@ -353,6 +404,11 @@ public final class DefaultTargetedRepairCoordinator<TX extends SourceTransaction
     } catch (Exception ex) {
       throw executionFailure(label, ex);
     }
+  }
+
+  private static boolean hasConsumedLogEventsToFlush(Throwable failure) {
+    return failure instanceof CoreRequestExecutionException executionFailure
+        && !executionFailure.consumedLogEvents().isEmpty();
   }
 
   private CoreRequestExecutionException executionFailure(String label, Exception cause) {

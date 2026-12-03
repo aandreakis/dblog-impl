@@ -1,11 +1,16 @@
 package io.github.aandreakis.dblog.runtime.loop;
 
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
+import io.github.aandreakis.dblog.core.model.ChangeEvent;
+import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.request.CoreRequestExecutionException;
 import io.github.aandreakis.dblog.core.request.DumpRequestCoordinator;
 import io.github.aandreakis.dblog.core.request.ScheduledRequestBatch;
+import io.github.aandreakis.dblog.runtime.host.RuntimeFailureClassifier;
+import io.github.aandreakis.dblog.runtime.host.RuntimeFailureDisposition;
 import io.github.aandreakis.dblog.runtime.observer.RuntimeLoopObserver;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -82,7 +87,7 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
             coordinator, observer, pendingRequestCountRefreshInterval);
     pendingRequestCountTracker.refreshNow();
 
-    while (!stopRequested.get()) {
+    while (!isStopRequested()) {
       if (pendingRequestCountTracker.confirmedNoPendingRequests()) {
         break;
       }
@@ -91,7 +96,16 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
       if (pendingRequestCountTracker.confirmedNoPendingRequests()) {
         break;
       }
-      Optional<ScheduledRequestBatch<TX>> maybeBatch = coordinator.coordinateNextBatch();
+      Optional<ScheduledRequestBatch<TX>> maybeBatch;
+      try {
+        maybeBatch = coordinator.coordinateNextBatch(this::flushInWindowLogTransaction);
+      } catch (CoreRequestExecutionException failure) {
+        handleAbortedRequestWindow(failure);
+        throw failure;
+      } catch (RuntimeException | Error unexpected) {
+        streamingPump.tap().onChunkAborted();
+        throw unexpected;
+      }
       if (maybeBatch.isEmpty()) {
         // Bounded by idleDrainTimeout even under continuous traffic, so a request whose window
         // calls are deferred (for example while source visibility is pending) is retried.
@@ -99,18 +113,40 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
         continue;
       }
       ScheduledRequestBatch<TX> batch = maybeBatch.orElseThrow();
-      observer.onRequestBatch(batch);
-      streamingPump.appendThroughEventSink(
-          "request-batch-" + batch.request().requestId(),
-          batch.checkpointTransaction().commitTimestamp(),
-          batch.emittedEvents());
-      effectiveHook.beforeAcknowledge(batch);
-      coordinator.acknowledgeCompletedBatch(batch);
-      pendingRequestCountTracker.markRequestCompleted(batch.finalRequestBatch());
-      pendingRequestCountTracker.publishConfirmedIfChanged();
-      streamingPump.markCheckpointAdvanced(batch.checkpointTransaction());
+      boolean acknowledged = false;
+      try {
+        if (!batch.emittedEvents().isEmpty()) {
+          streamingPump.appendThroughEventSink(
+              "request-batch-" + batch.request().requestId(),
+              batch.checkpointTransaction().commitTimestamp(),
+              batch.emittedEvents(),
+              false);
+        }
+        effectiveHook.beforeAcknowledge(batch);
+        coordinator.acknowledgeCompletedBatch(batch);
+        acknowledged = true;
+        observer.onRequestBatch(batch);
+        pendingRequestCountTracker.markRequestCompleted(batch.finalRequestBatch());
+        pendingRequestCountTracker.publishConfirmedIfChanged();
+        streamingPump.markCheckpointAdvanced(batch.checkpointTransaction());
+      } finally {
+        if (!acknowledged) {
+          streamingPump.tap().onChunkAborted();
+        }
+      }
     }
-    pendingRequestCountTracker.publishZero();
+    boolean interrupted = Thread.interrupted();
+    boolean stopping = stopRequested.get() || streamingPump.isStopRequested() || interrupted;
+    try {
+      pendingRequestCountTracker.publishZero();
+      if (stopping) {
+        streamingPump.tap().onShutdownFlush();
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 
   public void runUntilStopped(DumpRequestCoordinator<TX> coordinator, String streamingStageLabel)
@@ -122,32 +158,48 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
             coordinator, observer, pendingRequestCountRefreshInterval);
     IdlePollBackoff idlePollBackoff = new IdlePollBackoff(streamingPump);
 
-    while (!stopRequested.get()) {
+    while (!isStopRequested()) {
       streamingPump.emitHeartbeatIfDue(java.time.Instant.now());
       pendingRequestCountTracker.refreshIfDue();
       Optional<ScheduledRequestBatch<TX>> maybeBatch;
       try {
-        maybeBatch = coordinator.coordinateNextBatch();
+        maybeBatch = coordinator.coordinateNextBatch(this::flushInWindowLogTransaction);
       } catch (CoreRequestExecutionException failure) {
+        handleAbortedRequestWindow(failure);
+        if (!isRetryableRequestFailure(failure)) {
+          throw failure;
+        }
         logRetriedFailure(failure);
         streamingPump.sleepPollInterval(idlePollBackoff.nextSleepIntervalAfterIdle());
         continue;
+      } catch (RuntimeException | Error unexpected) {
+        streamingPump.tap().onChunkAborted();
+        throw unexpected;
       }
       if (maybeBatch.isPresent()) {
         ScheduledRequestBatch<TX> batch = maybeBatch.orElseThrow();
         // MDC requestId scope for the life of this batch's emit/ack. Every log line from the
         // sink, coordinator, or observer during this stretch carries the id for grep-friendly
         // debugging.
+        boolean acknowledged = false;
         try (MDC.MDCCloseable ignored = MDC.putCloseable("requestId", batch.request().requestId())) {
-          observer.onRequestBatch(batch);
-          streamingPump.appendThroughEventSink(
-              "request-batch-" + batch.request().requestId(),
-              batch.checkpointTransaction().commitTimestamp(),
-              batch.emittedEvents());
+          if (!batch.emittedEvents().isEmpty()) {
+            streamingPump.appendThroughEventSink(
+                "request-batch-" + batch.request().requestId(),
+                batch.checkpointTransaction().commitTimestamp(),
+                batch.emittedEvents(),
+                false);
+          }
           coordinator.acknowledgeCompletedBatch(batch);
+          acknowledged = true;
+          observer.onRequestBatch(batch);
           pendingRequestCountTracker.markRequestCompleted(batch.finalRequestBatch());
           pendingRequestCountTracker.publishIfChanged();
           streamingPump.markCheckpointAdvanced(batch.checkpointTransaction());
+        } finally {
+          if (!acknowledged) {
+            streamingPump.tap().onChunkAborted();
+          }
         }
         idlePollBackoff.reset();
         continue;
@@ -159,12 +211,74 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
       streamingPump.flushIfDue(streamingStageLabel, "batched-time");
       streamingPump.sleepPollInterval(idlePollBackoff.nextSleepIntervalAfterIdle());
     }
-    pendingRequestCountTracker.publishZero();
-    streamingPump.forceFlush(streamingStageLabel, "shutdown");
+    // Clear interrupt status around shutdown forceFlush so NIO/H2 MVStore checkpoint commits
+    // are not aborted with ClosedByInterruptException, then restore it for callers.
+    boolean interrupted = Thread.interrupted();
+    try {
+      pendingRequestCountTracker.publishZero();
+      streamingPump.forceFlush(streamingStageLabel, "shutdown");
+      streamingPump.tap().onShutdownFlush();
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 
   public void requestStop() {
     stopRequested.set(true);
+    streamingPump.requestStop();
+  }
+
+  private boolean isStopRequested() {
+    return stopRequested.get()
+        || streamingPump.isStopRequested()
+        || Thread.currentThread().isInterrupted();
+  }
+
+  /**
+   * Flushes one pre-{@code HIGH} in-window {@code LOG} transaction directly to the sink without
+   * recording or advancing {@code STREAM_CHECKPOINT} or acknowledging the source slot.
+   * Checkpoints advance only after {@code HIGH} arrives, surviving {@code SELECT} rows flush, and
+   * local dump progress commits.
+   */
+  private void flushInWindowLogTransaction(
+      String requestId, TableId activeTableId, TX transaction, List<ChangeEvent> logEvents) {
+    if (logEvents == null || logEvents.isEmpty()) {
+      return;
+    }
+    try (MDC.MDCCloseable ignored = MDC.putCloseable("requestId", requestId)) {
+      streamingPump.appendThroughEventSink(
+          "request-batch-" + requestId,
+          transaction.commitTimestamp(),
+          logEvents,
+          false);
+      observer.onInWindowLogBatch(requestId, activeTableId, transaction, logEvents);
+    }
+  }
+
+  private void handleAbortedRequestWindow(CoreRequestExecutionException failure) {
+    try {
+      if (!failure.consumedLogEvents().isEmpty()) {
+        streamingPump.appendThroughEventSink(
+            "aborted-window-log-flush",
+            failure.lastConsumedCommitTimestamp(),
+            failure.consumedLogEvents(),
+            false);
+      }
+    } finally {
+      streamingPump.tap().onChunkAborted();
+    }
+  }
+
+  private static boolean isRetryableRequestFailure(CoreRequestExecutionException failure) {
+    Throwable cause = failure.getCause();
+    if (cause == null) {
+      // Window wait timeouts and reopen aborts carry no underlying failure cause and are retryable.
+      return true;
+    }
+    return RuntimeFailureClassifier.classifySource(cause)
+        == RuntimeFailureDisposition.RETRYABLE_AVAILABILITY;
   }
 
   /** One WARN line at most every 30 s for request windows that failed and are retried. */
@@ -218,37 +332,48 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
     }
   }
 
-  private static final class PendingRequestCountTracker<TX extends SourceTransaction<?>> {
+  static final class PendingRequestCountTracker<TX extends SourceTransaction<?>> {
     private final DumpRequestCoordinator<TX> coordinator;
     private final RuntimeLoopObserver<TX> observer;
     private final long refreshIntervalNanos;
+    private final java.util.function.LongSupplier nanoClock;
 
     private long nextRefreshAtNanos;
+    private boolean initialized;
     private int latestCount = -1;
     private int lastPublishedCount = Integer.MIN_VALUE;
     // False while latestCount holds a value counted down in memory since the last read of the
     // coordinator's count.
     private boolean latestCountReadFromCoordinator;
 
-    private PendingRequestCountTracker(
+    PendingRequestCountTracker(
         DumpRequestCoordinator<TX> coordinator,
         RuntimeLoopObserver<TX> observer,
         Duration refreshInterval) {
+      this(coordinator, observer, refreshInterval, System::nanoTime);
+    }
+
+    PendingRequestCountTracker(
+        DumpRequestCoordinator<TX> coordinator,
+        RuntimeLoopObserver<TX> observer,
+        Duration refreshInterval,
+        java.util.function.LongSupplier nanoClock) {
       this.coordinator = Objects.requireNonNull(coordinator, "coordinator");
       this.observer = Objects.requireNonNull(observer, "observer");
       this.refreshIntervalNanos = requirePositive(refreshInterval, "refreshInterval").toNanos();
+      this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
     }
 
-    private void refreshIfDue() {
-      long now = System.nanoTime();
-      if (now < nextRefreshAtNanos) {
+    void refreshIfDue() {
+      long now = nanoClock.getAsLong();
+      if (initialized && now - nextRefreshAtNanos < 0L) {
         return;
       }
       refresh(now);
     }
 
-    private void refreshNow() {
-      refresh(System.nanoTime());
+    void refreshNow() {
+      refresh(nanoClock.getAsLong());
     }
 
     private void markRequestCompleted(boolean requestCompleted) {
@@ -306,6 +431,7 @@ public final class RuntimeRequestPump<TX extends SourceTransaction<?>> {
     private void refresh(long now) {
       int pendingRequestCount = coordinator.pendingRequestCount();
       nextRefreshAtNanos = now + refreshIntervalNanos;
+      initialized = true;
       if (pendingRequestCount < 0) {
         return;
       }

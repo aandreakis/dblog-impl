@@ -3,8 +3,11 @@ package io.github.aandreakis.dblog.adapter.postgres.internal;
 import io.github.aandreakis.dblog.adapter.api.CachedPerSchemaSql;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
+import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -19,17 +22,15 @@ public final class PostgresSql {
           + "t.typname AS type_name, "
           + "t.typtype AS type_kind, "
           + "NOT a.attnotnull AS nullable, "
+          + "a.attgenerated <> '' AS generated_column, "
           + "COALESCE(("
-          + "  SELECT kcu.ordinal_position "
-          + "  FROM information_schema.table_constraints tc "
-          + "  JOIN information_schema.key_column_usage kcu "
-          + "    ON tc.constraint_name = kcu.constraint_name "
-          + "   AND tc.table_schema = kcu.table_schema "
-          + "   AND tc.table_name = kcu.table_name "
-          + "  WHERE tc.constraint_type = 'PRIMARY KEY' "
-          + "    AND tc.table_schema = n.nspname "
-          + "    AND tc.table_name = c.relname "
-          + "    AND kcu.column_name = a.attname "
+          + "  SELECT CAST(k.ord AS integer) "
+          + "  FROM pg_catalog.pg_index i "
+          + "  CROSS JOIN LATERAL pg_catalog.unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) "
+          + "  WHERE i.indrelid = c.oid "
+          + "    AND i.indisprimary "
+          + "    AND k.ord <= i.indnkeyatts "
+          + "    AND k.attnum = a.attnum "
           + "), 0) AS primary_key_ordinal "
           + "FROM pg_catalog.pg_attribute a "
           + "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
@@ -155,6 +156,13 @@ public final class PostgresSql {
     return CACHED_SQL.get(schema).targetedPrimaryKeysReadSql(primaryKeyCount);
   }
 
+  public static String targetedPrimaryKeyEquivalenceSql(
+      TableSchema schema, int actualPrimaryKeyCount, int requestedPrimaryKeyCount) {
+    return CACHED_SQL
+        .get(schema)
+        .targetedPrimaryKeyEquivalenceSql(actualPrimaryKeyCount, requestedPrimaryKeyCount);
+  }
+
   public static String qualifiedTableName(TableSchema schema) {
     Objects.requireNonNull(schema, "schema");
     return qualifiedTableName(schema.tableId());
@@ -194,32 +202,129 @@ public final class PostgresSql {
   }
 
 
-  private static String primaryKeyTuplePlaceholders(
-      boolean singlePrimaryKey, int primaryKeyWidth, int tupleCount) {
+  private static String primaryKeyTuplePlaceholder(TableSchema schema) {
+    List<ColumnDefinition> primaryKeyDefinitions = schema.primaryKeyDefinitions();
+    if (schema.hasSinglePrimaryKey()) {
+      return primaryKeyColumnPlaceholder(primaryKeyDefinitions.getFirst());
+    }
+    return "("
+        + primaryKeyDefinitions.stream()
+            .map(PostgresSql::primaryKeyColumnPlaceholder)
+            .reduce((left, right) -> left + ", " + right)
+            .orElseThrow()
+        + ")";
+  }
+
+  private static String primaryKeyColumnPlaceholder(ColumnDefinition column) {
+    if (column.neutralType() == NeutralColumnType.ENUM_STRING) {
+      return "CAST(? AS " + formatEnumTypeReference(column.sourceType()) + ")";
+    }
+    return "?";
+  }
+
+  private static String primaryKeyEqualityPredicate(TableSchema schema) {
+    List<ColumnDefinition> primaryKeyDefinitions = schema.primaryKeyDefinitions();
+    if (schema.hasSinglePrimaryKey()) {
+      ColumnDefinition column = primaryKeyDefinitions.getFirst();
+      return quoteIdentifier(column.name()) + " = " + primaryKeyColumnPlaceholder(column);
+    }
+    return "("
+        + primaryKeyDefinitions.stream()
+            .map(
+                column ->
+                    quoteIdentifier(column.name()) + " = " + primaryKeyColumnPlaceholder(column))
+            .reduce((left, right) -> left + " AND " + right)
+            .orElseThrow()
+        + ")";
+  }
+
+  static String formatEnumTypeReference(String sourceType) {
+    if (sourceType == null || sourceType.isBlank()) {
+      throw new IllegalArgumentException(
+          "Unsupported PostgreSQL enum type reference: " + sourceType);
+    }
+    String trimmed = sourceType.trim();
+    List<String> segments = new ArrayList<>(2);
+    int position = 0;
+    int length = trimmed.length();
+    while (position < length) {
+      if (segments.size() >= 2) {
+        throw new IllegalArgumentException(
+            "Unsupported PostgreSQL enum type reference: " + sourceType);
+      }
+      if (trimmed.charAt(position) == '"') {
+        position++;
+        StringBuilder unquoted = new StringBuilder();
+        boolean closed = false;
+        while (position < length) {
+          char current = trimmed.charAt(position++);
+          if (current == '"') {
+            if (position < length && trimmed.charAt(position) == '"') {
+              unquoted.append('"');
+              position++;
+            } else {
+              closed = true;
+              break;
+            }
+          } else {
+            unquoted.append(current);
+          }
+        }
+        if (!closed || unquoted.isEmpty()) {
+          throw new IllegalArgumentException(
+              "Unsupported PostgreSQL enum type reference: " + sourceType);
+        }
+        segments.add(unquoted.toString());
+      } else {
+        int start = position;
+        char first = trimmed.charAt(position);
+        if (first != '_' && !Character.isLetter(first)) {
+          throw new IllegalArgumentException(
+              "Unsupported PostgreSQL enum type reference: " + sourceType);
+        }
+        position++;
+        while (position < length) {
+          char current = trimmed.charAt(position);
+          if (current == '_' || current == '$' || Character.isLetterOrDigit(current)) {
+            position++;
+          } else {
+            break;
+          }
+        }
+        segments.add(trimmed.substring(start, position).toLowerCase(Locale.ROOT));
+      }
+      if (position < length) {
+        if (trimmed.charAt(position) != '.') {
+          throw new IllegalArgumentException(
+              "Unsupported PostgreSQL enum type reference: " + sourceType);
+        }
+        position++;
+        if (position >= length) {
+          throw new IllegalArgumentException(
+              "Unsupported PostgreSQL enum type reference: " + sourceType);
+        }
+      }
+    }
+    if (segments.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Unsupported PostgreSQL enum type reference: " + sourceType);
+    }
+    if (segments.size() == 1) {
+      return quoteIdentifier(segments.getFirst());
+    }
+    return quoteIdentifier(segments.get(0)) + "." + quoteIdentifier(segments.get(1));
+  }
+
+  private static String repeatTuplePlaceholder(String tuplePlaceholder, int tupleCount) {
     if (tupleCount <= 0) {
       throw new IllegalArgumentException("tupleCount must be > 0");
     }
-    if (singlePrimaryKey) {
-      return placeholders(tupleCount);
-    }
-    String tuplePlaceholder = "(" + placeholders(primaryKeyWidth) + ")";
-    StringBuilder builder = new StringBuilder();
+    StringBuilder builder = new StringBuilder(tuplePlaceholder.length() * tupleCount + tupleCount * 2);
     for (int index = 0; index < tupleCount; index++) {
       if (index > 0) {
         builder.append(", ");
       }
       builder.append(tuplePlaceholder);
-    }
-    return builder.toString();
-  }
-
-  private static String placeholders(int count) {
-    StringBuilder builder = new StringBuilder();
-    for (int index = 0; index < count; index++) {
-      if (index > 0) {
-        builder.append(", ");
-      }
-      builder.append("?");
     }
     return builder.toString();
   }
@@ -244,12 +349,12 @@ public final class PostgresSql {
   }
 
   private static final class CachedSql {
-    private final boolean singlePrimaryKey;
-    private final int primaryKeyWidth;
     private final String selectedProjection;
     private final String primaryKeyProjection;
     private final String qualifiedTableName;
     private final String primaryKeyTupleExpression;
+    private final String primaryKeyTuplePlaceholder;
+    private final String primaryKeyEqualityCaseExpression;
     private final String primaryKeyOrderAsc;
     private final String primaryKeyOrderDesc;
     private final String upperBoundSql;
@@ -265,12 +370,13 @@ public final class PostgresSql {
     private final ConcurrentHashMap<Integer, String> targetedByCount = new ConcurrentHashMap<>();
 
     private CachedSql(TableSchema schema) {
-      this.singlePrimaryKey = schema.hasSinglePrimaryKey();
-      this.primaryKeyWidth = schema.primaryKeyColumns().size();
       this.selectedProjection = selectList(schema.selectedColumns());
       this.primaryKeyProjection = selectList(schema.primaryKeyDefinitions());
       this.qualifiedTableName = qualifiedTableName(schema);
       this.primaryKeyTupleExpression = primaryKeyTupleExpression(schema);
+      this.primaryKeyTuplePlaceholder = primaryKeyTuplePlaceholder(schema);
+      this.primaryKeyEqualityCaseExpression =
+          "CASE WHEN " + primaryKeyEqualityPredicate(schema) + " THEN 1 ELSE 0 END";
       this.primaryKeyOrderAsc = primaryKeyOrderBy(schema, "ASC");
       this.primaryKeyOrderDesc = primaryKeyOrderBy(schema, "DESC");
       this.upperBoundSql =
@@ -297,7 +403,7 @@ public final class PostgresSql {
               + " WHERE "
               + primaryKeyTupleExpression
               + " > "
-              + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
+              + primaryKeyTuplePlaceholder
               + " ORDER BY "
               + primaryKeyOrderAsc
               + " LIMIT ?";
@@ -309,7 +415,7 @@ public final class PostgresSql {
               + " WHERE "
               + primaryKeyTupleExpression
               + " <= "
-              + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
+              + primaryKeyTuplePlaceholder
               + " ORDER BY "
               + primaryKeyOrderAsc
               + " LIMIT ?";
@@ -321,11 +427,11 @@ public final class PostgresSql {
               + " WHERE "
               + primaryKeyTupleExpression
               + " > "
-              + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
+              + primaryKeyTuplePlaceholder
               + " AND "
               + primaryKeyTupleExpression
               + " <= "
-              + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
+              + primaryKeyTuplePlaceholder
               + " ORDER BY "
               + primaryKeyOrderAsc
               + " LIMIT ?";
@@ -356,8 +462,30 @@ public final class PostgresSql {
                   + " WHERE "
                   + primaryKeyTupleExpression
                   + " IN ("
-                  + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, count)
+                  + repeatTuplePlaceholder(primaryKeyTuplePlaceholder, count)
                   + ")");
+    }
+
+    private String targetedPrimaryKeyEquivalenceSql(
+        int actualPrimaryKeyCount, int requestedPrimaryKeyCount) {
+      if (actualPrimaryKeyCount <= 0 || requestedPrimaryKeyCount <= 0) {
+        throw new IllegalArgumentException(
+            "actualPrimaryKeyCount and requestedPrimaryKeyCount must be > 0");
+      }
+      StringBuilder builder = new StringBuilder();
+      builder.append("SELECT ").append(primaryKeyProjection);
+      for (int index = 0; index < requestedPrimaryKeyCount; index++) {
+        builder.append(", ").append(primaryKeyEqualityCaseExpression);
+      }
+      builder
+          .append(" FROM ")
+          .append(qualifiedTableName)
+          .append(" WHERE ")
+          .append(primaryKeyTupleExpression)
+          .append(" IN (")
+          .append(repeatTuplePlaceholder(primaryKeyTuplePlaceholder, actualPrimaryKeyCount))
+          .append(")");
+      return builder.toString();
     }
   }
 }

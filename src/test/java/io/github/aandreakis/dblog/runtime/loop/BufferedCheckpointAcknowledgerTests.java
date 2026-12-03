@@ -25,9 +25,11 @@ class BufferedCheckpointAcknowledgerTests {
         new BufferedCheckpointAcknowledger<>(
             new CheckpointFlushPolicy(3, Duration.ofMinutes(5)), clock);
 
+    TestTransaction second = transaction("2", 2, 2);
     assertThat(acknowledger.recordPersisted(transaction("1", 1, 1))).isEmpty();
-    assertThat(acknowledger.recordPersisted(transaction("2", 2, 2)))
-        .contains(transaction("2", 2, 2));
+    assertThat(acknowledger.recordPersisted(second)).contains(second);
+    assertThat(acknowledger.forceFlush()).contains(second);
+    acknowledger.markCheckpointAdvanced(second);
     assertThat(acknowledger.forceFlush()).isEmpty();
   }
 
@@ -61,6 +63,28 @@ class BufferedCheckpointAcknowledgerTests {
 
     acknowledger.recordPersisted(buffered);
     acknowledger.markCheckpointAdvanced(transaction("3", 3, 99));
+    assertThat(acknowledger.forceFlush()).isEmpty();
+  }
+
+  @Test
+  void retainsPendingCheckpointUntilMarkCheckpointAdvancedIsCalled() {
+    MonotonicNanoClock clock = new MonotonicNanoClock();
+    BufferedCheckpointAcknowledger<TestTransaction> acknowledger =
+        new BufferedCheckpointAcknowledger<>(
+            new CheckpointFlushPolicy(2, Duration.ofSeconds(5)), clock);
+
+    TestTransaction tx = transaction("1", 2, 10);
+    assertThat(acknowledger.recordPersisted(tx)).contains(tx);
+    // Until the caller confirms acknowledgement succeeded, the checkpoint and buffered count
+    // must remain intact so retries or shutdown flush do not lose it.
+    assertThat(acknowledger.hasPendingCheckpoint()).isTrue();
+    assertThat(acknowledger.bufferedEventCount()).isEqualTo(2);
+    assertThat(acknowledger.flushIfDue()).contains(tx);
+    assertThat(acknowledger.forceFlush()).contains(tx);
+
+    acknowledger.markCheckpointAdvanced(tx);
+    assertThat(acknowledger.hasPendingCheckpoint()).isFalse();
+    assertThat(acknowledger.bufferedEventCount()).isZero();
     assertThat(acknowledger.forceFlush()).isEmpty();
   }
 

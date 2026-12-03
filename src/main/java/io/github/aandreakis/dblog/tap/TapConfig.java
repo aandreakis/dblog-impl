@@ -1,5 +1,6 @@
 package io.github.aandreakis.dblog.tap;
 
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
@@ -56,5 +57,11 @@ public class TapConfig {
 
   public void setHeartbeatInterval(Duration heartbeatInterval) {
     this.heartbeatInterval = heartbeatInterval;
+  }
+
+  @AssertTrue(message = "dblog.tap.heartbeat-interval must be > 0")
+  public boolean isHeartbeatIntervalPositive() {
+    return heartbeatInterval == null
+        || (!heartbeatInterval.isZero() && !heartbeatInterval.isNegative());
   }
 }

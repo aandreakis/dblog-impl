@@ -218,6 +218,7 @@ public final class JdbcSchemaStateRepository implements SchemaStateRepository {
 
   private void saveSchema(String headerTable, String columnTable, TableSchema tableSchema) {
     Objects.requireNonNull(tableSchema, "tableSchema");
+    String headerPrimaryKeyColumn = formatHeaderPrimaryKeyColumn(tableSchema.primaryKeyColumns());
     jdbc.withTransaction(
         connection -> {
           int updated =
@@ -229,7 +230,7 @@ public final class JdbcSchemaStateRepository implements SchemaStateRepository {
                   tableSchema.tableId().databaseName(),
                   tableSchema.tableId().schemaName(),
                   tableSchema.tableId().tableName(),
-                  String.join(",", tableSchema.primaryKeyColumns()),
+                  headerPrimaryKeyColumn,
                   tableSchema.fingerprint(),
                   tableSchema.refreshedAt().toString(),
                   tableSchema.tableId().displayName());
@@ -243,7 +244,7 @@ public final class JdbcSchemaStateRepository implements SchemaStateRepository {
                 tableSchema.tableId().databaseName(),
                 tableSchema.tableId().schemaName(),
                 tableSchema.tableId().tableName(),
-                String.join(",", tableSchema.primaryKeyColumns()),
+                headerPrimaryKeyColumn,
                 tableSchema.fingerprint(),
                 tableSchema.refreshedAt().toString());
           }
@@ -273,6 +274,12 @@ public final class JdbcSchemaStateRepository implements SchemaStateRepository {
         });
   }
 
+  private static String formatHeaderPrimaryKeyColumn(List<String> primaryKeyColumns) {
+    String joined = String.join(",", primaryKeyColumns);
+    int maxLength = JdbcStateStoreSchemaBootstrap.PRIMARY_KEY_COLUMN_MAX_LENGTH;
+    return joined.length() <= maxLength ? joined : joined.substring(0, maxLength);
+  }
+
   private Optional<TableSchema> loadSchema(
       String headerTable, String columnTable, String tableDisplayName) {
     Objects.requireNonNull(tableDisplayName, "tableDisplayName");
@@ -290,8 +297,7 @@ public final class JdbcSchemaStateRepository implements SchemaStateRepository {
                           resultSet.getString("SCHEMA_NAME_VALUE"),
                           resultSet.getString("TABLE_NAME_VALUE"));
                   List<ColumnDefinition> columns = loadSchemaColumns(connection, columnTable, tableDisplayName);
-                  List<String> primaryKeyColumns =
-                      columns.stream().filter(ColumnDefinition::primaryKey).map(ColumnDefinition::name).toList();
+                  List<String> primaryKeyColumns = TableSchema.orderedPrimaryKeyColumns(columns);
                   List<String> ignoredColumns = loadIgnoredColumns(connection, columnTable, tableDisplayName);
                   return new TableSchema(
                       tableId,
@@ -320,8 +326,7 @@ public final class JdbcSchemaStateRepository implements SchemaStateRepository {
                           resultSet.getString("SCHEMA_NAME_VALUE"),
                           resultSet.getString("TABLE_NAME_VALUE"));
                   List<ColumnDefinition> columns = loadSchemaColumns(connection, columnTable, tableDisplayName);
-                  List<String> primaryKeyColumns =
-                      columns.stream().filter(ColumnDefinition::primaryKey).map(ColumnDefinition::name).toList();
+                  List<String> primaryKeyColumns = TableSchema.orderedPrimaryKeyColumns(columns);
                   List<String> ignoredColumns = loadIgnoredColumns(connection, columnTable, tableDisplayName);
                   return new TableSchema(
                       tableId,

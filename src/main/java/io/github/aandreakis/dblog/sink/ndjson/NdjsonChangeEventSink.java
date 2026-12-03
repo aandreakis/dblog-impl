@@ -2,9 +2,8 @@ package io.github.aandreakis.dblog.sink.ndjson;
 
 import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
+import java.io.OutputStream;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -14,13 +13,22 @@ import java.util.List;
 import java.util.Objects;
 
 public final class NdjsonChangeEventSink implements ChangeEventSink {
+  private final OutputStream outputStream;
   private final Writer writer;
-  private final boolean closeWriter;
+  private final boolean closeOutput;
   private final NdjsonChangeEventEncoder encoder;
 
   public NdjsonChangeEventSink(Writer writer, boolean closeWriter) {
+    this.outputStream = null;
     this.writer = Objects.requireNonNull(writer, "writer");
-    this.closeWriter = closeWriter;
+    this.closeOutput = closeWriter;
+    this.encoder = new NdjsonChangeEventEncoder();
+  }
+
+  private NdjsonChangeEventSink(OutputStream outputStream, boolean closeOutput) {
+    this.outputStream = Objects.requireNonNull(outputStream, "outputStream");
+    this.writer = null;
+    this.closeOutput = closeOutput;
     this.encoder = new NdjsonChangeEventEncoder();
   }
 
@@ -33,25 +41,23 @@ public final class NdjsonChangeEventSink implements ChangeEventSink {
         Files.createDirectories(parent);
       }
       // Append-only semantics so process restarts do not clobber prior output. This sink is
-      // non-durable — it flushes per batch but does not fsync — so duplicates on replay and
-      // event loss on power failure are expected tradeoffs. Operators needing durable output
-      // should configure the JDBC apply sink instead.
-      BufferedWriter writer =
-          Files.newBufferedWriter(
+      // non-durable (it flushes per batch without fsync), so duplicates on replay and event
+      // loss on power failure are expected tradeoffs. Operators needing durable output should
+      // configure the JDBC apply sink instead.
+      OutputStream outputStream =
+          Files.newOutputStream(
               absolutePath,
-              StandardCharsets.UTF_8,
               StandardOpenOption.CREATE,
               StandardOpenOption.APPEND,
               StandardOpenOption.WRITE);
-      return new NdjsonChangeEventSink(writer, true);
+      return new NdjsonChangeEventSink(outputStream, true);
     } catch (IOException ex) {
       throw new IllegalStateException("Failed to open NDJSON sink file: " + path, ex);
     }
   }
 
   public static NdjsonChangeEventSink stdout() {
-    return new NdjsonChangeEventSink(
-        new BufferedWriter(new OutputStreamWriter(System.out, StandardCharsets.UTF_8)), false);
+    return new NdjsonChangeEventSink(System.out, false);
   }
 
   @Override
@@ -60,12 +66,21 @@ public final class NdjsonChangeEventSink implements ChangeEventSink {
     if (events.isEmpty()) {
       return;
     }
+    StringBuilder batch = new StringBuilder(Math.max(256, events.size() * 128));
+    for (ChangeEvent event : events) {
+      batch.append(encoder.encode(event)).append('\n');
+    }
     try {
-      for (ChangeEvent event : events) {
-        writer.write(encoder.encode(event));
-        writer.write('\n');
+      if (outputStream != null) {
+        // Encode the whole batch into a single byte buffer so a single write + flush avoids
+        // mid-line 8 KiB BufferedWriter overflows.
+        byte[] encodedBatch = batch.toString().getBytes(StandardCharsets.UTF_8);
+        outputStream.write(encodedBatch);
+        outputStream.flush();
+      } else {
+        writer.write(batch.toString());
+        writer.flush();
       }
-      writer.flush();
     } catch (IOException ex) {
       throw new IllegalStateException("Failed to append NDJSON sink events", ex);
     }
@@ -73,7 +88,13 @@ public final class NdjsonChangeEventSink implements ChangeEventSink {
 
   @Override
   public void close() throws Exception {
-    if (closeWriter) {
+    if (outputStream != null) {
+      if (closeOutput) {
+        outputStream.close();
+      } else {
+        outputStream.flush();
+      }
+    } else if (closeOutput) {
       writer.close();
     } else {
       writer.flush();

@@ -1,10 +1,13 @@
 package io.github.aandreakis.dblog.controlplane.http;
 
+import io.github.aandreakis.dblog.core.model.ImmutableRowImage;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 final class JsonCodec {
   private JsonCodec() {}
@@ -19,7 +22,6 @@ final class JsonCodec {
     return new Parser(json).parseDocument();
   }
 
-  @SuppressWarnings("unchecked")
   private static void appendValue(StringBuilder builder, Object value) {
     if (value == null) {
       builder.append("null");
@@ -29,18 +31,54 @@ final class JsonCodec {
       appendString(builder, string);
       return;
     }
+    if (value instanceof Double doubleValue) {
+      if (Double.isFinite(doubleValue)) {
+        builder.append(doubleValue);
+      } else {
+        appendString(builder, Double.toString(doubleValue));
+      }
+      return;
+    }
+    if (value instanceof Float floatValue) {
+      if (Float.isFinite(floatValue)) {
+        builder.append(floatValue);
+      } else {
+        appendString(builder, Float.toString(floatValue));
+      }
+      return;
+    }
     if (value instanceof Number || value instanceof Boolean) {
       builder.append(String.valueOf(value));
+      return;
+    }
+    if (value instanceof byte[] bytes) {
+      appendString(builder, "hex:" + HexFormat.of().formatHex(bytes));
+      return;
+    }
+    if (value instanceof ImmutableRowImage rowImage) {
+      builder.append('{');
+      boolean[] first = {true};
+      rowImage.forEach(
+          (column, columnValue) -> {
+            if (!first[0]) {
+              builder.append(',');
+            }
+            appendString(builder, column);
+            builder.append(':');
+            appendValue(builder, columnValue);
+            first[0] = false;
+          });
+      builder.append('}');
       return;
     }
     if (value instanceof Map<?, ?> map) {
       builder.append('{');
       boolean first = true;
-      for (Map.Entry<String, Object> entry : ((Map<String, Object>) map).entrySet()) {
+      for (Map.Entry<?, ?> entry : map.entrySet()) {
         if (!first) {
           builder.append(',');
         }
-        appendString(builder, entry.getKey());
+        appendString(builder, String.valueOf(entry.getKey()));
         builder.append(':');
         appendValue(builder, entry.getValue());
         first = false;
@@ -104,6 +142,8 @@ final class JsonCodec {
      * malformed-body rejection rather than a connection drop.
      */
     private static final int MAX_NESTING_DEPTH = 64;
+    private static final Pattern RFC8259_NUMBER =
+        Pattern.compile("-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?");
 
     private final String json;
     private int index;
@@ -224,20 +264,63 @@ final class JsonCodec {
             case 'r' -> builder.append('\r');
             case 't' -> builder.append('\t');
             case 'u' -> {
-              if (index + 4 > json.length()) {
-                throw new IllegalArgumentException("unterminated unicode escape");
+              char decoded = parseUnicodeEscapeCodeUnit();
+              if (Character.isLowSurrogate(decoded)) {
+                throw new IllegalArgumentException(
+                    "unpaired UTF-16 low surrogate in JSON string");
               }
-              String hex = json.substring(index, index + 4);
-              builder.append((char) Integer.parseInt(hex, 16));
-              index += 4;
+              if (Character.isHighSurrogate(decoded)) {
+                if (index + 6 > json.length()
+                    || json.charAt(index) != '\\'
+                    || json.charAt(index + 1) != 'u') {
+                  throw new IllegalArgumentException(
+                      "unpaired UTF-16 high surrogate in JSON string");
+                }
+                index += 2;
+                char low = parseUnicodeEscapeCodeUnit();
+                if (!Character.isLowSurrogate(low)) {
+                  throw new IllegalArgumentException(
+                      "unpaired UTF-16 high surrogate in JSON string");
+                }
+                builder.append(decoded).append(low);
+              } else {
+                builder.append(decoded);
+              }
             }
             default -> throw new IllegalArgumentException("unsupported escape: \\" + escaped);
           }
+        } else if (ch < 0x20) {
+          throw new IllegalArgumentException(
+              String.format("unescaped control character 0x%02x in JSON string", (int) ch));
+        } else if (Character.isLowSurrogate(ch)) {
+          throw new IllegalArgumentException("unpaired UTF-16 low surrogate in JSON string");
+        } else if (Character.isHighSurrogate(ch)) {
+          if (index >= json.length() || !Character.isLowSurrogate(json.charAt(index))) {
+            throw new IllegalArgumentException("unpaired UTF-16 high surrogate in JSON string");
+          }
+          builder.append(ch).append(json.charAt(index++));
         } else {
           builder.append(ch);
         }
       }
       throw new IllegalArgumentException("unterminated string");
+    }
+
+    private char parseUnicodeEscapeCodeUnit() {
+      if (index + 4 > json.length()) {
+        throw new IllegalArgumentException("unterminated unicode escape");
+      }
+      int codeUnit = 0;
+      for (int offset = 0; offset < 4; offset++) {
+        int digit = asciiHexDigit(json.charAt(index + offset));
+        if (digit < 0) {
+          throw new IllegalArgumentException(
+              "invalid unicode escape: \\u" + json.substring(index, index + 4));
+        }
+        codeUnit = (codeUnit << 4) | digit;
+      }
+      index += 4;
+      return (char) codeUnit;
     }
 
     private Object parseLiteral(String expected, Object value) {
@@ -259,8 +342,16 @@ final class JsonCodec {
         }
       }
       String token = json.substring(start, index);
+      if (!RFC8259_NUMBER.matcher(token).matches()) {
+        throw new IllegalArgumentException("invalid JSON number: " + token);
+      }
       if (token.contains(".") || token.contains("e") || token.contains("E")) {
-        return Double.parseDouble(token);
+        double parsed = Double.parseDouble(token);
+        if (!Double.isFinite(parsed)) {
+          throw new IllegalArgumentException(
+              "JSON number overflows finite double range: " + token);
+        }
+        return parsed;
       }
       return Long.parseLong(token);
     }
@@ -282,6 +373,19 @@ final class JsonCodec {
       while (index < json.length() && Character.isWhitespace(json.charAt(index))) {
         index++;
       }
+    }
+
+    private static int asciiHexDigit(char ch) {
+      if (ch >= '0' && ch <= '9') {
+        return ch - '0';
+      }
+      if (ch >= 'a' && ch <= 'f') {
+        return 10 + (ch - 'a');
+      }
+      if (ch >= 'A' && ch <= 'F') {
+        return 10 + (ch - 'A');
+      }
+      return -1;
     }
   }
 }

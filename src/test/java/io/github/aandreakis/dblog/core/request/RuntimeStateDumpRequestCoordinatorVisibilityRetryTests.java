@@ -282,6 +282,100 @@ class RuntimeStateDumpRequestCoordinatorVisibilityRetryTests {
     }
   }
 
+  @Test
+  void queuedValidRequestsAreNotPromotedToActiveWhileWindowCallsAreDeferred() throws Exception {
+    TableSchema widgets = schema("widgets");
+    TableSchema items = schema("items");
+    DumpRequest activeDeferred =
+        new DumpRequest("req-1-table", DumpScope.TABLE, widgets.tableId(), List.of());
+    DumpRequest queuedTable =
+        new DumpRequest("req-2-table", DumpScope.TABLE, items.tableId(), List.of());
+    DumpRequest queuedPrimaryKeys =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "req-3-pk", DumpScope.PRIMARY_KEYS, items.tableId(), items, List.of("1"));
+    DumpRequest queuedAllTables =
+        new DumpRequest("req-4-all", DumpScope.ALL_TABLES, null, List.of());
+    ScriptedDumpWindowCoordinator windows = new ScriptedDumpWindowCoordinator(List.of(pending()));
+    ScriptedRepairCoordinator repairs = new ScriptedRepairCoordinator(List.of());
+    AtomicLong clock = new AtomicLong(0);
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("no-eager-active"))) {
+      stateStore.dumpRequests().upsert(activeDeferred);
+      stateStore.dumpRequests().upsert(queuedTable);
+      stateStore.dumpRequests().upsert(queuedPrimaryKeys);
+      stateStore.dumpRequests().upsert(queuedAllTables);
+      RuntimeStateDumpRequestCoordinator<TestTransaction> coordinator =
+          coordinator(stateStore, windows, repairs, List.of(widgets, items), clock);
+
+      // Call 1 activates req-1-table and hits visibility pending (deferral 1s).
+      assertThat(coordinator.coordinateNextBatch()).isEmpty();
+      assertThat(state(stateStore, "req-1-table")).isEqualTo(DumpRequestState.ACTIVE);
+
+      // Call 2 while deferred: none of the queued valid requests may be promoted to ACTIVE.
+      clock.set(SECOND / 2);
+      assertThat(coordinator.coordinateNextBatch()).isEmpty();
+      assertThat(windows.calls).isEqualTo(1);
+      assertThat(repairs.calls).isZero();
+      assertThat(state(stateStore, "req-1-table")).isEqualTo(DumpRequestState.ACTIVE);
+      assertThat(stateStore.dumpRequests().loadStatus("req-2-table"))
+          .as("queued TABLE request must stay PENDING while deferred")
+          .isEmpty();
+      assertThat(stateStore.dumpRequests().loadStatus("req-3-pk"))
+          .as("queued PRIMARY_KEYS request must stay PENDING while deferred")
+          .isEmpty();
+      assertThat(stateStore.dumpRequests().loadStatus("req-4-all"))
+          .as("queued ALL_TABLES request must stay PENDING while deferred")
+          .isEmpty();
+    }
+  }
+
+  @Test
+  void visibilityRetryDelayResetsToOneSecondWhenRequestCompletesWithEmptyOutcome()
+      throws Exception {
+    TableSchema widgets = schema("widgets");
+    TableSchema items = schema("items");
+    DumpRequest emptyTable =
+        new DumpRequest("empty-table", DumpScope.TABLE, widgets.tableId(), List.of());
+    DumpRequest nextTable =
+        new DumpRequest("next-table", DumpScope.TABLE, items.tableId(), List.of());
+    // Two visibility refusals double backoff from 1s -> 2s -> 4s, then empty-table completes
+    // via Optional.empty(), which must reset visibilityRetryDelayNanos back to 1s.
+    List<Object> script =
+        List.of(
+            pending(), // t=0, delay 1s -> next delay 2s
+            pending(), // t=1s, delay 2s -> next delay 4s
+            Optional.empty(), // t=3s, empty -> completes empty-table, resets delay to 1s!
+            pending(), // t=3s for next-table -> delay must be 1s (retry at 4s), not 4s!
+            tableBatch(nextTable, items));
+    ScriptedDumpWindowCoordinator windows = new ScriptedDumpWindowCoordinator(script);
+    AtomicLong clock = new AtomicLong(0);
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(tempDir.resolve("empty-reset"))) {
+      stateStore.dumpRequests().upsert(emptyTable);
+      stateStore.dumpRequests().upsert(nextTable);
+      RuntimeStateDumpRequestCoordinator<TestTransaction> coordinator =
+          coordinator(stateStore, windows, new ScriptedRepairCoordinator(List.of()), List.of(widgets, items), clock);
+
+      assertThat(coordinator.coordinateNextBatch()).isEmpty(); // refusal at 0s
+      clock.set(SECOND);
+      assertThat(coordinator.coordinateNextBatch()).isEmpty(); // refusal at 1s (next retry at 3s)
+      clock.set(3 * SECOND);
+      // empty-table completes with Optional.empty(), then next-table hits refusal at 3s
+      assertThat(coordinator.coordinateNextBatch()).isEmpty();
+      assertThat(state(stateStore, "empty-table")).isEqualTo(DumpRequestState.COMPLETED);
+      assertThat(windows.calls).isEqualTo(4);
+
+      // If reset worked, retry is at 4s (not 7s).
+      clock.set(4 * SECOND - 1);
+      assertThat(coordinator.coordinateNextBatch()).isEmpty();
+      assertThat(windows.calls).isEqualTo(4);
+
+      clock.set(4 * SECOND);
+      assertThat(coordinator.coordinateNextBatch()).isPresent();
+      assertThat(windows.calls).isEqualTo(5);
+    }
+  }
+
   private static RuntimeStateDumpRequestCoordinator<TestTransaction> coordinator(
       H2RuntimeStateStore stateStore,
       DumpWindowCoordinator<TestTransaction> windows,
@@ -401,6 +495,9 @@ class RuntimeStateDumpRequestCoordinatorVisibilityRetryTests {
       Object step = script.pollFirst();
       if (step instanceof RuntimeException failure) {
         throw failure;
+      }
+      if (step instanceof Optional<?> opt && opt.isEmpty()) {
+        return Optional.empty();
       }
       @SuppressWarnings("unchecked")
       DumpWindowOutcome<TestTransaction> outcome = (DumpWindowOutcome<TestTransaction>) step;

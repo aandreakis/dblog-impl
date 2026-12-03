@@ -618,6 +618,311 @@ class DefaultTargetedRepairCoordinatorTests {
     assertThat(runtime.acknowledged).isEmpty();
   }
 
+  @Test
+  void repairWaitTimeoutThrowsRetryableCoreRequestExecutionExceptionNotIllegalStateException() {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-timeout-retryable", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "selected")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rto"), new WatermarkToken("hw-rto"));
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of());
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofMillis(20),
+            Duration.ofMillis(2),
+            NoopTap.INSTANCE);
+
+    assertThatThrownBy(() -> coordinator.coordinate(request, schema))
+        .isInstanceOf(CoreRequestExecutionException.class)
+        .hasMessageContaining("Timed out waiting");
+  }
+
+  @Test
+  void repairWaitPollsAtLeastOnceEvenWithSubMicrosecondTimeoutWhenWatermarkIsAlreadyQueued() {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-zero-poll", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "selected")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rzp"), new WatermarkToken("hw-rzp"));
+    TestTransaction ready =
+        new TestTransaction(
+            "tx-ready",
+            new ComparablePosition(1),
+            List.of(watermark(schema.tableId(), "lw-rzp"), watermark(schema.tableId(), "hw-rzp")));
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of(ready));
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofNanos(1),
+            Duration.ofMillis(1),
+            NoopTap.INSTANCE);
+
+    TargetedRepairResult<TestTransaction> result = coordinator.coordinate(request, schema);
+
+    assertThat(result.outcome()).isPresent();
+    assertThat(runtime.reads).isEqualTo(1);
+  }
+
+  @Test
+  void repairWaitExtendsProgressivelyWhileTransactionsArriveAndBoundsMissingHighWatermark() {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-progressive", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("5"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            request.requestId(),
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "5", "name", "selected")),
+            "5",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rprog"), new WatermarkToken("hw-rprog"));
+    TestTransaction tx1 =
+        new TestTransaction(
+            "tx-1", new ComparablePosition(1), List.of(watermark(schema.tableId(), "lw-rprog")));
+    TestTransaction tx2 =
+        new TestTransaction(
+            "tx-2",
+            new ComparablePosition(2),
+            List.of(logInsert(schema.tableId(), "99", "in-window", 2)));
+    TestTransaction tx3 =
+        new TestTransaction(
+            "tx-3", new ComparablePosition(3), List.of(watermark(schema.tableId(), "hw-rprog")));
+
+    long[] nowNanos = {1_000_000_000L};
+    int[] pollsSinceLastTx = {0};
+    Deque<TestTransaction> pending = new ArrayDeque<>(List.of(tx1, tx2, tx3));
+    WatermarkWindowRuntime<TestTransaction> progressiveRuntime =
+        new WatermarkWindowRuntime<>() {
+          @Override
+          public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T value = (T) Optional.of(chunk);
+            return value;
+          }
+
+          @Override
+          public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+              TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T value = (T) Optional.of(chunk);
+            return new WatermarkWindowResult<>(value, window);
+          }
+
+          @Override
+          public Optional<TestTransaction> readPendingTransaction() {
+            pollsSinceLastTx[0]++;
+            if (pollsSinceLastTx[0] < 5) {
+              return Optional.empty();
+            }
+            pollsSinceLastTx[0] = 0;
+            return Optional.ofNullable(pending.pollFirst());
+          }
+
+          @Override
+          public void acknowledge(TestTransaction transaction) {}
+        };
+
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            progressiveRuntime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofMillis(50),
+            Duration.ofMillis(10),
+            NoopTap.INSTANCE,
+            () -> nowNanos[0],
+            sleepNanos -> nowNanos[0] += sleepNanos);
+
+    TargetedRepairResult<TestTransaction> result = coordinator.coordinate(request, schema);
+
+    assertThat(Duration.ofNanos(nowNanos[0] - 1_000_000_000L)).isGreaterThan(Duration.ofMillis(100));
+    TargetedRepairBatch<TestTransaction> batch =
+        (TargetedRepairBatch<TestTransaction>) result.outcome().orElseThrow();
+    assertThat(batch.emittedEvents())
+        .extracting(e -> e.captureOrigin() + ":" + e.primaryKey().get("id"))
+        .containsExactly("LOG:99", "SELECT:5");
+
+    // Now prove bounded overall window wait when HIGH never arrives under endless traffic.
+    long[] stuckClock = {2_000_000_000L};
+    int[] counter = {0};
+    WatermarkWindowRuntime<TestTransaction> stuckRuntime =
+        new WatermarkWindowRuntime<>() {
+          @Override
+          public <T> T executeChunkRead(TableId table, SourceChunkReader reader, ChunkReadWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T value = (T) Optional.of(chunk);
+            return value;
+          }
+
+          @Override
+          public <T> WatermarkWindowResult<T> executeChunkReadInWatermarkWindow(
+              TableId table, SourceChunkReader reader, ChunkReadWithWindowWork<T> work) {
+            @SuppressWarnings("unchecked")
+            T value = (T) Optional.of(chunk);
+            return new WatermarkWindowResult<>(value, window);
+          }
+
+          @Override
+          public Optional<TestTransaction> readPendingTransaction() {
+            int ordinal = ++counter[0];
+            stuckClock[0] += Duration.ofMillis(20).toNanos();
+            if (ordinal == 1) {
+              return Optional.of(tx1);
+            }
+            return Optional.of(
+                new TestTransaction(
+                    "tx-noise-" + ordinal,
+                    new ComparablePosition(ordinal),
+                    List.of(logInsert(schema.tableId(), Integer.toString(100 + ordinal), "n", ordinal))));
+          }
+
+          @Override
+          public void acknowledge(TestTransaction transaction) {}
+        };
+    DefaultTargetedRepairCoordinator<TestTransaction> stuckCoordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            stuckRuntime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofMillis(50),
+            Duration.ofMillis(5),
+            NoopTap.INSTANCE,
+            () -> stuckClock[0],
+            sleepNanos -> stuckClock[0] += sleepNanos);
+
+    assertThatThrownBy(() -> stuckCoordinator.coordinate(request, schema))
+        .isInstanceOf(WindowWaitTimeoutException.class)
+        .hasMessageContaining("maxWindowDuration")
+        .satisfies(
+            ex -> {
+              WindowWaitTimeoutException timeout = (WindowWaitTimeoutException) ex;
+              assertThat(timeout.kind())
+                  .isEqualTo(WindowWaitTimeoutException.TimeoutKind.MAX_WINDOW_DURATION_EXCEEDED);
+              assertThat(timeout.lowWatermarkReceived()).isTrue();
+            });
+    assertThat(counter[0]).isLessThanOrEqualTo(30);
+  }
+
+  @Test
+  void streamingConsumerReceivesPreHighLogTransactionsForRepairAndEmptyDrain() {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "req-repair-stream", DumpScope.PRIMARY_KEYS, schema.tableId(), schema, List.of("1", "2"));
+    Chunk chunk =
+        Chunk.fromMapRows(
+            "req-repair-stream",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(Map.of("id", "1", "name", "a"), Map.of("id", "2", "name", "b")),
+            "2",
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-rs"), new WatermarkToken("hw-rs"));
+    TestTransaction txLw =
+        new TestTransaction("tx-lw", new ComparablePosition(1), List.of(watermark(schema.tableId(), "lw-rs")));
+    TestTransaction txMid =
+        new TestTransaction(
+            "tx-mid",
+            new ComparablePosition(2),
+            List.of(logInsert(schema.tableId(), "1", "fresh-1", 2)));
+    TestTransaction txHw =
+        new TestTransaction("tx-hw", new ComparablePosition(3), List.of(watermark(schema.tableId(), "hw-rs")));
+
+    // Non-empty repair streams pre-HIGH LOG tx and returns only surviving SELECT row at HIGH.
+    FakeRuntime runtime = new FakeRuntime(Optional.of(chunk), window, List.of(txLw, txMid, txHw));
+    DefaultTargetedRepairCoordinator<TestTransaction> coordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            runtime,
+            new FakeChunkReader(chunk),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofMillis(50),
+            Duration.ofMillis(200),
+            Duration.ofMillis(2),
+            NoopTap.INSTANCE);
+
+    List<String> streamedPks = new java.util.ArrayList<>();
+    TargetedRepairResult<TestTransaction> result =
+        coordinator.coordinate(
+            request,
+            schema,
+            (reqId, tableId, tx, events) ->
+                events.forEach(e -> streamedPks.add(String.valueOf(e.primaryKey().get("id")))));
+
+    assertThat(streamedPks).containsExactly("1");
+    assertThat(result.outcome()).isPresent();
+    assertThat(result.outcome().orElseThrow().emittedEvents())
+        .extracting(e -> e.captureOrigin() + ":" + e.primaryKey().get("id"))
+        .containsExactly("SELECT:2");
+
+    // 0-row repair drain streams pre-HIGH LOG tx and returns empty drain batch at HIGH.
+    FakeRuntime emptyRuntime = new FakeRuntime(Optional.empty(), window, List.of(txLw, txMid, txHw));
+    DefaultTargetedRepairCoordinator<TestTransaction> emptyCoordinator =
+        new DefaultTargetedRepairCoordinator<>(
+            "PostgreSQL",
+            "transaction",
+            emptyRuntime,
+            new RecordingChunkReader(Optional.empty()),
+            new WindowReconciler(NoopTap.INSTANCE),
+            Duration.ofMillis(50),
+            Duration.ofMillis(200),
+            Duration.ofMillis(2),
+            NoopTap.INSTANCE);
+
+    List<String> drainStreamedPks = new java.util.ArrayList<>();
+    TargetedRepairResult<TestTransaction> drainResult =
+        emptyCoordinator.coordinate(
+            request,
+            schema,
+            (reqId, tableId, tx, events) ->
+                events.forEach(e -> drainStreamedPks.add(String.valueOf(e.primaryKey().get("id")))));
+
+    assertThat(drainStreamedPks).containsExactly("1");
+    assertThat(drainResult.outcome()).isPresent();
+    assertThat(drainResult.outcome().orElseThrow()).isInstanceOf(TargetedRepairDrainBatch.class);
+    assertThat(drainResult.outcome().orElseThrow().emittedEvents()).isEmpty();
+  }
+
   private static TableSchema schema() {
     return TableSchema.create(
         new TableId("source", "appdb", "widgets"),

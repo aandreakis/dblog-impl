@@ -19,6 +19,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
   private static final Duration MIN_POLL_INTERVAL = Duration.ofMillis(1);
@@ -31,7 +33,10 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
   private final Duration pollInterval;
   private final Duration heartbeatInterval;
   private final AtomicBoolean stopRequested;
+  private final ReentrantLock sleepLock = new ReentrantLock();
+  private final Condition stopSignal = sleepLock.newCondition();
   private final Tap tap;
+  private final java.util.function.LongSupplier nanoClock;
 
   public RuntimeStreamingPump(SourceRuntime<TX> runtime, ChangeEventSink sink, Tap tap) {
     this(
@@ -71,6 +76,16 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
       CheckpointFlushPolicy checkpointFlushPolicy,
       RuntimeLoopObserver<TX> observer,
       Tap tap) {
+    this(runtime, sink, checkpointFlushPolicy, observer, Duration.ofSeconds(5), tap);
+  }
+
+  public RuntimeStreamingPump(
+      SourceRuntime<TX> runtime,
+      ChangeEventSink sink,
+      CheckpointFlushPolicy checkpointFlushPolicy,
+      RuntimeLoopObserver<TX> observer,
+      Duration heartbeatInterval,
+      Tap tap) {
     this(
         runtime,
         sink,
@@ -81,7 +96,7 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
             tap),
         observer,
         Duration.ofMillis(32),
-        Duration.ofSeconds(5),
+        requirePositive(heartbeatInterval, "heartbeatInterval"),
         new AtomicBoolean(false),
         tap);
   }
@@ -95,6 +110,28 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
       Duration heartbeatInterval,
       AtomicBoolean stopRequested,
       Tap tap) {
+    this(
+        runtime,
+        sink,
+        checkpointDispatcher,
+        observer,
+        pollInterval,
+        heartbeatInterval,
+        stopRequested,
+        tap,
+        System::nanoTime);
+  }
+
+  RuntimeStreamingPump(
+      SourceRuntime<TX> runtime,
+      ChangeEventSink sink,
+      BufferedCheckpointDispatcher<TX> checkpointDispatcher,
+      RuntimeLoopObserver<TX> observer,
+      Duration pollInterval,
+      Duration heartbeatInterval,
+      AtomicBoolean stopRequested,
+      Tap tap,
+      java.util.function.LongSupplier nanoClock) {
     this.runtime = Objects.requireNonNull(runtime, "runtime");
     this.sink = Objects.requireNonNull(sink, "sink");
     this.checkpointDispatcher = Objects.requireNonNull(checkpointDispatcher, "checkpointDispatcher");
@@ -103,6 +140,7 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
     this.heartbeatInterval = requirePositive(heartbeatInterval, "heartbeatInterval");
     this.stopRequested = Objects.requireNonNull(stopRequested, "stopRequested");
     this.tap = Objects.requireNonNull(tap, "tap");
+    this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
   }
 
   public SourceRuntime<TX> runtime() {
@@ -115,6 +153,10 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
 
   public Tap tap() {
     return tap;
+  }
+
+  public Duration heartbeatInterval() {
+    return heartbeatInterval;
   }
 
   /**
@@ -143,17 +185,23 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
 
   private int drain(String stageLabel, Duration idleTimeout, boolean bounded, long maxNanos)
       throws SQLException {
-    long startedAt = System.nanoTime();
-    long idleDeadline = startedAt + idleTimeout.toNanos();
+    long startedAt = nanoClock.getAsLong();
+    long idleTimeoutNanos = idleTimeout.toNanos();
+    long idleDeadline = startedAt + idleTimeoutNanos;
     int drained = 0;
     Duration currentPollInterval = initialPollInterval();
-    while (!stopRequested.get()
-        && System.nanoTime() < idleDeadline
-        && (!bounded || System.nanoTime() - startedAt < maxNanos)) {
+    while (!stopRequested.get() && !Thread.currentThread().isInterrupted()) {
+      long now = nanoClock.getAsLong();
+      if (now - idleDeadline >= 0L) {
+        break;
+      }
+      if (bounded && now - startedAt >= maxNanos) {
+        break;
+      }
       emitHeartbeatIfDue(Instant.now());
       if (drainOneTransaction(stageLabel)) {
         drained++;
-        idleDeadline = System.nanoTime() + idleTimeout.toNanos();
+        idleDeadline = nanoClock.getAsLong() + idleTimeoutNanos;
         currentPollInterval = initialPollInterval();
         continue;
       }
@@ -161,12 +209,33 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
       sleepPollInterval(currentPollInterval);
       currentPollInterval = nextPollInterval(currentPollInterval);
     }
-    forceFlush(stageLabel, "stage-end");
+    boolean interrupted = Thread.interrupted();
+    boolean stopping = stopRequested.get() || interrupted;
+    try {
+      forceFlush(stageLabel, stopping ? "shutdown" : "stage-end");
+      if (stopping) {
+        tap.onShutdownFlush();
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
     return drained;
   }
 
   public void requestStop() {
-    stopRequested.set(true);
+    sleepLock.lock();
+    try {
+      stopRequested.set(true);
+      stopSignal.signalAll();
+    } finally {
+      sleepLock.unlock();
+    }
+  }
+
+  boolean isStopRequested() {
+    return stopRequested.get();
   }
 
   void emitHeartbeatIfDue(Instant loopNow) throws SQLException {
@@ -186,6 +255,14 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
 
   void appendThroughEventSink(
       String stageLabel, Instant sourceCommitTimestamp, List<ChangeEvent> events) {
+    appendThroughEventSink(stageLabel, sourceCommitTimestamp, events, true);
+  }
+
+  void appendThroughEventSink(
+      String stageLabel,
+      Instant sourceCommitTimestamp,
+      List<ChangeEvent> events,
+      boolean emitCdcBatchToTap) {
     Objects.requireNonNull(stageLabel, "stageLabel");
     List<ChangeEvent> emittedEvents = Objects.requireNonNull(events, "events");
     observer.onEventSinkAppendStarted(stageLabel, sourceCommitTimestamp, emittedEvents.size());
@@ -195,9 +272,12 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
     // that dominated the timing hot path at high throughput.
     long startedAtNanos = System.nanoTime();
     tap.onSinkBatchStart();
-    tap.onCdcBatch(emittedEvents);
+    if (emitCdcBatchToTap) {
+      tap.onCdcBatch(emittedEvents);
+    }
     try {
       List<ChangeEvent> sinkEvents = filterControlEvents(emittedEvents);
+      String lastSourcePosition = null;
       if (!sinkEvents.isEmpty()) {
         if (sink instanceof ContextualChangeEventSink contextualSink) {
           contextualSink.appendEvents(
@@ -205,12 +285,14 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
         } else {
           sink.appendEvents(sinkEvents);
         }
+        lastSourcePosition = lastSourcePosition(sinkEvents);
       }
       observer.onEventSinkAppendSucceeded(
           stageLabel,
           sourceCommitTimestamp,
-          emittedEvents.size(),
-          System.nanoTime() - startedAtNanos);
+          sinkEvents.size(),
+          System.nanoTime() - startedAtNanos,
+          lastSourcePosition);
       tap.onSinkBatchCommit();
     } catch (RuntimeException | Error failure) {
       tap.onError(
@@ -240,11 +322,20 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
   }
 
   void sleepPollInterval(Duration interval) {
+    long remainingNanos = Objects.requireNonNull(interval, "interval").toNanos();
+    if (remainingNanos <= 0L) {
+      return;
+    }
+    sleepLock.lock();
     try {
-      Thread.sleep(Objects.requireNonNull(interval, "interval").toMillis());
+      while (!stopRequested.get() && remainingNanos > 0L) {
+        remainingNanos = stopSignal.awaitNanos(remainingNanos);
+      }
     } catch (InterruptedException ex) {
       stopRequested.set(true);
       Thread.currentThread().interrupt();
+    } finally {
+      sleepLock.unlock();
     }
   }
 
@@ -312,6 +403,16 @@ public final class RuntimeStreamingPump<TX extends SourceTransaction<?>> {
   private static boolean isControlEvent(ChangeEvent event) {
     return event.operationType() == OperationType.WATERMARK
         || event.operationType() == OperationType.HEARTBEAT;
+  }
+
+  private static String lastSourcePosition(List<ChangeEvent> events) {
+    for (int index = events.size() - 1; index >= 0; index--) {
+      ChangeEvent event = events.get(index);
+      if (event.sourcePosition() != null) {
+        return event.sourcePosition().displayValue();
+      }
+    }
+    return null;
   }
 
   private static Duration requirePositive(Duration value, String name) {

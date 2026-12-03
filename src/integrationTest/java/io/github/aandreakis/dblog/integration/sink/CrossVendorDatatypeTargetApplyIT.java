@@ -19,12 +19,12 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.TimeZone;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -199,6 +199,361 @@ class CrossVendorDatatypeTargetApplyIT {
         assertThat(resultSet.next()).isFalse();
       }
     }
+  }
+
+  @Test
+  void deletesPostgresEnumPrimaryKeyRowUsingExplicitEnumCast() throws Exception {
+    assumeDockerIsAvailable();
+    TableId tableId = new TableId("appdb", "public", "enum_pk_target");
+
+    try (PostgreSQLContainer postgres = SharedJdbcTargetContainers.postgres()) {
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement()) {
+        statement.execute("CREATE TYPE public.target_status AS ENUM ('active', 'pending', 'closed')");
+        statement.execute(
+            "CREATE TABLE public.enum_pk_target ("
+                + "status public.target_status PRIMARY KEY, "
+                + "label TEXT NOT NULL)");
+      }
+
+      try (JdbcApplyChangeEventSink sink =
+          JdbcApplyChangeEventSink.forTarget(
+              JdbcApplyTargetDialect.POSTGRES,
+              postgres.getJdbcUrl(),
+              postgres.getUsername(),
+              postgres.getPassword(),
+              4)) {
+        sink.appendEvents(
+            List.of(
+                enumRowEvent(tableId, OperationType.INSERT, "active", "row-active", "tx-enum-1"),
+                enumRowEvent(tableId, OperationType.INSERT, "pending", "row-pending", "tx-enum-2"),
+                enumRowEvent(tableId, OperationType.DELETE, "active", "row-active", "tx-enum-3")));
+      }
+
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement();
+          ResultSet resultSet =
+              statement.executeQuery(
+                  "SELECT status::text AS status, label FROM public.enum_pk_target ORDER BY status")) {
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getString("status")).isEqualTo("pending");
+        assertThat(resultSet.getString("label")).isEqualTo("row-pending");
+        assertThat(resultSet.next()).isFalse();
+      }
+    }
+  }
+
+  @Test
+  void preservesBit16BigEndianFixedWidthBinaryFidelityAcrossPostgresAndMySqlTargets()
+      throws Exception {
+    assumeDockerIsAvailable();
+    byte[] bit512 = new byte[] {0x02, 0x00};
+    byte[] bitOne = new byte[] {0x00, 0x01};
+    byte[] bitZero = new byte[] {0x00, 0x00};
+
+    TableId pgTable = new TableId("appdb", "public", "bit16_target");
+    try (PostgreSQLContainer postgres = SharedJdbcTargetContainers.postgres()) {
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE public.bit16_target ("
+                + "id BIGINT PRIMARY KEY, "
+                + "mask BYTEA NOT NULL)");
+      }
+
+      try (JdbcApplyChangeEventSink sink =
+          JdbcApplyChangeEventSink.forTarget(
+              JdbcApplyTargetDialect.POSTGRES,
+              postgres.getJdbcUrl(),
+              postgres.getUsername(),
+              postgres.getPassword(),
+              4)) {
+        sink.appendEvents(
+            List.of(
+                binaryRowEvent(pgTable, 1L, bit512, "tx-pg-bit-1"),
+                binaryRowEvent(pgTable, 2L, bitOne, "tx-pg-bit-2"),
+                binaryRowEvent(pgTable, 3L, bitZero, "tx-pg-bit-3")));
+      }
+
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement();
+          ResultSet resultSet =
+              statement.executeQuery("SELECT id, mask FROM public.bit16_target ORDER BY id")) {
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBytes("mask")).containsExactly(bit512);
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBytes("mask")).containsExactly(bitOne);
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBytes("mask")).containsExactly(bitZero);
+        assertThat(resultSet.next()).isFalse();
+      }
+    }
+
+    TableId mysqlTable = new TableId("appdb", "appdb", "bit16_target");
+    try (MySQLContainer mysql = SharedJdbcTargetContainers.mysql()) {
+      try (Connection connection =
+              DriverManager.getConnection(
+                  mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+          Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE appdb.bit16_target ("
+                + "id BIGINT PRIMARY KEY, "
+                + "mask BIT(16) NOT NULL)");
+      }
+
+      try (JdbcApplyChangeEventSink sink =
+          JdbcApplyChangeEventSink.forTarget(
+              JdbcApplyTargetDialect.MYSQL,
+              mysql.getJdbcUrl(),
+              mysql.getUsername(),
+              mysql.getPassword(),
+              4)) {
+        sink.appendEvents(
+            List.of(
+                binaryRowEvent(mysqlTable, 1L, bit512, "tx-my-bit-1"),
+                binaryRowEvent(mysqlTable, 2L, bitOne, "tx-my-bit-2"),
+                binaryRowEvent(mysqlTable, 3L, bitZero, "tx-my-bit-3")));
+      }
+
+      try (Connection connection =
+              DriverManager.getConnection(
+                  mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+          Statement statement = connection.createStatement();
+          ResultSet resultSet =
+              statement.executeQuery("SELECT id, mask FROM appdb.bit16_target ORDER BY id")) {
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBytes("mask")).containsExactly(bit512);
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBytes("mask")).containsExactly(bitOne);
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBytes("mask")).containsExactly(bitZero);
+        assertThat(resultSet.next()).isFalse();
+      }
+    }
+  }
+
+  @Test
+  void dedupesScaleEquivalentBigDecimalPrimaryKeysInSinglePostgresBatch() throws Exception {
+    assumeDockerIsAvailable();
+    TableId tableId = new TableId("appdb", "public", "numeric_pk_target");
+
+    try (PostgreSQLContainer postgres = SharedJdbcTargetContainers.postgres()) {
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement()) {
+        statement.execute(
+            "CREATE TABLE public.numeric_pk_target ("
+                + "amount_key NUMERIC(12, 4) PRIMARY KEY, "
+                + "label TEXT NOT NULL)");
+      }
+
+      try (JdbcApplyChangeEventSink sink =
+          JdbcApplyChangeEventSink.forTarget(
+              JdbcApplyTargetDialect.POSTGRES,
+              postgres.getJdbcUrl(),
+              postgres.getUsername(),
+              postgres.getPassword(),
+              10)) {
+        sink.appendEvents(
+            List.of(
+                numericPkEvent(tableId, new BigDecimal("1.0"), "first", "tx-num-1"),
+                numericPkEvent(tableId, new BigDecimal("1.00"), "second", "tx-num-2"),
+                numericPkEvent(
+                    tableId, new BigDecimal("1.000"), "final-scale-winner", "tx-num-3")));
+      }
+
+      try (Connection connection =
+              DriverManager.getConnection(
+                  postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+          Statement statement = connection.createStatement();
+          ResultSet resultSet =
+              statement.executeQuery(
+                  "SELECT amount_key, label FROM public.numeric_pk_target ORDER BY amount_key")) {
+        assertThat(resultSet.next()).isTrue();
+        assertThat(resultSet.getBigDecimal("amount_key")).isEqualByComparingTo("1.0000");
+        assertThat(resultSet.getString("label")).isEqualTo("final-scale-winner");
+        assertThat(resultSet.next()).isFalse();
+      }
+    }
+  }
+
+  @Test
+  void roundTripsNonUtcDatetimeAndTimestampAcrossPostgresAndMySqlTargets() throws Exception {
+    assumeDockerIsAvailable();
+    TimeZone previousDefault = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("Europe/Berlin"));
+    try {
+      // 2026-03-29T02:30:00.123456 falls inside the Europe/Berlin spring-forward DST gap.
+      LocalDateTime dstGapWallClock = LocalDateTime.parse("2026-03-29T02:30:00.123456");
+      Instant summerInstant = Instant.parse("2026-06-15T10:15:30.123456Z");
+
+      TableId pgTable = new TableId("appdb", "public", "temporal_roundtrip");
+      try (PostgreSQLContainer postgres = SharedJdbcTargetContainers.postgres()) {
+        try (Connection connection =
+                DriverManager.getConnection(
+                    postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "CREATE TABLE public.temporal_roundtrip ("
+                  + "id BIGINT PRIMARY KEY, "
+                  + "wall_clock TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL, "
+                  + "event_instant TIMESTAMPTZ(6) NOT NULL)");
+        }
+
+        try (JdbcApplyChangeEventSink sink =
+            JdbcApplyChangeEventSink.forTarget(
+                JdbcApplyTargetDialect.POSTGRES,
+                postgres.getJdbcUrl(),
+                postgres.getUsername(),
+                postgres.getPassword(),
+                4)) {
+          sink.appendEvents(
+              List.of(temporalRowEvent(pgTable, 1L, dstGapWallClock, summerInstant, "tx-pg-tz")));
+        }
+
+        try (Connection connection =
+                DriverManager.getConnection(
+                    postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+            Statement statement = connection.createStatement();
+            ResultSet resultSet =
+                statement.executeQuery(
+                    "SELECT wall_clock, event_instant FROM public.temporal_roundtrip WHERE id = 1")) {
+          assertThat(resultSet.next()).isTrue();
+          assertThat(resultSet.getObject("wall_clock", LocalDateTime.class))
+              .isEqualTo(dstGapWallClock);
+          assertThat(resultSet.getObject("event_instant", OffsetDateTime.class).toInstant())
+              .isEqualTo(summerInstant);
+          assertThat(resultSet.next()).isFalse();
+        }
+      }
+
+      TableId mysqlTable = new TableId("appdb", "appdb", "temporal_roundtrip");
+      try (MySQLContainer mysql = SharedJdbcTargetContainers.mysql()) {
+        try (Connection connection =
+                DriverManager.getConnection(
+                    mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "CREATE TABLE appdb.temporal_roundtrip ("
+                  + "id BIGINT PRIMARY KEY, "
+                  + "wall_clock DATETIME(6) NOT NULL, "
+                  + "event_instant TIMESTAMP(6) NOT NULL)");
+        }
+
+        try (JdbcApplyChangeEventSink sink =
+            JdbcApplyChangeEventSink.forTarget(
+                JdbcApplyTargetDialect.MYSQL,
+                mysql.getJdbcUrl(),
+                mysql.getUsername(),
+                mysql.getPassword(),
+                4)) {
+          sink.appendEvents(
+              List.of(
+                  temporalRowEvent(mysqlTable, 1L, dstGapWallClock, summerInstant, "tx-my-tz")));
+        }
+
+        try (Connection connection =
+                DriverManager.getConnection(
+                    mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
+            Statement statement = connection.createStatement();
+            ResultSet resultSet =
+                statement.executeQuery(
+                    "SELECT wall_clock, event_instant FROM appdb.temporal_roundtrip WHERE id = 1")) {
+          assertThat(resultSet.next()).isTrue();
+          assertThat(resultSet.getObject("wall_clock", LocalDateTime.class))
+              .isEqualTo(dstGapWallClock);
+          assertThat(resultSet.getTimestamp("event_instant").toInstant()).isEqualTo(summerInstant);
+          assertThat(resultSet.next()).isFalse();
+        }
+      }
+    } finally {
+      TimeZone.setDefault(previousDefault);
+    }
+  }
+
+  private static ChangeEvent enumRowEvent(
+      TableId tableId, OperationType op, String status, String label, String txId) {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("status", status);
+    LinkedHashMap<String, Object> row = new LinkedHashMap<>();
+    row.put("status", status);
+    row.put("label", label);
+    return ChangeEventTestFixtures.fromRowMaps(
+        tableId,
+        op,
+        CaptureOrigin.LOG,
+        primaryKey,
+        op == OperationType.DELETE ? row : null,
+        op == OperationType.DELETE ? null : row,
+        new OpaqueSourcePosition("enum:" + txId),
+        txId,
+        null);
+  }
+
+  private static ChangeEvent binaryRowEvent(TableId tableId, long id, byte[] mask, String txId) {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("id", id);
+    LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+    afterRow.put("id", id);
+    afterRow.put("mask", mask);
+    return ChangeEventTestFixtures.fromRowMaps(
+        tableId,
+        OperationType.INSERT,
+        CaptureOrigin.LOG,
+        primaryKey,
+        null,
+        afterRow,
+        new OpaqueSourcePosition("bit:" + txId),
+        txId,
+        null);
+  }
+
+  private static ChangeEvent numericPkEvent(
+      TableId tableId, BigDecimal amountKey, String label, String txId) {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("amount_key", amountKey);
+    LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+    afterRow.put("amount_key", amountKey);
+    afterRow.put("label", label);
+    return ChangeEventTestFixtures.fromRowMaps(
+        tableId,
+        OperationType.INSERT,
+        CaptureOrigin.LOG,
+        primaryKey,
+        null,
+        afterRow,
+        new OpaqueSourcePosition("num:" + txId),
+        txId,
+        null);
+  }
+
+  private static ChangeEvent temporalRowEvent(
+      TableId tableId, long id, LocalDateTime wallClock, Instant eventInstant, String txId) {
+    LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();
+    primaryKey.put("id", id);
+    LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
+    afterRow.put("id", id);
+    afterRow.put("wall_clock", wallClock);
+    afterRow.put("event_instant", eventInstant);
+    return ChangeEventTestFixtures.fromRowMaps(
+        tableId,
+        OperationType.INSERT,
+        CaptureOrigin.LOG,
+        primaryKey,
+        null,
+        afterRow,
+        new OpaqueSourcePosition("temporal:" + txId),
+        txId,
+        null);
   }
 
   private static ChangeEvent mysqlShapedInsert(TableId tableId, long id) {

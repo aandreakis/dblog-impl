@@ -20,7 +20,17 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "preview"
 REPO_NAME = "dblog-impl"
 
-SKIP_DIR_PARTS = {"build", "node_modules", "preview", ".git", ".gradle", ".github", ".claude"}
+SKIP_DIR_PARTS = {
+    "build",
+    "node_modules",
+    "preview",
+    ".git",
+    ".gradle",
+    ".github",
+    ".claude",
+    "target",
+    "bin",
+}
 
 
 def should_skip(rel: pathlib.Path) -> bool:
@@ -290,14 +300,104 @@ MD_SCRIPTS = r"""
   renderer.code = function(code, lang) {
     if (lang && window.hljs && hljs.getLanguage(lang)) {
       try {
-        return '<pre><code class="hljs language-' + lang + '">' +
+        const safeLang = String(lang).replace(/[^a-zA-Z0-9_-]/g, '');
+        return '<pre><code class="hljs language-' + safeLang + '">' +
                hljs.highlight(code, { language: lang, ignoreIllegals: true }).value +
                '</code></pre>';
       } catch (e) {}
     }
     return origCode(code, lang);
   };
-  document.getElementById('md-content').innerHTML = marked.parse(src, { renderer });
+
+  const BLOCKED_TAGS = new Set([
+    'script', 'iframe', 'object', 'embed', 'style', 'link', 'meta', 'base',
+    'form', 'textarea', 'select', 'button', 'svg', 'math', 'template',
+    'noscript', 'applet', 'frame', 'frameset'
+  ]);
+  const ALLOWED_TAGS = new Set([
+    'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'cite', 'code', 'col',
+    'colgroup', 'dd', 'del', 'details', 'div', 'dl', 'dt', 'em', 'figcaption',
+    'figure', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'input',
+    'ins', 'kbd', 'li', 'mark', 'ol', 'p', 'picture', 'pre', 'q', 's', 'samp',
+    'small', 'source', 'span', 'strong', 'sub', 'summary', 'sup', 'table',
+    'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr', 'u', 'ul', 'var'
+  ]);
+  const URL_ATTRS = new Set(['href', 'src', 'action', 'poster', 'cite', 'data']);
+  const BLOCKED_ATTRS = new Set(['style', 'srcdoc', 'formaction', 'xlink:href', 'xmlns']);
+  const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+  function isSafeUrl(raw) {
+    const cleaned = String(raw || '').replace(/[\u0000-\u0020\u007f]+/g, '');
+    if (!cleaned) {
+      return true;
+    }
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(cleaned);
+    if (!schemeMatch) {
+      return true;
+    }
+    return SAFE_URL_PROTOCOLS.has(schemeMatch[1].toLowerCase() + ':');
+  }
+
+  function isSafeSrcset(raw) {
+    const entries = String(raw || '').split(',');
+    for (const entry of entries) {
+      const candidate = entry.trim().split(/\s+/)[0];
+      if (candidate && !isSafeUrl(candidate)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sanitizeNode(node) {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.COMMENT_NODE) {
+        child.remove();
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) {
+        continue;
+      }
+      const tag = child.tagName.toLowerCase();
+      if (BLOCKED_TAGS.has(tag) || !ALLOWED_TAGS.has(tag)) {
+        child.remove();
+        continue;
+      }
+      if (tag === 'input') {
+        const inputType = (child.getAttribute('type') || '').toLowerCase();
+        if (inputType !== 'checkbox') {
+          child.remove();
+          continue;
+        }
+        child.setAttribute('disabled', '');
+      }
+      for (const attr of Array.from(child.attributes)) {
+        const name = attr.name.toLowerCase();
+        const value = attr.value;
+        if (name.startsWith('on') || BLOCKED_ATTRS.has(name)) {
+          child.removeAttribute(attr.name);
+        } else if (URL_ATTRS.has(name) && !isSafeUrl(value)) {
+          child.removeAttribute(attr.name);
+        } else if (name === 'srcset' && !isSafeSrcset(value)) {
+          child.removeAttribute(attr.name);
+        }
+      }
+      sanitizeNode(child);
+    }
+  }
+
+  function sanitizeHtml(rawHtml) {
+    const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    sanitizeNode(doc.body);
+    const fragment = document.createDocumentFragment();
+    while (doc.body.firstChild) {
+      fragment.appendChild(document.adoptNode(doc.body.firstChild));
+    }
+    return fragment;
+  }
+
+  const mdContent = document.getElementById('md-content');
+  mdContent.replaceChildren(sanitizeHtml(marked.parse(src, { renderer })));
   // Auto-add id anchors for headings so ToC-style in-doc links keep working.
   document.querySelectorAll('#md-content h1, #md-content h2, #md-content h3, #md-content h4, #md-content h5, #md-content h6').forEach(h => {
     if (!h.id) {
@@ -310,15 +410,24 @@ MD_SCRIPTS = r"""
 """
 
 
+_TEMPLATE_TOKEN_RE = re.compile(
+    r"__(?:TITLE|REPO|ROOT_PREFIX|BREADCRUMBS|FILENAME|META|CONTENT|SRC|SCRIPTS)__"
+)
+
+
+def _render_template(values: dict[str, str]) -> str:
+    return _TEMPLATE_TOKEN_RE.sub(lambda match: values[match.group(0)], PAGE_TEMPLATE)
+
+
 def root_prefix_for(rel_html: pathlib.Path) -> str:
     depth = len(rel_html.parts) - 1
     return "../" * depth
 
 
 def escape_for_script(md: str) -> str:
-    # The markdown is embedded in <script type="text/markdown">…</script>.
-    # Only a literal closing tag can break out; neutralise it.
-    return md.replace("</script>", "<\\/script>")
+    # The markdown is embedded in <script type="text/markdown">...</script>.
+    # Neutralize any case variant of the closing script tag.
+    return re.sub(r"</script", "<\\/script", md, flags=re.IGNORECASE)
 
 
 def render_markdown_page(rel_md: pathlib.Path, all_md: set[str]) -> None:
@@ -335,17 +444,18 @@ def render_markdown_page(rel_md: pathlib.Path, all_md: set[str]) -> None:
         f'<script type="text/markdown" id="md-source">{escape_for_script(md)}</script>'
     )
 
-    html_page = (
-        PAGE_TEMPLATE
-        .replace("__TITLE__", htmllib.escape(rel_md.name))
-        .replace("__REPO__", htmllib.escape(REPO_NAME))
-        .replace("__ROOT_PREFIX__", root_prefix)
-        .replace("__BREADCRUMBS__", breadcrumb_html(rel_md, root_prefix))
-        .replace("__FILENAME__", htmllib.escape(rel_md.as_posix()))
-        .replace("__META__", f"{len(md):,} chars · Markdown")
-        .replace("__CONTENT__", content_block)
-        .replace("__SRC__", htmllib.escape(rel_md.as_posix()))
-        .replace("__SCRIPTS__", MD_SCRIPTS)
+    html_page = _render_template(
+        {
+            "__TITLE__": htmllib.escape(rel_md.name),
+            "__REPO__": htmllib.escape(REPO_NAME),
+            "__ROOT_PREFIX__": root_prefix,
+            "__BREADCRUMBS__": breadcrumb_html(rel_md, root_prefix),
+            "__FILENAME__": htmllib.escape(rel_md.as_posix()),
+            "__META__": f"{len(md):,} chars · Markdown",
+            "__SRC__": htmllib.escape(rel_md.as_posix()),
+            "__SCRIPTS__": MD_SCRIPTS,
+            "__CONTENT__": content_block,
+        }
     )
     out_path.write_text(html_page, encoding="utf-8")
 
@@ -367,23 +477,24 @@ def render_text_page(rel_txt: pathlib.Path) -> None:
 
     content_block = f'<pre class="plain-text">{htmllib.escape(body)}</pre>'
 
-    html_page = (
-        PAGE_TEMPLATE
-        .replace("__TITLE__", htmllib.escape(rel_txt.name))
-        .replace("__REPO__", htmllib.escape(REPO_NAME))
-        .replace("__ROOT_PREFIX__", root_prefix)
-        .replace("__BREADCRUMBS__", breadcrumb_html(rel_txt, root_prefix))
-        .replace("__FILENAME__", htmllib.escape(rel_txt.as_posix()))
-        .replace("__META__", f"{len(body):,} chars · plain text")
-        .replace("__CONTENT__", content_block)
-        .replace("__SRC__", htmllib.escape(rel_txt.as_posix()))
-        .replace("__SCRIPTS__", "")
+    html_page = _render_template(
+        {
+            "__TITLE__": htmllib.escape(rel_txt.name),
+            "__REPO__": htmllib.escape(REPO_NAME),
+            "__ROOT_PREFIX__": root_prefix,
+            "__BREADCRUMBS__": breadcrumb_html(rel_txt, root_prefix),
+            "__FILENAME__": htmllib.escape(rel_txt.as_posix()),
+            "__META__": f"{len(body):,} chars · plain text",
+            "__SRC__": htmllib.escape(rel_txt.as_posix()),
+            "__SCRIPTS__": "",
+            "__CONTENT__": content_block,
+        }
     )
     out_path.write_text(html_page, encoding="utf-8")
 
 
 def render_landing_index(all_md: list[pathlib.Path]) -> None:
-    # The root README is already written as index.html; but we also produce a
+    # The root README is already written as index.html. We also produce a
     # docs-landing sidebar page listing every rendered document.
     items = []
     buckets: dict[str, list[pathlib.Path]] = {}
@@ -403,17 +514,18 @@ def render_landing_index(all_md: list[pathlib.Path]) -> None:
             items.append(f'<li><a href="{rel.as_posix()}.html">{htmllib.escape(rel.as_posix())}</a></li>')
     items.append("</ul></article>")
 
-    html_page = (
-        PAGE_TEMPLATE
-        .replace("__TITLE__", "Document index")
-        .replace("__REPO__", htmllib.escape(REPO_NAME))
-        .replace("__ROOT_PREFIX__", "")
-        .replace("__BREADCRUMBS__", f'<a href="index.html">{REPO_NAME}</a> / <span>all-docs</span>')
-        .replace("__FILENAME__", "all-docs.html")
-        .replace("__META__", f"{len(all_md)} markdown files · index")
-        .replace("__CONTENT__", "".join(items))
-        .replace("__SRC__", "generated")
-        .replace("__SCRIPTS__", "")
+    html_page = _render_template(
+        {
+            "__TITLE__": "Document index",
+            "__REPO__": htmllib.escape(REPO_NAME),
+            "__ROOT_PREFIX__": "",
+            "__BREADCRUMBS__": f'<a href="index.html">{REPO_NAME}</a> / <span>all-docs</span>',
+            "__FILENAME__": "all-docs.html",
+            "__META__": f"{len(all_md)} markdown files · index",
+            "__SRC__": "generated",
+            "__SCRIPTS__": "",
+            "__CONTENT__": "".join(items),
+        }
     )
     (OUT / "all-docs.html").write_text(html_page, encoding="utf-8")
 

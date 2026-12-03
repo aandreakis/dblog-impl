@@ -51,6 +51,9 @@ class DbLogPropertiesBindingTests {
                     Map.entry("dblog.control-plane.executor-queue-capacity", "48"),
                     Map.entry("dblog.control-plane.max-request-body-bytes", "32768"),
                     Map.entry("dblog.runtime.state-path", "/tmp/runtime-state"),
+                    Map.entry("dblog.runtime.transaction-wait-timeout", "45s"),
+                    Map.entry("dblog.runtime.max-window-duration", "8m"),
+                    Map.entry("dblog.runtime.max-consecutive-window-timeouts", "7"),
                     Map.entry("dblog.source.adapter", "postgres"),
                     Map.entry("dblog.source.id", "source-1"),
                     Map.entry("dblog.source.tables[0]", "public.widgets"),
@@ -157,6 +160,11 @@ class DbLogPropertiesBindingTests {
               assertThat(properties.getControlPlane().getExecutorQueueCapacity()).isEqualTo(48);
               assertThat(properties.getControlPlane().getMaxRequestBodyBytes()).isEqualTo(32768);
               assertThat(properties.getRuntime().getStatePath()).isEqualTo(Path.of("/tmp/runtime-state"));
+              assertThat(properties.getRuntime().getTransactionWaitTimeout())
+                  .isEqualTo(Duration.ofSeconds(45));
+              assertThat(properties.getRuntime().getMaxWindowDuration())
+                  .isEqualTo(Duration.ofMinutes(8));
+              assertThat(properties.getRuntime().getMaxConsecutiveWindowTimeouts()).isEqualTo(7);
               assertThat(properties.getSource().getAdapter()).isEqualTo("postgres");
               assertThat(properties.getSource().getId()).isEqualTo("source-1");
               assertThat(properties.getSource().getTables())

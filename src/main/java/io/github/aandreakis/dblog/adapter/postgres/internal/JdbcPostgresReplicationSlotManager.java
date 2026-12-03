@@ -5,6 +5,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -92,7 +93,8 @@ public final class JdbcPostgresReplicationSlotManager implements PostgresReplica
   private static void validateSlotState(
       PostgresReplicationSlotState state,
       PostgresReplicationSlotConfig config,
-      PostgresServerVersion serverVersion) {
+      PostgresServerVersion serverVersion)
+      throws SQLException {
     if (!state.isLogical()) {
       throw new IllegalStateException(
           "PostgreSQL slot must be logical, but was " + state.slotType() + ": " + state.slotName());
@@ -134,9 +136,10 @@ public final class JdbcPostgresReplicationSlotManager implements PostgresReplica
               + state.invalidationReason());
     }
     if (state.active()) {
-      throw new IllegalStateException(
-          "PostgreSQL logical slot is already active and cannot be reused safely right now: "
-              + state.slotName());
+      throw new SQLTransientConnectionException(
+          "PostgreSQL logical slot is already active and temporarily unavailable: "
+              + state.slotName(),
+          "55006");
     }
   }
 

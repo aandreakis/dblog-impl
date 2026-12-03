@@ -90,282 +90,269 @@ pub fn chunk42_scenario_with(schema: &Chunk42Schema) -> Vec<TapEvent> {
     let main_table = schema.main_table;
     let other_table = schema.other_table;
     let pk = schema.pk_fn;
-    let mut out: Vec<TapEvent> = Vec::new();
-
-    // Request lifecycle: ACTIVE. (DBLog emits only ACTIVE/COMPLETED/FAILED,
-    // not QUEUED — first-ever transition has no prev_state.)
-    out.push(TapEvent::RequestTransition(RequestTransitionBody {
-        v: 1, seq: Some(1), ts: at(-200),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        request_id: "17".into(),
-        scope: RequestScope::Table,
-        table: Some(main_table.into()),
-        state: RequestState::Active,
-        prev_state: None,
-        reason: None,
-    }));
-
-    // Early heartbeat — idle queue.
-    out.push(TapEvent::StreamHeartbeat(StreamHeartbeatBody {
-        v: 1, seq: Some(2), ts: at(-100),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        queue_depth: 0, queue_capacity: 65_536,
-    }));
-
-    // LW written.
-    out.push(TapEvent::WatermarkWritten(WatermarkWrittenBody {
-        v: 1, seq: Some(3), ts: at(0),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        level: WatermarkLevel::Low,
-        token: "a71c88f1-4e02-4d0a-91d5-1cb9e4e7a0a2".into(),
-        chunk_id: 42,
-    }));
-
-    // Chunk SELECT: 40 rows, pk range [1001..1040], after 1000.
-    out.push(TapEvent::ChunkSelected(ChunkSelectedBody {
-        v: 1, seq: Some(4), ts: at(1),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        chunk_id: 42,
-        request_id: "17".into(),
-        dump_id: "r-17".into(),
-        table: main_table.into(),
-        mode: ChunkMode::Range,
-        pk_min: Some(pk(1001)),
-        pk_max: Some(pk(1040)),
-        start_after_pk: Some(pk(1000)),
-        row_count: 40,
-        final_chunk: false,
-        fingerprint: "c8c4e91cf2b34b8d9e1c7fcb6c8b2e92".into(),
-    }));
-
-    // HW written.
-    out.push(TapEvent::WatermarkWritten(WatermarkWrittenBody {
-        v: 1, seq: Some(5), ts: at(3),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        level: WatermarkLevel::High,
-        token: "b7e099c2-3d50-4e3e-8a37-4a9b5d1f7c08".into(),
-        chunk_id: 42,
-    }));
-
-    // LW received → window OPEN.
-    out.push(TapEvent::WatermarkReceived(WatermarkReceivedBody {
-        v: 1, seq: Some(6), ts: at(10),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        level: WatermarkLevel::Low,
-        token: "a71c88f1-4e02-4d0a-91d5-1cb9e4e7a0a2".into(),
-        chunk_id: 42,
-        lsn: "binlog.000042:1024".into(),
-        latency_ms: Some(10),
-    }));
-
-    // CDC pk=2044 (above upper bound, in-window passthrough).
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(7), ts: at(18),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1048".into(),
-        op: Op::Insert,
-        table: main_table.into(),
-        pk: pk(2044),
-        tx_id: Some("tx-a912".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(8), ts: at(19),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1048".into(),
-        op: Op::Insert,
-        table: main_table.into(),
-        pk: pk(2044),
-        origin: Origin::Log,
-        tx_id: Some("tx-a912".into()),
-        dump_id: None,
-        chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // CDC pk=1002 → will cause chunk.collision, then sink.event LOG.
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(9), ts: at(21),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1152".into(),
-        op: Op::Update,
-        table: main_table.into(),
-        pk: pk(1002),
-        tx_id: Some("tx-a912".into()),
-    }));
-    out.push(TapEvent::ChunkCollision(ChunkCollisionBody {
-        v: 1, seq: Some(10), ts: at(22),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        chunk_id: 42,
-        excluded_pk: Some(pk(1002)),
-        cause_lsn: "binlog.000042:1152".into(),
-        cause_op: Op::Update,
-        cause_tx_id: Some("tx-a912".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(11), ts: at(22),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1152".into(),
-        op: Op::Update,
-        table: main_table.into(),
-        pk: pk(1002),
-        origin: Origin::Log,
-        tx_id: Some("tx-a912".into()),
-        dump_id: None,
-        chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // CDC pk=1004 → second collision.
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(12), ts: at(33),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1208".into(),
-        op: Op::Update,
-        table: main_table.into(),
-        pk: pk(1004),
-        tx_id: Some("tx-a912".into()),
-    }));
-    out.push(TapEvent::ChunkCollision(ChunkCollisionBody {
-        v: 1, seq: Some(13), ts: at(34),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        chunk_id: 42,
-        excluded_pk: Some(pk(1004)),
-        cause_lsn: "binlog.000042:1208".into(),
-        cause_op: Op::Update,
-        cause_tx_id: Some("tx-a912".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(14), ts: at(34),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1208".into(),
-        op: Op::Update,
-        table: main_table.into(),
-        pk: pk(1004),
-        origin: Origin::Log,
-        tx_id: Some("tx-a912".into()),
-        dump_id: None,
-        chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // Other-table passthrough.
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(15), ts: at(40),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1332".into(),
-        op: Op::Update,
-        table: other_table.into(),
-        pk: pk(77),
-        tx_id: Some("tx-b012".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(16), ts: at(41),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1332".into(),
-        op: Op::Update,
-        table: other_table.into(),
-        pk: pk(77),
-        origin: Origin::Log,
-        tx_id: Some("tx-b012".into()),
-        dump_id: None,
-        chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // Another above-bound CDC (same transaction, 2 events).
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(17), ts: at(51),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1416".into(),
-        op: Op::Insert,
-        table: main_table.into(),
-        pk: pk(2045),
-        tx_id: Some("tx-b018".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(18), ts: at(52),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1416".into(),
-        op: Op::Insert, table: main_table.into(),
-        pk: pk(2045),
-        origin: Origin::Log,
-        tx_id: Some("tx-b018".into()),
-        dump_id: None, chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(19), ts: at(52),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1420".into(),
-        op: Op::Update,
-        table: main_table.into(),
-        pk: pk(2045),
-        tx_id: Some("tx-b018".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(20), ts: at(53),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1420".into(),
-        op: Op::Update, table: main_table.into(),
-        pk: pk(2045),
-        origin: Origin::Log,
-        tx_id: Some("tx-b018".into()),
-        dump_id: None, chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // Another accounts update.
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(21), ts: at(60),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1524".into(),
-        op: Op::Update, table: other_table.into(),
-        pk: pk(77),
-        tx_id: Some("tx-b032".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(22), ts: at(61),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1524".into(),
-        op: Op::Update, table: other_table.into(),
-        pk: pk(77),
-        origin: Origin::Log,
-        tx_id: Some("tx-b032".into()),
-        dump_id: None, chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // Above-bound cdc on orders near the end of the window.
-    out.push(TapEvent::Cdc(CdcBody {
-        v: 1, seq: Some(23), ts: at(99),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1728".into(),
-        op: Op::Update, table: main_table.into(),
-        pk: pk(1900),
-        tx_id: Some("tx-b050".into()),
-    }));
-    out.push(TapEvent::SinkEvent(SinkEventBody {
-        v: 1, seq: Some(24), ts: at(100),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        lsn: "binlog.000042:1728".into(),
-        op: Op::Update, table: main_table.into(),
-        pk: pk(1900),
-        origin: Origin::Log,
-        tx_id: Some("tx-b050".into()),
-        dump_id: None, chunk_id: Some(42),
-        sink_name: "ndjson".into(),
-    }));
-
-    // HW received → window CLOSE.
-    out.push(TapEvent::WatermarkReceived(WatermarkReceivedBody {
-        v: 1, seq: Some(25), ts: at(105),
-        run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
-        level: WatermarkLevel::High,
-        token: "b7e099c2-3d50-4e3e-8a37-4a9b5d1f7c08".into(),
-        chunk_id: 42,
-        lsn: "binlog.000042:1920".into(),
-        latency_ms: Some(102),
-    }));
+    let mut out: Vec<TapEvent> = vec![
+        // Request lifecycle: ACTIVE. (DBLog emits only ACTIVE/COMPLETED/FAILED,
+        // not QUEUED -- first-ever transition has no prev_state.)
+        TapEvent::RequestTransition(RequestTransitionBody {
+            v: 1, seq: Some(1), ts: at(-200),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            request_id: "17".into(),
+            scope: RequestScope::Table,
+            table: Some(main_table.into()),
+            state: RequestState::Active,
+            prev_state: None,
+            reason: None,
+        }),
+        // Early heartbeat -- idle queue.
+        TapEvent::StreamHeartbeat(StreamHeartbeatBody {
+            v: 1, seq: Some(2), ts: at(-100),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            queue_depth: 0, queue_capacity: 65_536,
+        }),
+        // LW written.
+        TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(3), ts: at(0),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            level: WatermarkLevel::Low,
+            token: "a71c88f1-4e02-4d0a-91d5-1cb9e4e7a0a2".into(),
+            chunk_id: 42,
+        }),
+        // Chunk SELECT: 40 rows, pk range [1001..1040], after 1000.
+        TapEvent::ChunkSelected(ChunkSelectedBody {
+            v: 1, seq: Some(4), ts: at(1),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            chunk_id: 42,
+            request_id: "17".into(),
+            dump_id: "r-17".into(),
+            table: main_table.into(),
+            mode: ChunkMode::Range,
+            pk_min: Some(pk(1001)),
+            pk_max: Some(pk(1040)),
+            start_after_pk: Some(pk(1000)),
+            row_count: 40,
+            final_chunk: false,
+            fingerprint: "c8c4e91cf2b34b8d9e1c7fcb6c8b2e92".into(),
+        }),
+        // HW written.
+        TapEvent::WatermarkWritten(WatermarkWrittenBody {
+            v: 1, seq: Some(5), ts: at(3),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            level: WatermarkLevel::High,
+            token: "b7e099c2-3d50-4e3e-8a37-4a9b5d1f7c08".into(),
+            chunk_id: 42,
+        }),
+        // LW received -> window OPEN.
+        TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1, seq: Some(6), ts: at(10),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            level: WatermarkLevel::Low,
+            token: "a71c88f1-4e02-4d0a-91d5-1cb9e4e7a0a2".into(),
+            chunk_id: 42,
+            lsn: "binlog.000042:1024".into(),
+            latency_ms: Some(10),
+        }),
+        // CDC pk=2044 (above upper bound, in-window passthrough).
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(7), ts: at(18),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1048".into(),
+            op: Op::Insert,
+            table: main_table.into(),
+            pk: pk(2044),
+            tx_id: Some("tx-a912".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(8), ts: at(19),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1048".into(),
+            op: Op::Insert,
+            table: main_table.into(),
+            pk: pk(2044),
+            origin: Origin::Log,
+            tx_id: Some("tx-a912".into()),
+            dump_id: None,
+            chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // CDC pk=1002 -> will cause chunk.collision, then sink.event LOG.
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(9), ts: at(21),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1152".into(),
+            op: Op::Update,
+            table: main_table.into(),
+            pk: pk(1002),
+            tx_id: Some("tx-a912".into()),
+        }),
+        TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(10), ts: at(22),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            chunk_id: 42,
+            excluded_pk: Some(pk(1002)),
+            cause_lsn: "binlog.000042:1152".into(),
+            cause_op: Op::Update,
+            cause_tx_id: Some("tx-a912".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(11), ts: at(22),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1152".into(),
+            op: Op::Update,
+            table: main_table.into(),
+            pk: pk(1002),
+            origin: Origin::Log,
+            tx_id: Some("tx-a912".into()),
+            dump_id: None,
+            chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // CDC pk=1004 -> second collision.
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(12), ts: at(33),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1208".into(),
+            op: Op::Update,
+            table: main_table.into(),
+            pk: pk(1004),
+            tx_id: Some("tx-a912".into()),
+        }),
+        TapEvent::ChunkCollision(ChunkCollisionBody {
+            v: 1, seq: Some(13), ts: at(34),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            chunk_id: 42,
+            excluded_pk: Some(pk(1004)),
+            cause_lsn: "binlog.000042:1208".into(),
+            cause_op: Op::Update,
+            cause_tx_id: Some("tx-a912".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(14), ts: at(34),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1208".into(),
+            op: Op::Update,
+            table: main_table.into(),
+            pk: pk(1004),
+            origin: Origin::Log,
+            tx_id: Some("tx-a912".into()),
+            dump_id: None,
+            chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // Other-table passthrough.
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(15), ts: at(40),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1332".into(),
+            op: Op::Update,
+            table: other_table.into(),
+            pk: pk(77),
+            tx_id: Some("tx-b012".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(16), ts: at(41),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1332".into(),
+            op: Op::Update,
+            table: other_table.into(),
+            pk: pk(77),
+            origin: Origin::Log,
+            tx_id: Some("tx-b012".into()),
+            dump_id: None,
+            chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // Another above-bound CDC (same transaction, 2 events).
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(17), ts: at(51),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1416".into(),
+            op: Op::Insert,
+            table: main_table.into(),
+            pk: pk(2045),
+            tx_id: Some("tx-b018".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(18), ts: at(52),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1416".into(),
+            op: Op::Insert, table: main_table.into(),
+            pk: pk(2045),
+            origin: Origin::Log,
+            tx_id: Some("tx-b018".into()),
+            dump_id: None, chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(19), ts: at(52),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1420".into(),
+            op: Op::Update,
+            table: main_table.into(),
+            pk: pk(2045),
+            tx_id: Some("tx-b018".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(20), ts: at(53),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1420".into(),
+            op: Op::Update, table: main_table.into(),
+            pk: pk(2045),
+            origin: Origin::Log,
+            tx_id: Some("tx-b018".into()),
+            dump_id: None, chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // Another accounts update.
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(21), ts: at(60),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1524".into(),
+            op: Op::Update, table: other_table.into(),
+            pk: pk(77),
+            tx_id: Some("tx-b032".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(22), ts: at(61),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1524".into(),
+            op: Op::Update, table: other_table.into(),
+            pk: pk(77),
+            origin: Origin::Log,
+            tx_id: Some("tx-b032".into()),
+            dump_id: None, chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // Above-bound cdc on orders near the end of the window.
+        TapEvent::Cdc(CdcBody {
+            v: 1, seq: Some(23), ts: at(99),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1728".into(),
+            op: Op::Update, table: main_table.into(),
+            pk: pk(1900),
+            tx_id: Some("tx-b050".into()),
+        }),
+        TapEvent::SinkEvent(SinkEventBody {
+            v: 1, seq: Some(24), ts: at(100),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            lsn: "binlog.000042:1728".into(),
+            op: Op::Update, table: main_table.into(),
+            pk: pk(1900),
+            origin: Origin::Log,
+            tx_id: Some("tx-b050".into()),
+            dump_id: None, chunk_id: Some(42),
+            sink_name: "ndjson".into(),
+        }),
+        // HW received -> window CLOSE.
+        TapEvent::WatermarkReceived(WatermarkReceivedBody {
+            v: 1, seq: Some(25), ts: at(105),
+            run_id: DEMO_RUN_ID.into(), source_id: DEMO_SOURCE_ID.into(),
+            level: WatermarkLevel::High,
+            token: "b7e099c2-3d50-4e3e-8a37-4a9b5d1f7c08".into(),
+            chunk_id: 42,
+            lsn: "binlog.000042:1920".into(),
+            latency_ms: Some(102),
+        }),
+    ];
 
     // Refresh rows fan out with origin=SELECT and lsn = HW's LSN.
     // Every surviving PK in [1001..1040] minus {1002, 1004} — exactly 38 rows,

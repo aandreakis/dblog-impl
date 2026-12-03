@@ -8,6 +8,7 @@ import io.github.aandreakis.dblog.runtime.loop.RuntimeStreamingPump;
 import io.github.aandreakis.dblog.runtime.observer.RuntimeLoopObserver;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
 import io.github.aandreakis.dblog.tap.Tap;
+import java.time.Duration;
 import java.util.Objects;
 
 public final class RuntimeSession<TX extends SourceTransaction<?>> implements AutoCloseable {
@@ -35,11 +36,20 @@ public final class RuntimeSession<TX extends SourceTransaction<?>> implements Au
 
   public RuntimeStreamingPump<TX> streamingPump(
       CheckpointFlushPolicy checkpointFlushPolicy, RuntimeLoopObserver<TX> observer, Tap tap) {
+    return streamingPump(checkpointFlushPolicy, observer, Duration.ofSeconds(5), tap);
+  }
+
+  public RuntimeStreamingPump<TX> streamingPump(
+      CheckpointFlushPolicy checkpointFlushPolicy,
+      RuntimeLoopObserver<TX> observer,
+      Duration heartbeatInterval,
+      Tap tap) {
     return new RuntimeStreamingPump<>(
         runtime,
         sink,
         checkpointFlushPolicy,
         observer == null ? RuntimeLoopObserver.noop() : observer,
+        heartbeatInterval == null ? Duration.ofSeconds(5) : heartbeatInterval,
         tap);
   }
 

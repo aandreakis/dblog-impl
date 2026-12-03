@@ -175,6 +175,11 @@ class PostgresLiveStreamingRuntimeVisibilityTests {
         .isEqualTo(1);
     assertThat(stream.reads).as("no log read during the check").isEqualTo(readsBefore);
     assertThat(stream.pending()).isEqualTo(3);
+    assertThat(stream.forceUpdateStatusCount)
+        .as("visibility wait sends replication keepalive without reading the log")
+        .isGreaterThan(0);
+    assertThat(stream.flushedLsn).isNull();
+    assertThat(stream.appliedLsn).isNull();
   }
 
   @Test
@@ -320,6 +325,51 @@ class PostgresLiveStreamingRuntimeVisibilityTests {
   }
 
   @Test
+  void acknowledgePersistsLocalCheckpointBeforeVisibilityMappingAndWithholdsSlotFeedbackOnFailure()
+      throws Exception {
+    PostgresSourceCheckpointStore checkpointStore = new PostgresSourceCheckpointStore(stateStore);
+    checkpointStore.save("sourceA", PostgresLsn.parse("0/100"));
+    stream.add(
+        PostgresPgoutputDecoderTestsHelper.begin("0/4F0", TX_TIME, 120),
+        PostgresPgoutputDecoderTestsHelper.insert(WIDGETS, "999", "row-999"),
+        PostgresPgoutputDecoderTestsHelper.commit("0/4F8", "0/500", TX_TIME, 0));
+    PostgresPgoutputTransaction transaction = runtime.readPendingTransaction().orElseThrow();
+    assertThat(transaction.checkpointLsn()).isEqualTo(PostgresLsn.parse("0/500"));
+
+    AtomicBoolean checkpointSavedBeforeSnapshot = new AtomicBoolean(false);
+    AtomicBoolean slotFeedbackWithheldBeforeSnapshot = new AtomicBoolean(false);
+    probe.onSnapshot =
+        () -> {
+          checkpointSavedBeforeSnapshot.set(
+              checkpointStore.load("sourceA").equals(Optional.of(PostgresLsn.parse("0/500"))));
+          slotFeedbackWithheldBeforeSnapshot.set(
+              stream.appliedLsn == null && stream.flushedLsn == null);
+        };
+    probe.snapshotFailure = new java.sql.SQLException("connection reset during mapping", "08006");
+
+    assertThatThrownBy(() -> runtime.acknowledge(transaction))
+        .isInstanceOf(java.sql.SQLException.class)
+        .hasMessageContaining("connection reset during mapping");
+
+    assertThat(checkpointSavedBeforeSnapshot.get())
+        .as("local durable checkpoint must be saved before visibility mapping runs")
+        .isTrue();
+    assertThat(slotFeedbackWithheldBeforeSnapshot.get())
+        .as("replication slot feedback must not run before visibility mapping succeeds")
+        .isTrue();
+    assertThat(checkpointStore.load("sourceA")).contains(PostgresLsn.parse("0/500"));
+    assertThat(stream.appliedLsn).isNull();
+    assertThat(stream.flushedLsn).isNull();
+
+    // Once visibility mapping succeeds, slot feedback advances to the durable checkpoint.
+    probe.snapshotFailure = null;
+    probe.snapshots("121:121:");
+    runtime.acknowledge(transaction);
+    assertThat(stream.appliedLsn).isEqualTo(PostgresLsn.parse("0/500"));
+    assertThat(stream.flushedLsn).isEqualTo(PostgresLsn.parse("0/500"));
+  }
+
+  @Test
   void bindToRegistersTheVisibilityMeters() throws Exception {
     SimpleMeterRegistry registry = new SimpleMeterRegistry();
 
@@ -385,6 +435,9 @@ class PostgresLiveStreamingRuntimeVisibilityTests {
   private static final class QueueStream implements PostgresPgoutputStream {
     private final Deque<byte[]> messages = new ArrayDeque<>();
     private int reads;
+    private int forceUpdateStatusCount;
+    private PostgresLsn appliedLsn;
+    private PostgresLsn flushedLsn;
 
     void add(byte[]... added) {
       messages.addAll(List.of(added));
@@ -407,13 +460,19 @@ class PostgresLiveStreamingRuntimeVisibilityTests {
     }
 
     @Override
-    public void setAppliedLsn(PostgresLsn lsn) {}
+    public void setAppliedLsn(PostgresLsn lsn) {
+      appliedLsn = lsn;
+    }
 
     @Override
-    public void setFlushedLsn(PostgresLsn lsn) {}
+    public void setFlushedLsn(PostgresLsn lsn) {
+      flushedLsn = lsn;
+    }
 
     @Override
-    public void forceUpdateStatus() {}
+    public void forceUpdateStatus() {
+      forceUpdateStatusCount++;
+    }
 
     @Override
     public void close() {}

@@ -2,22 +2,21 @@
 
 Root-level guide for coding agents and LLM tools working in this repository.
 
-This file is self-contained for safe agent work: project identity, DBLog mental
-model, invariants, task routing, verification expectations, and contribution
-boundaries.
+This file is self-contained for safe agent work, covering project identity, the
+DBLog mental model, invariants, task routing, verification expectations, and
+contribution boundaries.
 
 ## Project identity
 
 This is a Java 21 implementation of the DBLog watermark-based
-change-data-capture algorithm, built from public material: the
+change-data-capture algorithm, built from public material in the
 [DBLog paper](https://arxiv.org/abs/2010.12597) and the
 [Netflix Technology Blog post](https://netflixtechblog.com/dblog-a-generic-change-data-capture-framework-69351fb9099b).
 
-Public positioning: preserve the README's current attribution and provenance
-choices. Do not add, remove, or reframe personal attribution unless the
-maintainer explicitly asks. Keep the README clear that this is an independent
-implementation built from public materials, not Netflix's production
-DBLog.
+Preserve the README's attribution and provenance choices. Do not add, remove,
+or reframe personal attribution unless the maintainer asks for a change. Keep
+the README clear that this is an independent implementation built from public
+materials, not Netflix's production DBLog.
 
 Treat it as a compact executable model, not as Netflix's production DBLog
 and not as a general-purpose CDC product.
@@ -25,18 +24,18 @@ and not as a general-purpose CDC product.
 Use code and tests as the source of truth. Docs explain intended behavior, but
 stale docs should be corrected rather than followed blindly.
 
-Current scope:
+Included in scope:
 
-- MySQL source adapter via binlog streaming: `mysql:8.0`, `mysql:8.4`, `mysql:9.6`
-- PostgreSQL source adapter via `pgoutput`: `postgres:14` through `postgres:18`
-- NDJSON, H2 inspection, JDBC target-apply, and explicit no-op sinks
+- MySQL source adapter via binlog streaming (`mysql:8.0`, `mysql:8.4`, `mysql:9.6`)
+- PostgreSQL source adapter via `pgoutput` (`postgres:14` through `postgres:18`)
+- NDJSON, H2 inspection, JDBC target-apply, and no-op sinks
 - Embedded H2 runtime state
 - Single-process, single-host runtime
-- Local HTTP control plane: loopback (`127.0.0.1`) by default. Non-loopback
-  binds require explicit opt-in and are intended only for containerized examples
-  that publish loopback on the host
+- Local HTTP control plane on loopback (`127.0.0.1`) by default. Non-loopback
+  binds require opt-in and are intended only for containerized examples that
+  publish loopback on the host
 
-Out of scope by design:
+Out of scope:
 
 - new source families, new sink kinds, Kafka/Kinesis/S3 expansion
 - distributed state, HA, leader election, leases, or takeover
@@ -52,7 +51,7 @@ For each chunk:
    write a low watermark into source metadata. The log position where reading
    paused is the window's pause position.
 2. on PostgreSQL, wait until every transaction already read from the log is
-   visible to new snapshots; if that takes too long, skip the read, leave the
+   visible to new snapshots. If that takes too long, skip the read, leave the
    request unchanged, and retry later while streaming continues.
 3. read a bounded primary-key chunk.
 4. write a high watermark and resume log reading.
@@ -69,13 +68,13 @@ A targeted repair is the same idea applied to explicit primary keys.
 
 | Term | Meaning in this repo |
 | --- | --- |
-| Watermark window | The log interval around one chunk read, from the pause position to the high watermark. Log events inside this interval are reconciled against the chunk rows; the low watermark inside it only checks the watermark sequence. |
+| Watermark window | The log interval around one chunk read, from the pause position to the high watermark. Log events inside this interval are reconciled against the chunk rows, while the low watermark inside it only checks the watermark sequence. |
 | Pause position | The log position after the last transaction read before a window call started. Collisions count from here, not from the low watermark, because on a PostgreSQL primary a transaction can reach the log before new snapshots see it. |
 | Chunk | A bounded primary-key range or explicit primary-key set selected during dump or repair work. |
 | Snapshot row / chunk row | A row returned by the chunk read. It is provisional until the high watermark is observed. |
 | Log event | A committed source change event from MySQL binlog or PostgreSQL `pgoutput`. Log events inside a watermark window are at least as new as the snapshot rows of that window. |
 | Collision | Same table + primary key appearing both in the chunk and in a log event read after the pause position and before the high watermark. The log event wins and the snapshot row is dropped. |
-| Commit visibility | PostgreSQL only: a dump or repair read of a table runs only after a snapshot shows finished every transaction that changed it: those the runtime read from the log with a row change, and those holding a write lock on it at the runtime instance's first such read (`pg_locks`). Captured tables are leaf tables: a partitioned table or inheritance parent is refused at start. See [docs/adapters/postgres.md](docs/adapters/postgres.md#commit-visibility). |
+| Commit visibility | PostgreSQL only. A dump or repair read of a table runs only after a snapshot shows finished every transaction that changed it, meaning those the runtime read from the log with a row change and those holding a write lock on it at the runtime instance's first such read (`pg_locks`). Captured tables must be leaf tables, so partitioned tables and inheritance parents are refused at start. See [docs/adapters/postgres.md](docs/adapters/postgres.md#commit-visibility). |
 | Checkpoint | The durable source position acknowledged only after local recovery state is safe. |
 | Fail-closed | Stop or reject work rather than silently continuing after unsafe schema, metadata, or ordering uncertainty. |
 | Targeted repair | A repair request for explicit primary keys, implemented with the same watermark-window machinery as ordinary chunk dumps. |
@@ -130,7 +129,7 @@ Documentation map:
 | [ops/docker/README.md](ops/docker/README.md) | Local fixtures and packaged examples |
 | [ops/tap-tui/README.md](ops/tap-tui/README.md) | Hydroscope visualizer usage |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Low-maintenance contribution policy |
-| [SECURITY.md](SECURITY.md) | Private security reporting and explicit security non-goals |
+| [SECURITY.md](SECURITY.md) | Private security reporting and security non-goals |
 | [PATENTS.md](PATENTS.md), [NOTICE](NOTICE) | Patent context, provenance, third-party notices |
 
 ## Commands agents should know
@@ -149,7 +148,7 @@ behavior crosses runtime, adapter, recovery, or source-version boundaries.
 
 Each lane writes JUnit XML to `build/test-results/<lane>/` and HTML to
 `build/reports/tests/<lane>/`. When triaging a specific lane, navigate to the
-matching directory: `build/reports/tests/test/` covers unit tests only and
+matching directory because `build/reports/tests/test/` covers unit tests only and
 will not contain Docker-lane results.
 
 Demos:
@@ -167,29 +166,27 @@ normally stop their isolated fixture stack on exit. Manually started
 `ops/docker` stacks can be stopped with
 `docker compose -f ops/docker/compose.yml down -v --remove-orphans`.
 
-**Demo verification anchors:**
+Demo verification anchors:
 
-| Demo | Final stdout line | Mid-run markers | Log file |
-|---|---|---|---|
-| `mysql_to_postgres.py` | `Demo succeeded.` | `Initial dump converged.`, `Live changes converged.` | `build/demo/mysql_to_postgres/runtime.log` |
-| `mysql_to_ndjson.py` | `Demo succeeded.` | none (convergence is the NDJSON event file reaching the expected line count) | `build/demo/mysql_to_ndjson/runtime.log` |
-| `postgres_to_mysql.py` | `Demo succeeded.` | `Initial dump converged.`, `Live changes converged.` | `build/demo/postgres_to_mysql/runtime.log` |
+| Demo | Success marker | Final stdout line | Mid-run markers | Log file |
+|---|---|---|---|---|
+| `mysql_to_postgres.py` | `Demo succeeded.` | `summary_end` | `Initial dump converged.`, `Live changes converged.` | `build/demo/mysql_to_postgres/runtime.log` |
+| `mysql_to_ndjson.py` | `Demo succeeded.` | `summary_end` | none (convergence is the NDJSON event file reaching the expected line count and event fields) | `build/demo/mysql_to_ndjson/runtime.log` |
+| `postgres_to_mysql.py` | `Demo succeeded.` | `summary_end` | `Initial dump converged.`, `Live changes converged.` | `build/demo/postgres_to_mysql/runtime.log` |
 
-All three exit `0` on success. A non-zero exit means the demo's own
-assertions failed. Quote the error verbatim and the tail of the runtime log
-rather than paraphrasing.
+Each script prints `Demo succeeded.` before the structured `summary_begin` ... `summary_end` block, so `summary_end` is the final line on stdout. All three exit `0` on success. A non-zero exit means the demo's own assertions failed. Quote the error verbatim and the tail of the runtime log rather than paraphrasing.
 
-Agent sandbox note: in restricted sandboxes, Python demo port probing can fail
-before DBLog starts with `PermissionError: [Errno 1] Operation not permitted`
-from `sock.bind(("127.0.0.1", 0))`. Treat that as a local sandbox network
-restriction, not as a DBLog or demo failure. Rerun the same demo with approval
-for localhost binding, or set `DBLOG_CONTROL_PLANE_PORT=<free-port>` and retry.
+In restricted sandboxes, Python demo port probing can fail before DBLog starts
+with `PermissionError: [Errno 1] Operation not permitted` from
+`sock.bind(("127.0.0.1", 0))`. Treat that as a local sandbox network restriction,
+not as a DBLog or demo failure. Rerun the same demo with approval for localhost
+binding, or set `DBLOG_CONTROL_PLANE_PORT=<free-port>` and retry.
 
 Hydroscope, only when working on the visualizer:
 
 ```bash
 cd ops/tap-tui
-cargo build --release --bins
+cargo build --release --bin hydroscope
 cargo test
 ```
 
@@ -209,16 +206,16 @@ These are correctness boundaries, not incidental implementation details:
   passes through in source order and wins over selected chunk rows with the
   same table + primary key. Coordinators open the reconciliation session right
   after the window call, with no log read in between.
-- A window whose runtime was reopened while it was open fails as retryable; it
-  never waits for a high watermark that the reopened runtime will not stream.
+- A window whose runtime was reopened while it was open fails as retryable so
+  it never waits for a high watermark that the reopened runtime will not stream.
   It checks the run id before each log read, and a read that reopens the
-  runtime returns an empty poll, so the window never consumes a transaction of
-  the reopened runtime: nothing read across a reopen is dropped.
-  `runUntilStopped` retries such a window; `processPendingRequests` propagates
-  the failure.
+  runtime returns an empty poll so the window never consumes a transaction of
+  the reopened runtime and nothing read across a reopen is dropped.
+  `runUntilStopped` retries such a window, while `processPendingRequests`
+  propagates the failure.
 - On PostgreSQL, no dump or repair read runs before the commit-visibility check
   passes, and the high watermark is written only after an accepted read. A
-  failed check defers the read; it never skips the check.
+  failed check defers the read and never skips the check.
 - Completed chunk progress is durable only at completed chunk boundaries.
   Incomplete chunks retry after restart.
 - Source checkpoints advance only after local recovery state is durable.
@@ -241,9 +238,11 @@ Do:
 - Keep patches narrow and explain which semantic invariant they protect.
 - Add or update tests that exercise ordering, recovery, checkpoints, schema
   drift, or source adapter behavior when touching those areas.
-- Update the relevant doc when behavior changes: README for public positioning,
-  PAPER_MAP for paper/code/test mapping, OPERATION for runtime behavior,
-  CONTROL_PLANE for API behavior, and adapter docs for source-specific behavior.
+- Update the relevant doc when behavior changes ([README.md](README.md) for public
+  positioning, [docs/PAPER_MAP.md](docs/PAPER_MAP.md) for paper/code/test
+  mapping, [docs/OPERATION.md](docs/OPERATION.md) for runtime behavior,
+  [docs/CONTROL_PLANE.md](docs/CONTROL_PLANE.md) for API behavior, and adapter
+  docs for source-specific behavior).
 - Preserve the low-maintenance stance in public text. The README should stay
   slim and route details to the docs rather than duplicating them.
 
@@ -252,7 +251,7 @@ Do not:
 - Expand scope while fixing nearby issues. A correct small fix is better than a
   broad cleanup that obscures the paper-to-code audit path.
 - Add new source adapters, sink families, distributed coordination, or online DDL
-  support unless the maintainer explicitly changes the project scope.
+  support unless the maintainer changes the project scope.
 - Convert the repository into a support channel or roadmap document.
 - Relax fail-closed schema behavior to make a demo pass.
 - Claim this is Netflix production code or that Netflix endorses it.
@@ -266,8 +265,8 @@ Do not:
 | --- | --- |
 | Add Kafka, Kinesis, S3, or another sink family | Do not implement in this repository. Explain that new sink kinds are outside scope and point to [CONTRIBUTING.md](CONTRIBUTING.md). |
 | Add another source database | Do not implement in this repository. Explain that new source families are outside scope and suggest a fork. |
-| Add HA, leader election, distributed state, leases, or takeover | Do not implement in this repository. Explain that the runtime is single-host by design. |
-| Add online DDL replay or schema-history support | Do not implement in this repository. Explain that schema changes fail closed by design. |
+| Add HA, leader election, distributed state, leases, or takeover | Do not implement in this repository. Explain that the runtime is single-host. |
+| Add online DDL replay or schema-history support | Do not implement in this repository. Explain that schema changes fail closed. |
 | Add pause, resume, or cancel endpoints | Do not implement. The control plane is submit/query only. Stop/start is the operator mechanism. |
 | Ask for a feature, integration, refactor, cleanup, or local customization | Recommend a fork rather than a PR. This repo is not seeking feature or broad improvement PRs. |
 | Report a concrete reproducible bug in current scope | Investigate, keep the fix narrow, add focused verification, and mention that a small bug-fix PR may be appropriate. |
@@ -294,15 +293,15 @@ The README is the public landing page. Keep it:
 
 - short enough to skim.
 - clear about DBLog's essence without reproducing the paper.
-- preserve the README's current attribution and provenance choices unless the
-  maintainer explicitly asks for a change.
-- preserve non-affiliation and provenance clarity without letting it dominate the
+- consistent with the README's current attribution and provenance choices unless
+  the maintainer asks for a change.
+- clear on non-affiliation and provenance without letting it dominate the
   opening.
-- firm but calm about low maintenance: bug fixes may be considered, feature
-  requests and support requests are out of scope.
-- avoid turning the README into support, roadmap, or product copy.
-- link-heavy for details: paper, blog post, PAPER_MAP, OPERATION, CONTROL_PLANE,
-  adapter docs, Hydroscope, CONTRIBUTING.
+- calm and firm about low maintenance (bug fixes may be considered, feature
+  requests and support requests are out of scope).
+- free of support, roadmap, or product copy.
+- linked to the paper, blog post, PAPER_MAP, OPERATION, CONTROL_PLANE, adapter
+  docs, Hydroscope, and CONTRIBUTING for details.
 
 ## Testing guidance by change type
 
@@ -313,7 +312,7 @@ The README is the public landing page. Keep it:
 | Runtime loop, restart, sink failure, source outage | `./gradlew e2eTest` or `./gradlew e2eTestDocker` depending on path |
 | Source-version assumptions | `./gradlew compatibilityMatrix` |
 | Docs only | Check links and keep README/AGENTS consistent with scope |
-| Hydroscope | `cargo test` and `cargo build --release --bins` inside `ops/tap-tui` |
+| Hydroscope | `cargo test` and `cargo build --release --bin hydroscope` inside `ops/tap-tui` |
 
 ## Dependency and style notes
 

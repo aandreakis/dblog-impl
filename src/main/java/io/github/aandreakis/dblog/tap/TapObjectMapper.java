@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.SerializerProvider;
 import com.fasterxml.jackson.databind.module.SimpleModule;
 import io.github.aandreakis.dblog.tap.generated.StreamResumed;
 import io.github.aandreakis.dblog.tap.generated.StreamStandby;
+import io.github.aandreakis.dblog.tap.generated.TapDisplaced;
 import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -43,6 +44,7 @@ final class TapObjectMapper {
     mapper.registerModule(module);
     mapper.addMixIn(StreamStandby.class, SeqAlwaysMixin.class);
     mapper.addMixIn(StreamResumed.class, SeqAlwaysMixin.class);
+    mapper.addMixIn(TapDisplaced.class, SeqAlwaysMixin.class);
     return mapper;
   }
 

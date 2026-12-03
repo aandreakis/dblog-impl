@@ -35,7 +35,7 @@ public final class RelationalRuntimeAssembly {
         adapterLabel,
         sourceId,
         chunkSize,
-        Duration.ofSeconds(1),
+        RuntimeTuningSupport.DEFAULT_TRANSACTION_WAIT_TIMEOUT,
         Duration.ofMillis(1),
         CheckpointFlushPolicy.defaults(),
         RuntimeLoopObserver.noop(),
@@ -52,6 +52,66 @@ public final class RelationalRuntimeAssembly {
       Duration transactionWaitTimeout,
       Duration pollInterval,
       CheckpointFlushPolicy checkpointFlushPolicy,
+      RuntimeLoopObserver<TX> observer,
+      MeterRegistry meterRegistry,
+      Tap tap) {
+    return forBootstrappedSession(
+        bootstrapped,
+        stateStore,
+        adapterLabel,
+        sourceId,
+        chunkSize,
+        transactionWaitTimeout,
+        pollInterval,
+        checkpointFlushPolicy,
+        Duration.ofSeconds(5),
+        observer,
+        meterRegistry,
+        tap);
+  }
+
+  public static <TX extends SourceTransaction<?>> RelationalRuntimeStack<TX> forBootstrappedSession(
+      RelationalRuntimeBootstrap.BootstrappedSession bootstrapped,
+      RuntimeStateStore stateStore,
+      String adapterLabel,
+      String sourceId,
+      int chunkSize,
+      Duration transactionWaitTimeout,
+      Duration pollInterval,
+      CheckpointFlushPolicy checkpointFlushPolicy,
+      Duration heartbeatInterval,
+      RuntimeLoopObserver<TX> observer,
+      MeterRegistry meterRegistry,
+      Tap tap) {
+    return forBootstrappedSession(
+        bootstrapped,
+        stateStore,
+        adapterLabel,
+        sourceId,
+        chunkSize,
+        transactionWaitTimeout,
+        RuntimeTuningSupport.defaultMaxWindowDurationFor(transactionWaitTimeout),
+        pollInterval,
+        checkpointFlushPolicy,
+        heartbeatInterval,
+        RuntimeTuningSupport.DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS,
+        observer,
+        meterRegistry,
+        tap);
+  }
+
+  public static <TX extends SourceTransaction<?>> RelationalRuntimeStack<TX> forBootstrappedSession(
+      RelationalRuntimeBootstrap.BootstrappedSession bootstrapped,
+      RuntimeStateStore stateStore,
+      String adapterLabel,
+      String sourceId,
+      int chunkSize,
+      Duration transactionWaitTimeout,
+      Duration maxWindowDuration,
+      Duration pollInterval,
+      CheckpointFlushPolicy checkpointFlushPolicy,
+      Duration heartbeatInterval,
+      int maxConsecutiveWindowTimeouts,
       RuntimeLoopObserver<TX> observer,
       MeterRegistry meterRegistry,
       Tap tap) {
@@ -78,6 +138,7 @@ public final class RelationalRuntimeAssembly {
             typedSession.chunkReader(),
             new WindowReconciler(tap),
             transactionWaitTimeout,
+            maxWindowDuration,
             pollInterval,
             tap);
     DefaultTargetedRepairCoordinator<TX> targetedRepairCoordinator =
@@ -88,6 +149,7 @@ public final class RelationalRuntimeAssembly {
             typedSession.chunkReader(),
             new WindowReconciler(tap),
             transactionWaitTimeout,
+            maxWindowDuration,
             pollInterval,
             tap);
     RuntimeStateDumpRequestCoordinator<TX> requestCoordinator =
@@ -98,14 +160,20 @@ public final class RelationalRuntimeAssembly {
             stateStore.schemas(),
             dumpCoordinator,
             targetedRepairCoordinator,
-            () -> List.copyOf(bootstrapped.contractSchemas()),
+            () -> {
+              var runtimeSchemas = typedRuntime.currentCapturedSchemas();
+              return runtimeSchemas == null || runtimeSchemas.isEmpty()
+                  ? List.copyOf(bootstrapped.contractSchemas())
+                  : List.copyOf(runtimeSchemas);
+            },
             chunkSize,
-            tap);
+            tap,
+            maxConsecutiveWindowTimeouts);
     var instrumentedRequestCoordinator =
         RuntimeMeasurementWrappers.instrumentCoordinator(
             adapterLabel, meterRegistry, requestCoordinator);
     RuntimeStreamingPump<TX> streamingPump =
-        typedSession.streamingPump(checkpointFlushPolicy, observer, tap);
+        typedSession.streamingPump(checkpointFlushPolicy, observer, heartbeatInterval, tap);
     RuntimeRequestPump<TX> requestPump =
         new RuntimeRequestPump<>(
             streamingPump,

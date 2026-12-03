@@ -493,6 +493,97 @@ class RuntimeStateDumpRequestCoordinatorTests {
     }
   }
 
+  @Test
+  void primaryKeysMidWindowIllegalArgumentExceptionPropagatesAndDoesNotMarkRequestFailed()
+      throws Exception {
+    TableSchema schema = schema();
+    DumpRequest request =
+        DumpRequest.fromPrimaryKeyLiterals(
+            "repair-mid-window-iae",
+            DumpScope.PRIMARY_KEYS,
+            schema.tableId(),
+            schema,
+            List.of("1"));
+    NumberFormatException decodeFailure = new NumberFormatException("bad wire numeric value");
+    TargetedRepairCoordinator<TestTransaction> throwingRepair =
+        new TargetedRepairCoordinator<>() {
+          @Override
+          public TargetedRepairResult<TestTransaction> coordinate(
+              DumpRequest req, TableSchema s) {
+            throw decodeFailure;
+          }
+
+          @Override
+          public void acknowledge(TargetedRepairOutcome<TestTransaction> outcome) {}
+        };
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("coordinator-pk-mid-window-iae"))) {
+      stateStore.dumpRequests().upsert(request);
+      RuntimeStateDumpRequestCoordinator<TestTransaction> coordinator =
+          new RuntimeStateDumpRequestCoordinator<>(
+              "PostgreSQL",
+              "sourceA",
+              stateStore.dumpRequests(),
+              stateStore.schemas(),
+              new FakeDumpWindowCoordinator(null),
+              throwingRepair,
+              () -> List.of(schema),
+              100,
+              io.github.aandreakis.dblog.tap.NoopTap.INSTANCE);
+
+      org.assertj.core.api.Assertions.assertThatThrownBy(coordinator::coordinateNextBatch)
+          .isSameAs(decodeFailure);
+      assertThat(stateStore.dumpRequests().loadStatus(request.requestId()).orElseThrow().state())
+          .as("mid-window decode IllegalArgumentException must fail closed, not mark request FAILED")
+          .isEqualTo(DumpRequestState.ACTIVE);
+    }
+  }
+
+  @Test
+  void primaryKeysRequestWithIncompatiblePersistedTupleFailsBeforeOpeningRepairWindow()
+      throws Exception {
+    TableSchema currentSchema = schema();
+    // Persisted request carries a STRING tuple for column 'id' even though current schema has INTEGER.
+    DumpRequest incompatible =
+        new DumpRequest(
+            "repair-bad-persisted-tuple",
+            DumpScope.PRIMARY_KEYS,
+            currentSchema.tableId(),
+            List.of(
+                io.github.aandreakis.dblog.core.schema.PrimaryKeyTuple.fromValues(
+                    List.of("id"),
+                    List.of(
+                        io.github.aandreakis.dblog.core.schema.PrimaryKeyValue.fromLiteral(
+                            NeutralColumnType.STRING, "not-an-integer")))));
+    FakeTargetedRepairCoordinator repairCoordinator = new FakeTargetedRepairCoordinator();
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("coordinator-pk-bad-persisted"))) {
+      stateStore.dumpRequests().upsert(incompatible);
+      RuntimeStateDumpRequestCoordinator<TestTransaction> coordinator =
+          new RuntimeStateDumpRequestCoordinator<>(
+              "PostgreSQL",
+              "sourceA",
+              stateStore.dumpRequests(),
+              stateStore.schemas(),
+              new FakeDumpWindowCoordinator(null),
+              repairCoordinator,
+              () -> List.of(currentSchema),
+              100,
+              io.github.aandreakis.dblog.tap.NoopTap.INSTANCE);
+
+      assertThat(coordinator.coordinateNextBatch()).isEmpty();
+      assertThat(repairCoordinator.coordinateCallCount)
+          .as("invalid persisted PK tuple must fail before opening repair window")
+          .isZero();
+      DumpRequestStatus status =
+          stateStore.dumpRequests().loadStatus(incompatible.requestId()).orElseThrow();
+      assertThat(status.state()).isEqualTo(DumpRequestState.FAILED);
+      assertThat(status.failureReason()).contains("invalid primary-key literal input");
+    }
+  }
+
   private static TableSchema schema() {
     return TableSchema.create(
         new TableId("source", "appdb", "widgets"),

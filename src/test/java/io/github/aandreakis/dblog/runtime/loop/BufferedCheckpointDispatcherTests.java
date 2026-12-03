@@ -13,6 +13,7 @@ import io.github.aandreakis.dblog.core.model.SourcePosition;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.runtime.observer.RuntimeLoopObserver;
 import io.github.aandreakis.dblog.tap.NoopTap;
+import io.github.aandreakis.dblog.tap.Tap;
 import io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -22,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 class BufferedCheckpointDispatcherTests {
   @Test
@@ -60,7 +62,7 @@ class BufferedCheckpointDispatcherTests {
 
     assertThat(runtime.acknowledged).containsExactly(transaction);
     assertThat(observer.advancedReasons).containsExactly("shutdown");
-    assertThat(observer.bufferedCounts).containsExactly(1, 1, 1, 0);
+    assertThat(observer.bufferedCounts).containsExactly(1, 1, 0);
   }
 
   @Test
@@ -80,6 +82,81 @@ class BufferedCheckpointDispatcherTests {
         .hasMessageContaining("ack exploded");
     assertThat(observer.persistedStages).containsExactly("stream");
     assertThat(observer.advancedReasons).isEmpty();
+  }
+
+  @Test
+  void retainsPendingCheckpointAfterAcknowledgeFailureSoSubsequentFlushRetries() throws Exception {
+    TestTransaction transaction = transaction("tx-retry", 4, 3);
+    RecordingObserver observer = new RecordingObserver();
+    RecordingRuntime runtime = new RecordingRuntime();
+    runtime.failAcknowledge = new SQLException("transient ack error");
+    Tap tap = Mockito.mock(Tap.class);
+    BufferedCheckpointDispatcher<TestTransaction> dispatcher =
+        new BufferedCheckpointDispatcher<>(
+            runtime,
+            new CheckpointFlushPolicy(3, Duration.ofMinutes(5)),
+            observer,
+            tap);
+
+    assertThatThrownBy(() -> dispatcher.recordPersisted("stream", transaction))
+        .isInstanceOf(SQLException.class)
+        .hasMessageContaining("transient ack error");
+    assertThat(runtime.acknowledged).isEmpty();
+    Mockito.verify(tap, Mockito.never()).onCheckpointAdvanced(Mockito.any(), Mockito.anyInt(), Mockito.anyString());
+
+    runtime.failAcknowledge = null;
+    dispatcher.forceFlush("stream", "shutdown");
+
+    assertThat(runtime.acknowledged).containsExactly(transaction);
+    assertThat(observer.advancedReasons).containsExactly("shutdown");
+    Mockito.verify(tap)
+        .onCheckpointAdvanced(transaction.checkpointPosition(), 3, "shutdown");
+  }
+
+  @Test
+  void reportsAccurateBufferedEventCountToTapOnCheckpointAdvance() throws Exception {
+    TestTransaction tx1 = transaction("tx-1", 1, 2);
+    TestTransaction tx2 = transaction("tx-2", 2, 3);
+    RecordingRuntime runtime = new RecordingRuntime();
+    RecordingObserver observer = new RecordingObserver();
+    Tap tap = Mockito.mock(Tap.class);
+    BufferedCheckpointDispatcher<TestTransaction> dispatcher =
+        new BufferedCheckpointDispatcher<>(
+            runtime,
+            new CheckpointFlushPolicy(5, Duration.ofMinutes(5)),
+            observer,
+            tap);
+
+    dispatcher.recordPersisted("stream", tx1);
+    dispatcher.recordPersisted("stream", tx2);
+
+    assertThat(runtime.acknowledged).containsExactly(tx2);
+    Mockito.verify(tap)
+        .onCheckpointAdvanced(tx2.checkpointPosition(), 5, "batched-threshold");
+  }
+
+  @Test
+  void skipsStaleBufferedCheckpointWhenRuntimeRunIdChangesBeforeFlush() throws Exception {
+    TestTransaction tx1 = transaction("tx-1", 1, 2);
+    RecordingWatermarkRuntime runtime = new RecordingWatermarkRuntime("run-1");
+    RecordingObserver observer = new RecordingObserver();
+    Tap tap = Mockito.mock(Tap.class);
+    BufferedCheckpointDispatcher<TestTransaction> dispatcher =
+        new BufferedCheckpointDispatcher<>(
+            runtime,
+            new CheckpointFlushPolicy(10, Duration.ofMinutes(5)),
+            observer,
+            tap);
+
+    dispatcher.recordPersisted("stream", tx1);
+    // Runtime reopens onto run-2 before flush runs.
+    runtime.runId = "run-2";
+    dispatcher.forceFlush("stream", "shutdown");
+
+    assertThat(runtime.acknowledged).isEmpty();
+    assertThat(observer.advancedReasons).isEmpty();
+    Mockito.verify(tap, Mockito.never())
+        .onCheckpointAdvanced(Mockito.any(), Mockito.anyInt(), Mockito.anyString());
   }
 
   private static TestTransaction transaction(String transactionId, int ordinal, int eventCount) {
@@ -137,6 +214,48 @@ class BufferedCheckpointDispatcherTests {
         throw failAcknowledge;
       }
       acknowledged.add(transaction);
+    }
+  }
+
+  private static final class RecordingWatermarkRuntime
+      implements io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime<TestTransaction> {
+    private final List<TestTransaction> acknowledged = new ArrayList<>();
+    private String runId;
+
+    private RecordingWatermarkRuntime(String runId) {
+      this.runId = runId;
+    }
+
+    @Override
+    public <T> T executeChunkRead(
+        TableId table,
+        io.github.aandreakis.dblog.adapter.api.SourceChunkReader reader,
+        io.github.aandreakis.dblog.adapter.api.ChunkReadWork<T> work) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public <T> io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult<T>
+        executeChunkReadInWatermarkWindow(
+            TableId table,
+            io.github.aandreakis.dblog.adapter.api.SourceChunkReader reader,
+            io.github.aandreakis.dblog.adapter.api.ChunkReadWithWindowWork<T> work) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Optional<TestTransaction> readPendingTransaction() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void acknowledge(TestTransaction transaction) {
+      acknowledged.add(transaction);
+    }
+
+    @Override
+    public String currentRunId() {
+      return runId;
     }
   }
 

@@ -7,6 +7,7 @@ import static io.github.aandreakis.dblog.testsupport.DockerAvailabilityGate.assu
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.github.aandreakis.dblog.DbLogRuntimeException;
 import io.github.aandreakis.dblog.adapter.api.OpenedSourceRuntime;
 import io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig;
 import io.github.aandreakis.dblog.adapter.postgres.PostgresLiveStreamingRuntime;
@@ -27,6 +28,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLTransientConnectionException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
@@ -541,7 +543,8 @@ class PostgresSourceAdapterLiveRuntimeIT {
           }
 
           assertThatThrownBy(() -> adapter.openRuntime(config, secondStateStore, List.of(schema)))
-              .isInstanceOf(IllegalStateException.class)
+              .isInstanceOf(DbLogRuntimeException.class)
+              .hasCauseInstanceOf(SQLTransientConnectionException.class)
               .hasMessageContaining("already active");
         } finally {
           firstOpen.runtime().close();

@@ -13,6 +13,10 @@ public interface MySqlBinlogStream extends AutoCloseable {
     return Optional.empty();
   }
 
+  default Optional<MySqlSourcePosition> initialConnectedPosition() {
+    return connectedPosition();
+  }
+
   default SourceFlowControlSnapshot sourceFlowControlSnapshot() {
     return SourceFlowControlSnapshot.unavailable();
   }

@@ -10,7 +10,9 @@ import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,8 +39,13 @@ public final class RetryingRuntimeReadSupport<H extends AutoCloseable> implement
   private final Counter reconnectFailureCounter;
   private final Counter reconnectDowntimeMillisCounter;
   private final AtomicInteger reconnecting;
+  private final ReentrantLock operationLock = new ReentrantLock();
+  private final Object stateLock = new Object();
+  private final AtomicBoolean closed = new AtomicBoolean(false);
 
-  private H currentHandle;
+  private volatile H currentHandle;
+  private volatile Throwable terminalFailure;
+  private Thread reconnectingThread;
 
   public RetryingRuntimeReadSupport(
       MeterRegistry meterRegistry,
@@ -103,30 +110,55 @@ public final class RetryingRuntimeReadSupport<H extends AutoCloseable> implement
    * {@code afterReopen} instead of repeating the read on the reopened handle, so the reopened
    * handle's first data reaches a caller that can see the run change first.
    */
-  public synchronized <T> T readOrReopen(SqlHandleWork<H, T> readWork, T afterReopen)
+  public <T> T readOrReopen(SqlHandleWork<H, T> readWork, T afterReopen)
       throws SQLException {
     Objects.requireNonNull(readWork, "readWork");
+    operationLock.lock();
     try {
-      return readWork.execute(currentHandle);
-    } catch (SQLException failure) {
-      recoverAfterFailure(failure);
-      return afterReopen;
-    }
-  }
-
-  public synchronized <T> T executeWithRetry(SqlHandleWork<H, T> work) throws SQLException {
-    Objects.requireNonNull(work, "work");
-    while (true) {
+      H handle = requireCurrentHandle();
       try {
-        return work.execute(currentHandle);
+        return readWork.execute(handle);
       } catch (SQLException failure) {
-        recoverAfterFailure(failure);
+        recoverAfterFailureLocked(failure);
+        return afterReopen;
       }
+    } finally {
+      operationLock.unlock();
     }
   }
 
-  public synchronized void recoverAfterFailure(SQLException failure) throws SQLException {
+  public <T> T executeWithRetry(SqlHandleWork<H, T> work) throws SQLException {
+    Objects.requireNonNull(work, "work");
+    operationLock.lock();
+    try {
+      while (true) {
+        H handle = requireCurrentHandle();
+        try {
+          return work.execute(handle);
+        } catch (SQLException failure) {
+          recoverAfterFailureLocked(failure);
+        }
+      }
+    } finally {
+      operationLock.unlock();
+    }
+  }
+
+  public void recoverAfterFailure(SQLException failure) throws SQLException {
     Objects.requireNonNull(failure, "failure");
+    operationLock.lock();
+    try {
+      recoverAfterFailureLocked(failure);
+    } finally {
+      operationLock.unlock();
+    }
+  }
+
+  private void recoverAfterFailureLocked(SQLException failure) throws SQLException {
+    if (closed.get()) {
+      reconnecting.set(0);
+      throw failure;
+    }
     RuntimeFailureDisposition disposition = failureClassifier.classify(failure);
     if (disposition == RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH) {
       reconnecting.set(0);
@@ -136,59 +168,152 @@ public final class RetryingRuntimeReadSupport<H extends AutoCloseable> implement
     reconnectAfterReadFailure(failure);
   }
 
-  public synchronized H currentHandle() {
+  public H currentHandle() {
     return currentHandle;
   }
 
+  public H requireCurrentHandle() {
+    H handle = currentHandle;
+    if (handle != null) {
+      return handle;
+    }
+    if (closed.get()) {
+      throw new IllegalStateException(adapterLabel + " source runtime handle is closed");
+    }
+    Throwable failure = terminalFailure;
+    if (failure != null) {
+      throw new IllegalStateException(
+          adapterLabel + " source runtime has no active handle after hard reconnect failure",
+          failure);
+    }
+    throw new IllegalStateException(adapterLabel + " source runtime has no active handle");
+  }
+
   @Override
-  public synchronized void close() throws SQLException {
-    reconnecting.set(0);
-    closeCurrentQuietly(null);
+  public void close() throws SQLException {
+    H handleToClose;
+    Thread threadToInterrupt;
+    synchronized (stateLock) {
+      closed.set(true);
+      reconnecting.set(0);
+      handleToClose = currentHandle;
+      currentHandle = null;
+      threadToInterrupt = reconnectingThread;
+    }
+    if (threadToInterrupt != null) {
+      threadToInterrupt.interrupt();
+    }
+    closeHandleQuietly(handleToClose, null);
   }
 
   private void reconnectAfterReadFailure(SQLException readFailure) throws SQLException {
     readFailureCounter.increment();
+    if (closed.get()) {
+      reconnecting.set(0);
+      throw closedDuringReconnectException(readFailure);
+    }
     retryObserver.retrying(readFailure);
     reconnecting.set(1);
     log.warn(
-        "{} source runtime operation failed; retrying reconnect every {} until the source becomes reachable again",
+        "{} source runtime operation failed, retrying reconnect every {} until the source becomes reachable again",
         adapterLabel,
         reconnectBackoff,
         readFailure);
-    closeCurrentQuietly(readFailure);
+    H previousHandle;
+    synchronized (stateLock) {
+      previousHandle = currentHandle;
+      currentHandle = null;
+    }
+    closeHandleQuietly(previousHandle, readFailure);
 
     long reconnectStartedAtNanos = System.nanoTime();
     int attempt = 0;
     try {
-      while (currentHandle == null) {
+      while (true) {
+        synchronized (stateLock) {
+          if (closed.get()) {
+            reconnecting.set(0);
+            throw closedDuringReconnectException(readFailure);
+          }
+          if (currentHandle != null) {
+            return;
+          }
+          reconnectingThread = Thread.currentThread();
+        }
         attempt++;
         reconnectAttemptCounter.increment();
-        sleepBeforeRetry(readFailure);
         try {
-          currentHandle = opener.open();
-          reconnectSuccessCounter.increment();
-          reconnecting.set(0);
-          retryObserver.recovered();
-          log.info(
-              "{} source runtime reconnect succeeded after {} attempt(s)",
-              adapterLabel,
-              attempt);
-        } catch (SQLException reopenFailure) {
-          RuntimeFailureDisposition reopenDisposition =
-              failureClassifier.classify(reopenFailure);
-          if (reopenDisposition == RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH) {
+          sleepBeforeRetry(readFailure);
+          if (closed.get()) {
+            reconnecting.set(0);
+            throw closedDuringReconnectException(readFailure);
+          }
+          try {
+            H reopened = opener.open();
+            if (reopened == null) {
+              throw new IllegalStateException(
+                  adapterLabel + " source runtime opener returned a null handle");
+            }
+            boolean installed;
+            synchronized (stateLock) {
+              if (closed.get()) {
+                installed = false;
+              } else {
+                currentHandle = reopened;
+                terminalFailure = null;
+                installed = true;
+              }
+            }
+            if (!installed) {
+              closeHandleQuietly(reopened, readFailure);
+              reconnecting.set(0);
+              throw closedDuringReconnectException(readFailure);
+            }
+            reconnectSuccessCounter.increment();
+            reconnecting.set(0);
+            retryObserver.recovered();
+            log.info(
+                "{} source runtime reconnect succeeded after {} attempt(s)",
+                adapterLabel,
+                attempt);
+            return;
+          } catch (SQLException reopenFailure) {
+            if (closed.get()) {
+              reconnecting.set(0);
+              throw reopenFailure;
+            }
+            RuntimeFailureDisposition reopenDisposition =
+                failureClassifier.classify(reopenFailure);
+            if (reopenDisposition == RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH) {
+              synchronized (stateLock) {
+                terminalFailure = reopenFailure;
+              }
+              reconnecting.set(0);
+              retryObserver.failed(reopenFailure);
+              throw reopenFailure;
+            }
+            retryObserver.retrying(reopenFailure);
+            reconnectFailureCounter.increment();
+            log.warn(
+                "{} source runtime reconnect attempt {} failed, retrying in {}",
+                adapterLabel,
+                attempt,
+                reconnectBackoff,
+                reopenFailure);
+          } catch (RuntimeException reopenFailure) {
+            synchronized (stateLock) {
+              terminalFailure = reopenFailure;
+            }
             reconnecting.set(0);
             retryObserver.failed(reopenFailure);
             throw reopenFailure;
           }
-          retryObserver.retrying(reopenFailure);
-          reconnectFailureCounter.increment();
-          log.warn(
-              "{} source runtime reconnect attempt {} failed; retrying in {}",
-              adapterLabel,
-              attempt,
-              reconnectBackoff,
-              reopenFailure);
+        } finally {
+          synchronized (stateLock) {
+            if (reconnectingThread == Thread.currentThread()) {
+              reconnectingThread = null;
+            }
+          }
         }
       }
     } finally {
@@ -197,26 +322,42 @@ public final class RetryingRuntimeReadSupport<H extends AutoCloseable> implement
     }
   }
 
+  private SQLException closedDuringReconnectException(SQLException originalFailure) {
+    SQLException failure =
+        new SQLException(adapterLabel + " source runtime was closed during reconnect");
+    if (originalFailure != null) {
+      failure.addSuppressed(originalFailure);
+    }
+    synchronized (stateLock) {
+      terminalFailure = failure;
+    }
+    return failure;
+  }
+
   private void sleepBeforeRetry(SQLException originalFailure) throws SQLException {
     try {
       sleeper.sleep(reconnectBackoff);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
+      reconnecting.set(0);
       SQLException failure =
           new SQLException(
               adapterLabel + " source runtime reconnect loop was interrupted while waiting to retry",
               interrupted);
       failure.addSuppressed(originalFailure);
+      synchronized (stateLock) {
+        terminalFailure = failure;
+      }
       throw failure;
     }
   }
 
-  private void closeCurrentQuietly(SQLException originalFailure) throws SQLException {
-    if (currentHandle == null) {
+  private void closeHandleQuietly(H handle, SQLException originalFailure) throws SQLException {
+    if (handle == null) {
       return;
     }
     try {
-      currentHandle.close();
+      handle.close();
     } catch (Exception closeFailure) {
       if (originalFailure == null) {
         if (closeFailure instanceof SQLException sqlException) {
@@ -226,8 +367,6 @@ public final class RetryingRuntimeReadSupport<H extends AutoCloseable> implement
             adapterLabel + " source runtime handle close failed during shutdown", closeFailure);
       }
       originalFailure.addSuppressed(closeFailure);
-    } finally {
-      currentHandle = null;
     }
   }
 

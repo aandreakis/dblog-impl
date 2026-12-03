@@ -1,6 +1,7 @@
 package io.github.aandreakis.dblog.sink.jdbc;
 
 import io.github.aandreakis.dblog.core.model.TableId;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -58,6 +59,9 @@ public enum JdbcApplyTargetDialect {
     }
   };
 
+  private static final String DEFAULT_MYSQL_ROW_ALIAS = "__dblog_new_row";
+  private static final String FALLBACK_MYSQL_ROW_ALIAS = "__dblog_new_row_alias";
+
   private final String driverClassName;
   private final char identifierQuote;
 
@@ -71,14 +75,32 @@ public enum JdbcApplyTargetDialect {
   }
 
   public String deleteSql(TableId tableId, List<String> primaryKeyColumns) {
-    return "DELETE FROM "
-        + qualifiedTableName(tableId)
-        + " WHERE "
-        + primaryKeyColumns.stream()
-            .map(this::quoteIdentifier)
-            .map(column -> column + " = ?")
-            .reduce((left, right) -> left + " AND " + right)
-            .orElseThrow();
+    Objects.requireNonNull(primaryKeyColumns, "primaryKeyColumns");
+    return deleteSql(tableId, primaryKeyColumns, Collections.nCopies(primaryKeyColumns.size(), "?"));
+  }
+
+  public String deleteSql(
+      TableId tableId, List<String> primaryKeyColumns, List<String> valueExpressions) {
+    Objects.requireNonNull(primaryKeyColumns, "primaryKeyColumns");
+    Objects.requireNonNull(valueExpressions, "valueExpressions");
+    if (primaryKeyColumns.isEmpty()) {
+      throw new IllegalArgumentException("primaryKeyColumns must not be empty");
+    }
+    if (primaryKeyColumns.size() != valueExpressions.size()) {
+      throw new IllegalArgumentException(
+          "primaryKeyColumns and valueExpressions must have the same size");
+    }
+    StringBuilder predicates = new StringBuilder();
+    for (int index = 0; index < primaryKeyColumns.size(); index++) {
+      if (index > 0) {
+        predicates.append(" AND ");
+      }
+      predicates
+          .append(quoteIdentifier(primaryKeyColumns.get(index)))
+          .append(" = ")
+          .append(requireNonBlank(valueExpressions.get(index), "valueExpression"));
+    }
+    return "DELETE FROM " + qualifiedTableName(tableId) + " WHERE " + predicates;
   }
 
   public abstract String upsertSql(
@@ -112,7 +134,7 @@ public enum JdbcApplyTargetDialect {
       List<String> columns,
       List<String> primaryKeyColumns,
       List<String> valueExpressions) {
-    String rowAlias = "new_row";
+    String rowAlias = mysqlRowAliasFor(tableId);
     String qualifiedTable = qualifiedTableName(tableId);
     String columnList = quotedColumnList(columns);
     List<String> assignmentColumns =
@@ -137,6 +159,13 @@ public enum JdbcApplyTargetDialect {
         + rowAlias
         + " ON DUPLICATE KEY UPDATE "
         + assignments;
+  }
+
+  private static String mysqlRowAliasFor(TableId tableId) {
+    Objects.requireNonNull(tableId, "tableId");
+    return DEFAULT_MYSQL_ROW_ALIAS.equalsIgnoreCase(tableId.tableName())
+        ? FALLBACK_MYSQL_ROW_ALIAS
+        : DEFAULT_MYSQL_ROW_ALIAS;
   }
 
   final String quotedColumnList(List<String> columns) {

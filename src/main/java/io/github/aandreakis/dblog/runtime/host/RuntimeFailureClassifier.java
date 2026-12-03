@@ -11,7 +11,7 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.sql.SQLException;
-import java.sql.SQLTransientConnectionException;
+import java.sql.SQLTransientException;
 import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -31,72 +31,72 @@ public final class RuntimeFailureClassifier {
   }
 
   private static RuntimeFailureDisposition classify(Throwable failure) {
-    Throwable current = failure;
-    while (current != null) {
-      if (current instanceof ProtocolDriftException
-          || current instanceof MetadataCorruptionException
-          || current instanceof UnsupportedSourceStateException
-          || current instanceof SchemaCompatibilityException
-          || current instanceof CheckpointAdvanceException
-          || current instanceof TargetApplyContractException
-          || current instanceof IllegalArgumentException) {
-        return RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
-      }
-      if (current instanceof SQLException sqlException) {
-        return classifySql(sqlException);
-      }
-      if (current instanceof ConnectException
-          || current instanceof UnknownHostException
-          || current instanceof SocketTimeoutException
-          || current instanceof SocketException) {
-        return RuntimeFailureDisposition.RETRYABLE_AVAILABILITY;
-      }
-      current = current.getCause();
+    if (failure == null) {
+      return RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
     }
-    return RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
-  }
-
-  private static RuntimeFailureDisposition classifySql(SQLException failure) {
     boolean availabilityObserved = false;
-    ArrayDeque<SQLException> pending = new ArrayDeque<>();
-    Set<SQLException> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    ArrayDeque<Throwable> pending = new ArrayDeque<>();
+    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     pending.add(failure);
     while (!pending.isEmpty()) {
-      SQLException current = pending.removeFirst();
+      Throwable current = pending.removeFirst();
       if (!visited.add(current)) {
         continue;
       }
-      SqlFailureSignal signal = classifySingleSql(current);
-      if (signal == SqlFailureSignal.HARD_CONTRACT) {
+      if (isHardContractException(current)) {
         return RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
       }
-      if (signal == SqlFailureSignal.AVAILABILITY) {
+      if (current instanceof SQLException sqlException) {
+        SqlFailureSignal signal = classifySingleSql(sqlException);
+        if (signal == SqlFailureSignal.HARD_CONTRACT) {
+          return RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
+        }
+        if (signal == SqlFailureSignal.AVAILABILITY) {
+          availabilityObserved = true;
+        }
+        if (sqlException.getNextException() != null) {
+          pending.add(sqlException.getNextException());
+        }
+      } else if (isRetryableNetworkException(current)) {
         availabilityObserved = true;
       }
-      if (current.getNextException() != null) {
-        pending.add(current.getNextException());
-      }
-      if (current.getCause() instanceof SQLException causeSql) {
-        pending.add(causeSql);
+      if (current.getCause() != null) {
+        pending.add(current.getCause());
       }
     }
+    return availabilityObserved
+        ? RuntimeFailureDisposition.RETRYABLE_AVAILABILITY
+        : RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
+  }
 
-    if (availabilityObserved) {
-      return RuntimeFailureDisposition.RETRYABLE_AVAILABILITY;
-    }
-    return RuntimeFailureDisposition.FAIL_HARD_CONTRACT_BREACH;
+  private static boolean isHardContractException(Throwable failure) {
+    return failure instanceof ProtocolDriftException
+        || failure instanceof MetadataCorruptionException
+        || failure instanceof UnsupportedSourceStateException
+        || failure instanceof SchemaCompatibilityException
+        || failure instanceof CheckpointAdvanceException
+        || failure instanceof TargetApplyContractException
+        || failure instanceof IllegalArgumentException;
+  }
+
+  private static boolean isRetryableNetworkException(Throwable failure) {
+    return failure instanceof ConnectException
+        || failure instanceof UnknownHostException
+        || failure instanceof SocketTimeoutException
+        || failure instanceof SocketException;
   }
 
   private static SqlFailureSignal classifySingleSql(SQLException sql) {
     String sqlState = sql.getSQLState();
     if (sqlState != null) {
-      if (sqlState.startsWith("28")
-          || sqlState.startsWith("3D")
-          || sqlState.startsWith("3F")
-          || sqlState.startsWith("42")) {
+      String normalizedSqlState = sqlState.trim().toUpperCase(Locale.ROOT);
+      if (normalizedSqlState.startsWith("28")
+          || normalizedSqlState.startsWith("3D")
+          || normalizedSqlState.startsWith("3F")
+          || normalizedSqlState.startsWith("42")) {
         return SqlFailureSignal.HARD_CONTRACT;
       }
-      if (sqlState.startsWith("08")) {
+      if (isRetryableSqlState(normalizedSqlState)) {
         return SqlFailureSignal.AVAILABILITY;
       }
     }
@@ -122,7 +122,7 @@ public final class RuntimeFailureClassifier {
         "logical slot is missing")) {
       return SqlFailureSignal.HARD_CONTRACT;
     }
-    if (sql instanceof SQLTransientConnectionException) {
+    if (sql instanceof SQLTransientException) {
       return SqlFailureSignal.AVAILABILITY;
     }
     if (containsAny(
@@ -145,10 +145,21 @@ public final class RuntimeFailureClassifier {
     return SqlFailureSignal.UNKNOWN;
   }
 
+  private static boolean isRetryableSqlState(String sqlState) {
+    return sqlState.startsWith("08")
+        || "57P01".equals(sqlState)
+        || "57P02".equals(sqlState)
+        || "57P03".equals(sqlState)
+        || "53300".equals(sqlState)
+        || "40001".equals(sqlState)
+        || "40P01".equals(sqlState);
+  }
+
   private static String flattenedMessage(Throwable failure) {
     StringBuilder builder = new StringBuilder();
+    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
     Throwable current = failure;
-    while (current != null) {
+    while (current != null && visited.add(current)) {
       if (current.getMessage() != null) {
         if (!builder.isEmpty()) {
           builder.append(' ');

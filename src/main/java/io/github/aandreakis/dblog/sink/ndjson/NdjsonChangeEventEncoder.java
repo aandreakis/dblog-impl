@@ -49,7 +49,6 @@ public final class NdjsonChangeEventEncoder {
     return false;
   }
 
-  @SuppressWarnings("unchecked")
   private static void appendValue(StringBuilder builder, Object value) {
     if (value == null) {
       builder.append("null");
@@ -59,13 +58,27 @@ public final class NdjsonChangeEventEncoder {
       appendString(builder, stringValue);
       return;
     }
+    if (value instanceof Float floatValue) {
+      if (Float.isFinite(floatValue)) {
+        builder.append(floatValue);
+      } else {
+        appendString(builder, Float.toString(floatValue));
+      }
+      return;
+    }
+    if (value instanceof Double doubleValue) {
+      if (Double.isFinite(doubleValue)) {
+        builder.append(doubleValue);
+      } else {
+        appendString(builder, Double.toString(doubleValue));
+      }
+      return;
+    }
     if (value instanceof Boolean
         || value instanceof Integer
         || value instanceof Long
         || value instanceof Short
         || value instanceof Byte
-        || value instanceof Float
-        || value instanceof Double
         || value instanceof BigInteger
         || value instanceof BigDecimal) {
       builder.append(String.valueOf(value));
@@ -104,8 +117,8 @@ public final class NdjsonChangeEventEncoder {
     if (value instanceof Map<?, ?> mapValue) {
       builder.append('{');
       boolean first = true;
-      for (Map.Entry<String, Object> entry : ((Map<String, Object>) mapValue).entrySet()) {
-        first = appendField(builder, entry.getKey(), entry.getValue(), first);
+      for (Map.Entry<?, ?> entry : mapValue.entrySet()) {
+        first = appendField(builder, String.valueOf(entry.getKey()), entry.getValue(), first);
       }
       builder.append('}');
       return;

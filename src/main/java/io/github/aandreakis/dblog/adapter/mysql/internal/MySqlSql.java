@@ -3,6 +3,7 @@ package io.github.aandreakis.dblog.adapter.mysql.internal;
 import io.github.aandreakis.dblog.adapter.api.CachedPerSchemaSql;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
+import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import java.util.List;
 import java.util.Objects;
@@ -48,6 +49,13 @@ public final class MySqlSql {
     return CACHED_SQL.get(schema).targetedPrimaryKeysReadSql(primaryKeyCount);
   }
 
+  public static String targetedPrimaryKeyEquivalenceSql(
+      TableSchema schema, int actualPrimaryKeyCount, int requestedPrimaryKeyCount) {
+    return CACHED_SQL
+        .get(schema)
+        .targetedPrimaryKeyEquivalenceSql(actualPrimaryKeyCount, requestedPrimaryKeyCount);
+  }
+
   public static String qualifiedTableName(TableSchema schema) {
     Objects.requireNonNull(schema, "schema");
     return qualifiedTableName(schema.tableId());
@@ -78,10 +86,47 @@ public final class MySqlSql {
         + ")";
   }
 
+  private static String primaryKeyEqualityPredicate(TableSchema schema) {
+    if (schema.hasSinglePrimaryKey()) {
+      return quoteIdentifier(schema.primaryKeyColumn()) + " = ?";
+    }
+    return "("
+        + schema.primaryKeyColumns().stream()
+            .map(column -> quoteIdentifier(column) + " = ?")
+            .reduce((left, right) -> left + " AND " + right)
+            .orElseThrow()
+        + ")";
+  }
+
+  private static String primaryKeyRangeColumnExpression(ColumnDefinition column) {
+    String quoted = quoteIdentifier(column.name());
+    if (column.neutralType() == NeutralColumnType.ENUM_STRING) {
+      // MySQL ORDER BY on ENUM/SET sorts by numeric ordinal/bitmask while range comparisons
+      // against string parameters compare lexically. CONCAT(col, '') forces lexical string
+      // ordering consistently across ORDER BY and range predicates while preserving the column's
+      // own charset and collation (unlike CAST(col AS CHAR)).
+      return "CONCAT(" + quoted + ", '')";
+    }
+    return quoted;
+  }
+
+  private static String primaryKeyRangeTupleExpression(TableSchema schema) {
+    List<ColumnDefinition> primaryKeyDefinitions = schema.primaryKeyDefinitions();
+    if (schema.hasSinglePrimaryKey()) {
+      return primaryKeyRangeColumnExpression(primaryKeyDefinitions.getFirst());
+    }
+    return "("
+        + primaryKeyDefinitions.stream()
+            .map(MySqlSql::primaryKeyRangeColumnExpression)
+            .reduce((left, right) -> left + ", " + right)
+            .orElseThrow()
+        + ")";
+  }
+
   private static String primaryKeyOrderBy(TableSchema schema, String direction) {
-    return schema.primaryKeyColumns().stream()
-        .map(MySqlSql::quoteIdentifier)
-        .map(column -> column + " " + direction)
+    return schema.primaryKeyDefinitions().stream()
+        .map(MySqlSql::primaryKeyRangeColumnExpression)
+        .map(expression -> expression + " " + direction)
         .reduce((left, right) -> left + ", " + right)
         .orElseThrow();
   }
@@ -131,6 +176,8 @@ public final class MySqlSql {
     private final String primaryKeyProjection;
     private final String qualifiedTableName;
     private final String primaryKeyTupleExpression;
+    private final String primaryKeyRangeTupleExpression;
+    private final String primaryKeyEqualityCaseExpression;
     private final String primaryKeyOrderAsc;
     private final String primaryKeyOrderDesc;
     private final String upperBoundSql;
@@ -152,6 +199,9 @@ public final class MySqlSql {
       this.primaryKeyProjection = selectList(schema.primaryKeyDefinitions());
       this.qualifiedTableName = qualifiedTableName(schema);
       this.primaryKeyTupleExpression = primaryKeyTupleExpression(schema);
+      this.primaryKeyRangeTupleExpression = primaryKeyRangeTupleExpression(schema);
+      this.primaryKeyEqualityCaseExpression =
+          "CASE WHEN " + primaryKeyEqualityPredicate(schema) + " THEN 1 ELSE 0 END";
       this.primaryKeyOrderAsc = primaryKeyOrderBy(schema, "ASC");
       this.primaryKeyOrderDesc = primaryKeyOrderBy(schema, "DESC");
       this.upperBoundSql =
@@ -176,7 +226,7 @@ public final class MySqlSql {
               + " FROM "
               + qualifiedTableName
               + " WHERE "
-              + primaryKeyTupleExpression
+              + primaryKeyRangeTupleExpression
               + " > "
               + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
               + " ORDER BY "
@@ -188,7 +238,7 @@ public final class MySqlSql {
               + " FROM "
               + qualifiedTableName
               + " WHERE "
-              + primaryKeyTupleExpression
+              + primaryKeyRangeTupleExpression
               + " <= "
               + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
               + " ORDER BY "
@@ -200,11 +250,11 @@ public final class MySqlSql {
               + " FROM "
               + qualifiedTableName
               + " WHERE "
-              + primaryKeyTupleExpression
+              + primaryKeyRangeTupleExpression
               + " > "
               + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
               + " AND "
-              + primaryKeyTupleExpression
+              + primaryKeyRangeTupleExpression
               + " <= "
               + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, 1)
               + " ORDER BY "
@@ -239,6 +289,28 @@ public final class MySqlSql {
                   + " IN ("
                   + primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, count)
                   + ")");
+    }
+
+    private String targetedPrimaryKeyEquivalenceSql(
+        int actualPrimaryKeyCount, int requestedPrimaryKeyCount) {
+      if (actualPrimaryKeyCount <= 0 || requestedPrimaryKeyCount <= 0) {
+        throw new IllegalArgumentException(
+            "actualPrimaryKeyCount and requestedPrimaryKeyCount must be > 0");
+      }
+      StringBuilder builder = new StringBuilder();
+      builder.append("SELECT ").append(primaryKeyProjection);
+      for (int index = 0; index < requestedPrimaryKeyCount; index++) {
+        builder.append(", ").append(primaryKeyEqualityCaseExpression);
+      }
+      builder
+          .append(" FROM ")
+          .append(qualifiedTableName)
+          .append(" WHERE ")
+          .append(primaryKeyTupleExpression)
+          .append(" IN (")
+          .append(primaryKeyTuplePlaceholders(singlePrimaryKey, primaryKeyWidth, actualPrimaryKeyCount))
+          .append(")");
+      return builder.toString();
     }
   }
 }

@@ -1,8 +1,10 @@
 package io.github.aandreakis.dblog.adapter.mysql.internal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.aandreakis.dblog.core.model.TableId;
@@ -10,6 +12,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.Instant;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class JdbcMySqlSourceSchemaInspectorTests {
@@ -68,6 +71,91 @@ class JdbcMySqlSourceSchemaInspectorTests {
     assertThat(schema).isNotNull();
     assertThat(schema.columns().getFirst().sourceType()).isEqualTo("bigint unsigned");
     assertThat(schema.primaryKeyColumns()).containsExactly("a_id", "b_id");
+  }
+
+  @Test
+  void inspectsCapturedSchemasWithUppercaseDatabaseNameWithoutLowercasing() throws Exception {
+    ResultSet resultSet =
+        sequentialResultSet(
+            new Object[][] {
+              {"id", "bigint", "bigint(20)", "NO", 1},
+              {"name", "varchar", "varchar(255)", "YES", 0}
+            });
+    PreparedStatement statement = mock(PreparedStatement.class);
+    when(statement.executeQuery()).thenReturn(resultSet);
+    Connection connection = mock(Connection.class);
+    when(connection.prepareStatement(anyString())).thenReturn(statement);
+
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+
+    var schemas =
+        inspector.inspectCapturedSchemas(
+            connection, "mysql-source", "AppDB", List.of("AppDB.Widgets"));
+
+    assertThat(schemas).hasSize(1);
+    assertThat(schemas.getFirst().tableId())
+        .isEqualTo(new TableId("mysql-source", "AppDB", "Widgets"));
+    verify(statement).setString(1, "AppDB");
+    verify(statement).setString(2, "Widgets");
+  }
+
+  @Test
+  void rejectsConfiguredTableBelongingToDifferentDatabaseWithMixedCase() throws Exception {
+    Connection connection = mock(Connection.class);
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+
+    assertThatThrownBy(
+            () ->
+                inspector.inspectCapturedSchemas(
+                    connection, "mysql-source", "AppDB", List.of("OtherDB.Widgets")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("does not belong to runtime database AppDB");
+  }
+
+  @Test
+  void enforcesExactDatabaseCaseWhenLowerCaseTableNamesIsZeroAndAllowsCaseMismatchWhenNonZero()
+      throws Exception {
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+    Connection unusedConnection = mock(Connection.class);
+
+    // Default 4-arg overload and explicit lower_case_table_names=0 must fail closed on case mismatch.
+    assertThatThrownBy(
+            () ->
+                inspector.inspectCapturedSchemas(
+                    unusedConnection, "mysql-source", "App", List.of("app.orders")))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("does not belong to runtime database App");
+
+    // lower_case_table_names=1 and 2 allow case-insensitive database matching.
+    for (int mode : new int[] {1, 2}) {
+      ResultSet resultSet =
+          sequentialResultSet(
+              new Object[][] {
+                {"id", "bigint", "bigint(20)", "NO", 1},
+                {"name", "varchar", "varchar(255)", "YES", 0}
+              });
+      PreparedStatement statement = mock(PreparedStatement.class);
+      when(statement.executeQuery()).thenReturn(resultSet);
+      Connection connection = mock(Connection.class);
+      when(connection.prepareStatement(anyString())).thenReturn(statement);
+
+      var schemas =
+          inspector.inspectCapturedSchemas(
+              connection, "mysql-source", "App", List.of("app.orders"), mode);
+      assertThat(schemas).hasSize(1);
+      assertThat(schemas.getFirst().tableId())
+          .isEqualTo(new TableId("mysql-source", "App", "orders"));
+      verify(statement).setString(1, "App");
+      verify(statement).setString(2, "orders");
+    }
+
+    // Explicit lower_case_table_names=0 must reject case mismatch.
+    assertThatThrownBy(
+            () ->
+                inspector.inspectCapturedSchemas(
+                    unusedConnection, "mysql-source", "App", List.of("app.orders"), 0))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("lower_case_table_names=0");
   }
 
   private static Connection connectionReturning(ResultSet resultSet) throws Exception {

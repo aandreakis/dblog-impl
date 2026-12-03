@@ -219,7 +219,75 @@ class RelationalRuntimeBootstrapTests {
     }
   }
 
-  private static final class FakeAdapter implements SourceAdapter {
+  @Test
+  @org.junit.jupiter.api.Timeout(
+      value = 5,
+      threadMode = org.junit.jupiter.api.Timeout.ThreadMode.SEPARATE_THREAD)
+  void reopenFailurePreservesOuterHardContractRuntimeExceptionWrappingTransientSqlException()
+      throws Exception {
+    TableSchema liveSchema =
+        TableSchema.create(
+            new TableId("sourceA", "public", "customers"),
+            List.of(
+                new ColumnDefinition("id", "bigint", NeutralColumnType.INTEGER, true, false),
+                new ColumnDefinition("name", "varchar(255)", NeutralColumnType.STRING, false, true)),
+            Instant.parse("2026-04-10T00:05:00Z"));
+    java.util.concurrent.atomic.AtomicInteger reopenAttempts =
+        new java.util.concurrent.atomic.AtomicInteger();
+    FailingReadWatermarkRuntime firstRuntime = new FailingReadWatermarkRuntime();
+    SourceAdapter adapter =
+        new FakeAdapter(liveSchema) {
+          @Override
+          public OpenedSourceRuntime<? extends SourceTransaction<?>> openRuntime(
+              RelationalSourceConfig config,
+              RuntimeStateStore stateStore,
+              List<TableSchema> contractSchemas) {
+            int attempt = reopenAttempts.getAndIncrement();
+            if (attempt == 0) {
+              return new OpenedSourceRuntime<>(firstRuntime, new NoopChunkReader(), "cp:1");
+            }
+            if (attempt > 3) {
+              throw new AssertionError("reopen retried hard-contract ProtocolDriftException");
+            }
+            java.sql.SQLTransientConnectionException transientCause =
+                new java.sql.SQLTransientConnectionException("connection is closed", "08006");
+            throw new io.github.aandreakis.dblog.adapter.api.ProtocolDriftException(
+                "protocol drift during reopen", transientCause);
+          }
+        };
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("bootstrap-reopen-hard-contract"))) {
+      RelationalRuntimeBootstrap bootstrap = new RelationalRuntimeBootstrap();
+      RelationalRuntimeBootstrap.BootstrappedSession bootstrapped =
+          bootstrap.open(
+              new RelationalRuntimeBootstrap.BootstrapRequest(
+                  adapter,
+                  new RelationalSourceConfig(
+                      "sourceA",
+                      "jdbc:fake://localhost/db",
+                      "user",
+                      "",
+                      "db",
+                      List.of("public.customers"),
+                      java.util.Map.of(
+                          "fake.retryLogConnectionLoss",
+                          "true",
+                          "fake.reconnectBackoff",
+                          "PT0.005S"),
+                      false),
+                  stateStore,
+                  events -> {}));
+
+      assertThatThrownBy(() -> bootstrapped.session().runtime().readPendingTransaction())
+          .isInstanceOf(java.sql.SQLException.class)
+          .hasCauseInstanceOf(io.github.aandreakis.dblog.adapter.api.ProtocolDriftException.class);
+      // Initial open (1) + single reopen attempt (2), NOT an infinite reconnect loop.
+      assertThat(reopenAttempts.get()).isEqualTo(2);
+    }
+  }
+
+  private static class FakeAdapter implements SourceAdapter {
     private final TableSchema liveSchema;
     private boolean validated;
     private int inspectCount;
@@ -276,6 +344,34 @@ class RelationalRuntimeBootstrapTests {
     @Override
     public Optional<NoopTransaction> readPendingTransaction() {
       return Optional.empty();
+    }
+
+    @Override
+    public void acknowledge(NoopTransaction transaction) {}
+  }
+
+  private static final class FailingReadWatermarkRuntime
+      implements io.github.aandreakis.dblog.adapter.api.WatermarkWindowRuntime<NoopTransaction> {
+    @Override
+    public <T> T executeChunkRead(
+        TableId table,
+        SourceChunkReader reader,
+        io.github.aandreakis.dblog.adapter.api.ChunkReadWork<T> work) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public <T> io.github.aandreakis.dblog.adapter.api.WatermarkWindowResult<T>
+        executeChunkReadInWatermarkWindow(
+            TableId table,
+            SourceChunkReader reader,
+            io.github.aandreakis.dblog.adapter.api.ChunkReadWithWindowWork<T> work) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Optional<NoopTransaction> readPendingTransaction() throws java.sql.SQLException {
+      throw new java.sql.SQLTransientConnectionException("connection lost", "08006");
     }
 
     @Override

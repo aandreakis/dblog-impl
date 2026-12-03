@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -38,6 +39,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class BoundedSourceEventQueue<M> {
   private static final Duration OFFER_WAIT = Duration.ofMillis(100);
+  static final Duration DEFAULT_BACKPRESSURE_LOG_INTERVAL = Duration.ofSeconds(10);
 
   /**
    * When true, {@link #pollNow()} verifies it is only ever called from a single consumer thread
@@ -50,12 +52,13 @@ public final class BoundedSourceEventQueue<M> {
   private final ArrayBlockingQueue<M> delegate;
   private final int capacity;
   private final int resumeDepthThreshold;
+  private final LogRateLimiter pauseLogLimiter;
+  private final LogRateLimiter resumeLogLimiter;
   private final AtomicBoolean closed = new AtomicBoolean(false);
   private final AtomicReference<Throwable> failure = new AtomicReference<>();
   private final AtomicBoolean backpressureActive = new AtomicBoolean(false);
   private final AtomicReference<Thread> consumerThread = new AtomicReference<>();
   private final AtomicInteger blockedProducers = new AtomicInteger(0);
-  private final AtomicInteger depth = new AtomicInteger(0);
   private final AtomicInteger maxDepth = new AtomicInteger(0);
   private final AtomicLong totalEnqueued = new AtomicLong(0L);
   private final AtomicLong totalDequeued = new AtomicLong(0L);
@@ -68,6 +71,14 @@ public final class BoundedSourceEventQueue<M> {
   private final AtomicLong lastSampleDequeued = new AtomicLong(0L);
 
   public BoundedSourceEventQueue(String adapterLabel, int capacity) {
+    this(adapterLabel, capacity, DEFAULT_BACKPRESSURE_LOG_INTERVAL, System::nanoTime);
+  }
+
+  BoundedSourceEventQueue(
+      String adapterLabel,
+      int capacity,
+      Duration backpressureLogInterval,
+      LongSupplier nanoClock) {
     this.log =
         LoggerFactory.getLogger(
             "io.github.aandreakis.dblog.runtime."
@@ -76,41 +87,50 @@ public final class BoundedSourceEventQueue<M> {
     this.capacity = requirePositive(capacity, "capacity");
     this.resumeDepthThreshold = Math.max(0, capacity - defaultResumeDrainCount(capacity));
     this.delegate = new ArrayBlockingQueue<>(capacity);
+    Duration requiredInterval =
+        Objects.requireNonNull(backpressureLogInterval, "backpressureLogInterval");
+    if (requiredInterval.isNegative()) {
+      throw new IllegalArgumentException("backpressureLogInterval must be >= 0");
+    }
+    LongSupplier requiredClock = Objects.requireNonNull(nanoClock, "nanoClock");
+    long intervalNanos = requiredInterval.toNanos();
+    this.pauseLogLimiter = new LogRateLimiter(intervalNanos, requiredClock);
+    this.resumeLogLimiter = new LogRateLimiter(intervalNanos, requiredClock);
   }
 
   public boolean enqueue(M message) {
     Objects.requireNonNull(message, "message");
     boolean paused = false;
-    while (!closed.get() && failure.get() == null) {
-      try {
-        boolean offered =
-            paused
-                ? delegate.offer(message, OFFER_WAIT.toMillis(), TimeUnit.MILLISECONDS)
-                : delegate.offer(message);
-        if (!offered) {
-          if (!paused) {
-            paused = true;
-            producerPaused();
+    try {
+      while (!closed.get() && failure.get() == null) {
+        try {
+          boolean offered =
+              paused
+                  ? delegate.offer(message, OFFER_WAIT.toMillis(), TimeUnit.MILLISECONDS)
+                  : delegate.offer(message);
+          if (!offered) {
+            if (!paused) {
+              paused = true;
+              producerPaused();
+            }
+            continue;
           }
-          continue;
+          int currentDepth = Math.max(1, delegate.size());
+          totalEnqueued.incrementAndGet();
+          maxDepth.accumulateAndGet(currentDepth, Math::max);
+          return true;
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+          throw new IllegalStateException(
+              "Interrupted while waiting for bounded source-event queue capacity", ex);
         }
-        int currentDepth = depth.incrementAndGet();
-        totalEnqueued.incrementAndGet();
-        maxDepth.accumulateAndGet(currentDepth, Math::max);
-        if (paused) {
-          producerUnblocked();
-        }
-        return true;
-      } catch (InterruptedException ex) {
-        Thread.currentThread().interrupt();
-        throw new IllegalStateException(
-            "Interrupted while waiting for bounded source-event queue capacity", ex);
+      }
+      return false;
+    } finally {
+      if (paused) {
+        producerUnblocked();
       }
     }
-    if (paused) {
-      producerUnblocked();
-    }
-    return false;
   }
 
   /**
@@ -139,7 +159,6 @@ public final class BoundedSourceEventQueue<M> {
     }
     M message = delegate.poll();
     if (message != null) {
-      depth.decrementAndGet();
       totalDequeued.incrementAndGet();
       maybeClearBackpressure();
     }
@@ -178,7 +197,7 @@ public final class BoundedSourceEventQueue<M> {
   }
 
   public int depth() {
-    return depth.get();
+    return delegate.size();
   }
 
   /**
@@ -213,12 +232,13 @@ public final class BoundedSourceEventQueue<M> {
             (totalPausedNanos.get()
                     + (pausedSinceNanoValue <= 0L ? 0L : Math.max(0L, nowNanos - pausedSinceNanoValue)))
                 / 1_000_000_000.0d);
+    int currentDepth = delegate.size();
     return new SourceFlowControlSnapshot(
         SourceFlowControlSnapshot.Mode.BOUNDED_QUEUE,
         capacity,
-        depth.get(),
+        currentDepth,
         maxDepth.get(),
-        depth.get() >= capacity,
+        currentDepth >= capacity,
         backpressureActive.get(),
         pausedSince <= 0L ? null : java.time.Instant.ofEpochMilli(pausedSince).toString(),
         pausedSince <= 0L ? 0.0d : Math.max(0.0d, (System.currentTimeMillis() - pausedSince) / 1000.0d),
@@ -236,10 +256,21 @@ public final class BoundedSourceEventQueue<M> {
       totalPauseCount.incrementAndGet();
       pausedSinceEpochMillis.compareAndSet(0L, System.currentTimeMillis());
       pausedSinceNanos.compareAndSet(0L, System.nanoTime());
-      log.warn(
-          "Source event fetching is paused because the bounded source queue is full (depth={} capacity={})",
-          depth.get(),
-          capacity);
+      long suppressed = pauseLogLimiter.tryAcquireSuppressedCount();
+      if (suppressed >= 0L) {
+        if (suppressed == 0L) {
+          log.warn(
+              "Source event fetching is paused because the bounded source queue is full (depth={} capacity={})",
+              delegate.size(),
+              capacity);
+        } else {
+          log.warn(
+              "Source event fetching is paused because the bounded source queue is full (depth={} capacity={} suppressedPauseLogs={})",
+              delegate.size(),
+              capacity,
+              suppressed);
+        }
+      }
     }
   }
 
@@ -255,7 +286,7 @@ public final class BoundedSourceEventQueue<M> {
     if (blockedProducers.get() > 0) {
       return;
     }
-    if (depth.get() > resumeDepthThreshold) {
+    if (delegate.size() > resumeDepthThreshold) {
       return;
     }
     if (backpressureActive.compareAndSet(true, false)) {
@@ -265,13 +296,51 @@ public final class BoundedSourceEventQueue<M> {
         totalPausedNanos.addAndGet(Math.max(0L, System.nanoTime() - pausedSinceNanoValue));
       }
       if (pausedSince > 0L) {
-        double pausedSeconds = Math.max(0.0d, (System.currentTimeMillis() - pausedSince) / 1000.0d);
-        log.info(
-            "Source event fetching resumed after bounded-queue backpressure (depth={} capacity={} pausedSeconds={})",
-            depth.get(),
-            capacity,
-            String.format("%.1f", pausedSeconds));
+        long suppressed = resumeLogLimiter.tryAcquireSuppressedCount();
+        if (suppressed >= 0L) {
+          double pausedSeconds = Math.max(0.0d, (System.currentTimeMillis() - pausedSince) / 1000.0d);
+          if (suppressed == 0L) {
+            log.info(
+                "Source event fetching resumed after bounded-queue backpressure (depth={} capacity={} pausedSeconds={})",
+                delegate.size(),
+                capacity,
+                String.format("%.1f", pausedSeconds));
+          } else {
+            log.info(
+                "Source event fetching resumed after bounded-queue backpressure (depth={} capacity={} pausedSeconds={} suppressedResumeLogs={})",
+                delegate.size(),
+                capacity,
+                String.format("%.1f", pausedSeconds),
+                suppressed);
+          }
+        }
       }
+    }
+  }
+
+  private static final class LogRateLimiter {
+    private final long intervalNanos;
+    private final LongSupplier nanoClock;
+    private boolean logged;
+    private long lastLoggedAtNanos;
+    private long suppressedCount;
+
+    private LogRateLimiter(long intervalNanos, LongSupplier nanoClock) {
+      this.intervalNanos = intervalNanos;
+      this.nanoClock = nanoClock;
+    }
+
+    synchronized long tryAcquireSuppressedCount() {
+      long now = nanoClock.getAsLong();
+      if (!logged || now - lastLoggedAtNanos >= intervalNanos) {
+        long suppressed = suppressedCount;
+        suppressedCount = 0L;
+        lastLoggedAtNanos = now;
+        logged = true;
+        return suppressed;
+      }
+      suppressedCount++;
+      return -1L;
     }
   }
 

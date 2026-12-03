@@ -1,30 +1,30 @@
 # PostgreSQL Adapter
 
 This guide keeps the PostgreSQL-specific information that is useful to
-operators and readers evaluating the adapter. It intentionally does not restate
-the shared core algorithm contract that now lives in the source Javadocs.
+operators and readers evaluating the adapter. See the source Javadocs for the
+shared core algorithm contract.
 
 ## Supported shape
 
-Current supported slice:
+Supported features:
 
-- PostgreSQL source majors verified in CI: **14** through **18**
-- logical decoding plugin: **`pgoutput`**
+- PostgreSQL source majors verified in CI are **14** through **18**
+- logical decoding uses **`pgoutput`**
 - one PostgreSQL database per runtime request
 - explicit-table publication contract
 - logical replication slot reused across restarts
 - metadata tables in schema **`dblog_meta`**
 - captured user tables must use **`REPLICA IDENTITY FULL`**
-- captured user tables must be **leaf tables**: no partitioned tables and no
-  inheritance parents
+- captured user tables must be **leaf tables** (no partitioned tables and no
+  inheritance parents)
 
-The adapter is intentionally narrow rather than trying to support every
+The adapter focuses on a narrow slice rather than trying to support every
 PostgreSQL logical-replication feature.
 
 ## Why `pgoutput` Rather Than `wal2json`?
 
-The DBLog paper describes `wal2json`. This implementation uses `pgoutput`
-instead. That is a modernization, not a semantic change.
+The DBLog paper describes `wal2json`, while this implementation uses `pgoutput`
+instead to avoid an extra plugin dependency while keeping the same semantics.
 
 Reasons:
 
@@ -42,8 +42,8 @@ The adapter is usable only when all of the following hold:
 
 - logical decoding is available on the source
 - every captured table uses `REPLICA IDENTITY FULL`
-- every captured table is a leaf table: neither a partitioned table nor a table
-  with inheritance children
+- every captured table is a leaf table (neither a partitioned table nor a table
+  with inheritance children)
 - the live publication contains the captured user tables and
   `dblog_meta.watermarks`
 - on the standard DBLog-managed path, the publication also contains
@@ -72,7 +72,7 @@ dblog.source.postgres.replication-jdbc-url=jdbc:postgresql://host:5432/app?sslmo
 
 Both URLs must carry the TLS parameters independently, because DBLog does not propagate them between connections. mTLS (`sslcert`/`sslkey`) works the same way.
 
-This is a deliberate scope choice for this implementation. The shipped Docker fixtures do not enable TLS and the `compatibilityMatrix` lane runs plaintext.
+The shipped Docker fixtures do not enable TLS, and the `compatibilityMatrix` lane runs plaintext.
 
 ## Runtime role and ownership
 
@@ -98,10 +98,11 @@ fixture does via
 `CREATE SCHEMA IF NOT EXISTS dblog_meta AUTHORIZATION dblog` in
 `ops/docker/postgres/init/01-create-users.sql`.
 
-The table-ownership rule is PostgreSQL's publication rule: the role that creates
-or alters an explicit-table publication must own the tables in that publication.
-If DBLog runs as a role that only has table grants, startup can fail with
-`must be owner of table ...` when it creates or repairs the publication.
+The table-ownership rule comes from PostgreSQL itself, where the role that
+creates or alters an explicit-table publication must own the tables in that
+publication. If DBLog runs as a role that only has table grants, startup can
+fail with `must be owner of table ...` when it creates or repairs the
+publication.
 
 Administrator connections may still perform one-time setup, fixture reset, slot
 cleanup, and emergency repair out of band. They are not required for the normal
@@ -109,7 +110,7 @@ DBLog runtime path.
 
 ## Publication contract
 
-The PostgreSQL publication contract is intentionally explicit and narrow.
+The PostgreSQL publication contract is narrow and strict.
 
 The publication must:
 
@@ -132,7 +133,7 @@ table never reaches DBLog. See
 
 ## Logical-slot contract
 
-The PostgreSQL slot contract is also intentionally narrow.
+The PostgreSQL slot contract is also narrow.
 
 The slot must:
 
@@ -167,10 +168,10 @@ trace.
 ## Replica-identity preflight
 
 DBLog checks `REPLICA IDENTITY FULL` before opening the replication stream.
-That gate runs up front on purpose: deferring it until the first relation or
-row event would allow the runtime to open the stream and risk leaking partial
-results before rejecting the table shape. The same gate refuses a captured
-table that is a partitioned table or has inheritance children (see
+That gate runs up front so deferring it until the first relation or row event
+cannot let the runtime open the stream and risk leaking partial results before
+rejecting the table shape. The same gate refuses a captured table that is a
+partitioned table or has inheritance children (see
 [Commit visibility](#commit-visibility)).
 
 ## Runtime behavior worth knowing
@@ -195,7 +196,7 @@ table that is a partitioned table or has inheritance children (see
 
 PostgreSQL `TIMETZ` values use DBLog's neutral `TIME` representation. Both the
 JDBC chunk path and the `pgoutput` streaming path preserve the value's local
-wall-clock component as a `LocalTime` and deliberately discard its UTC offset.
+wall-clock component as a `LocalTime` and discard its UTC offset.
 They do not convert the value through the JVM default time zone. Because that
 neutral form cannot preserve offset-sensitive identity or ordering, `TIMETZ`
 columns are supported as ordinary selected values but not as primary keys on
@@ -208,33 +209,37 @@ PostgreSQL `time(n)` values keep full **microsecond** precision on both capture
 origins. `pgoutput` delivers the value as text, so the streaming path parses the
 fractional second exactly. The chunk read is type-aware for the same reason. An
 untyped JDBC read would yield a `java.sql.Time`, which caps at milliseconds and
-would make a snapshot row disagree with a log event for the same row. (MySQL
-cannot match this: see `docs/adapters/mysql.md`.)
+would make a snapshot row disagree with a log event for the same row (MySQL
+cannot match this, see `docs/adapters/mysql.md`).
 
-One edge is inconsistent rather than supported: PostgreSQL accepts
+One edge is inconsistent rather than supported. PostgreSQL accepts
 `time '24:00:00'`, which the chunk path surfaces as `LocalTime.MAX` while the
 `pgoutput` path rejects the text outright.
+
+### Temporal normalization
+
+`timestamp without time zone` is normalized to a zone-less `LocalDateTime` on both
+capture origins. The chunk read fetches it via `getObject(col, LocalDateTime.class)`
+and `pgoutput` parses the offset-less text directly into `LocalDateTime`, independent
+of the JVM default time zone. `timestamp with time zone` (`timestamptz`) is
+normalized to a UTC `Instant` on both origins, with the chunk read fetching
+`getObject(col, OffsetDateTime.class)` and `pgoutput` parsing its offset-bearing text
+into UTC `Instant`. Because chunk reads and `pgoutput` agree on both type and value,
+in-window primary-key reconciliation matches across capture origins.
 
 ### Known chunk-path value defects
 
 `float4` values are normalized to the shortest decimal that round-trips, so the
-chunk path and the `pgoutput` path agree on the *number*: a driver `Float` is no
+chunk path and the `pgoutput` path agree on the *number*. A driver `Float` is no
 longer widened to a double first, which used to turn `0.1` into
 `0.10000000149011612` on the chunk path only. They do not always agree on the
 `BigDecimal` **scale**, because Java's and PostgreSQL's shortest-decimal formats
-differ: `1.0f` renders as `1.0` (scale 1) through Java and `1` (scale 0) through
-`float4out`, and `1e-5f` as `1.0E-5` (scale 6) versus `1e-05` (scale 5). Since
-`BigDecimal.equals` is scale-sensitive, a non-key `float4` payload value can
-still compare unequal across capture origins. Primary keys are unaffected:
-`PrimaryKeyValue` applies `stripTrailingZeros`, which canonicalizes the scale.
-
-`timestamp without time zone` is normalized differently by capture origin: the
-chunk read produces a JVM-zone-dependent `Instant`, while `pgoutput` produces a
-zone-less `LocalDateTime`. Aligning them means changing the neutral
-representation of the type, which also moves primary-key literal format and
-therefore persisted dump progress, requiring a migration rather than a local fix. Until
-then, avoid `timestamp without time zone` in a captured primary key, or run with
-the JVM in UTC so the two forms agree.
+differ (`1.0f` renders as `1.0` with scale 1 through Java and `1` with scale 0
+through `float4out`, and `1e-5f` as `1.0E-5` with scale 6 versus `1e-05` with
+scale 5). Since `BigDecimal.equals` is scale-sensitive, a non-key `float4`
+payload value can still compare unequal across capture origins. Primary keys
+are unaffected because `PrimaryKeyValue` applies `stripTrailingZeros`, which
+canonicalizes the scale.
 
 For heap sizing guidance around large committed transactions, see
 `docs/OPERATION.md` §2.4.2.
@@ -249,28 +254,28 @@ transactions in progress, and only then do new snapshots see it. Logical
 decoding delivers a transaction as soon as its commit record is decoded, so
 DBLog can receive a transaction that a chunk read started at that moment does
 not see. On a primary the gap is usually short. It grows under CPU pressure,
-and it has no bound while the commit waits for a synchronous standby: with
+and it has no bound while the commit waits for a synchronous standby. With
 `synchronous_standby_names` set, a transaction committed with
 `synchronous_commit` `on`, `remote_write`, or `remote_apply` stays invisible
 until the standby confirms it.
 
 Unguarded, a chunk read in that gap can return a row older than a change DBLog
 has already passed to the sink. If no later event for that key arrives before
-the high watermark, the window emits the old row after the change: the sink
-reverts the update, or a deleted row reappears, until the key changes again.
+the high watermark, the window emits the old row after the change, so the sink
+reverts the update or a deleted row reappears until the key changes again.
 
 ### What the runtime does
 
 - **Tracking.** The runtime tracks every transaction it reads from the stream
-  that carries at least one row change (`INSERT`, `UPDATE`, or `DELETE`;
-  transactions holding only DBLog's watermark or heartbeat rows are not
-  tracked), with the tables of those changes, until a snapshot shows the
-  transaction finished. Once finished on a primary, a transaction stays
-  finished in every later snapshot.
+  that carries at least one row change (`INSERT`, `UPDATE`, or `DELETE`,
+  ignoring transactions that only touch DBLog's watermark or heartbeat rows),
+  with the tables of those changes, until a snapshot shows the transaction
+  finished. Once finished on a primary, a transaction stays finished in every
+  later snapshot.
 - **Check before every dump or repair read.** No source read of a table made
   for a dump or repair runs until a snapshot taken after log reading paused
   shows finished every tracked transaction that changed that table. Only such
-  a transaction can make a row of the read stale: the window removes a
+  a transaction can make a row of the read stale because the window removes a
   buffered row only for a log event of the same table and key. This covers the
   chunk read and the targeted repair read inside a window, and the reads
   outside a window (a table's upper-bound primary key and the remaining-work
@@ -285,12 +290,16 @@ reverts the update, or a deleted row reappears, until the key changes again.
   with nothing tracked. It is capped at
   `C = min(20 s, (wal_sender_timeout - status interval) / 2)`, 0 (no polling)
   when that is negative, and 20 s when `wal_sender_timeout` is 0.
-  `wal_sender_timeout` is read from the server. No status update goes to the
-  server while polling, so the cap limits the polling part of that silence to
-  half of what `wal_sender_timeout` leaves after the status interval; the low
-  watermark, the read and the high watermark add to it, as they do without the
-  check. If such a transaction has been pending longer than `C`, the check
-  fails at once without polling; a later check passes once that transaction
+  `wal_sender_timeout` is read from the server. `PostgresVisibilityGuard`
+  invokes the replication status keepalive callback before polling begins and
+  periodically during the poll loop (at half the status interval, with a 100 ms
+  floor), alongside `executeWithReplicationKeepalive` during SQL chunk,
+  upper-bound, and remaining-work reads, so tight `wal_sender_timeout` settings
+  do not drop the replication connection. The cap `C` still bounds total
+  visibility poll time per failed check so long-invisible commits defer back to
+  streaming rather than stalling the pump. If such a transaction has been
+  pending longer than `C`, the check
+  fails at once without polling. A later check passes once that transaction
   has finished. Under continuous writes whose commits each stay invisible
   longer than `C`, no check passes, and dumps and repairs wait until the
   delays drop below `C`.
@@ -304,28 +313,29 @@ reverts the update, or a deleted row reappears, until the key changes again.
   transitions that open no window still run.
 - **Capture at the first read.** A transaction that committed before the
   stream's start point is never streamed to this runtime, yet it can still be
-  invisible: a fresh slot's start point can pass a transaction still in the
-  ProcArray, and a restart can resume after a commit that is not yet visible.
-  So before its first dump or repair read, each runtime instance (first start,
-  restart, and every in-process reopen after a lost connection) takes a
-  snapshot and reads `pg_locks`. A transaction keeps the lock on its own id,
-  and a lock on every table it wrote, until after it has left the ProcArray, so
-  a transaction that committed before the start point and is still invisible
-  is listed there with its tables. The runtime tracks every listed transaction
-  that holds a lock stronger than `ROW SHARE` on a table of the current
-  database and that the snapshot does not show finished, with those tables.
-  `pg_locks` is readable by every role; the capture writes nothing. A
-  transaction that commits later is streamed and tracked. A lock is evidence of a possible write, not proof:
-  a strong explicit table lock with a transaction id also counts.
+  invisible because a fresh slot's start point can pass a transaction still in
+  the ProcArray, and a restart can resume after a commit that is not yet
+  visible. So before its first dump or repair read, each runtime instance
+  (first start, restart, and every in-process reopen after a lost connection)
+  takes a snapshot and reads `pg_locks`. A transaction keeps the lock on its own
+  id, and a lock on every table it wrote, until after it has left the
+  ProcArray, so a transaction that committed before the start point and is
+  still invisible is listed there with its tables. The runtime tracks every
+  listed transaction that holds a lock stronger than `ROW SHARE` on a table of
+  the current database and that the snapshot does not show finished, with those
+  tables. `pg_locks` is readable by every role and the capture writes nothing.
+  A transaction that commits later is streamed and tracked. A lock is evidence
+  of a possible write rather than proof, so a strong table lock with a
+  transaction id also counts.
 - **Only leaf tables can be captured.** The runtime refuses to start when a
   captured table is a partitioned table or has inheritance children. Changes
   to a partition or an inheritance child are labeled with the child's own name
   (the publication contract forbids `publish_via_partition_root`), so they are
   never streamed for the parent, while dump and repair reads select without
-  `ONLY` and return the children's rows: a window would keep a parent row that
-  such a change made stale. Inheritance children can also repeat a parent's
-  primary key, which pagination and the window collapse. Capture the
-  partitions or child tables instead; an inheritance parent's own rows cannot
+  `ONLY` and return the children's rows, so a window would keep a parent row
+  that such a change made stale. Inheritance children can also repeat a
+  parent's primary key, which pagination and the window collapse. Capture the
+  partitions or child tables instead. An inheritance parent's own rows cannot
   be captured. The check runs whenever a runtime opens (start, restart, or a
   reopen after a lost connection), so a captured table that gains inheritance
   children while the runtime runs is refused at its next open.
@@ -346,20 +356,20 @@ watermark and dumps run as before. Dumps and repairs wait in these cases:
 
 - **Commits waiting for a synchronous standby.** While the standby is
   unavailable, every tracked transaction stays invisible, so dumps and repairs
-  of the tables those transactions changed pause until it returns; reads of
-  other tables do not wait for them. This is not new on its own: DBLog's watermark and
-  heartbeat writes run at the role's `synchronous_commit` and already wait for
-  the standby, which stalls the runtime loop at its next such write. The
-  check's own polling writes nothing.
+  of the tables those transactions changed pause until it returns, while reads
+  of other tables do not wait for them. This is not new on its own because
+  DBLog's watermark and heartbeat writes run at the role's `synchronous_commit`
+  and already wait for the standby, which stalls the runtime loop at its next
+  such write. The check's own polling writes nothing.
 - **Commits that are steadily slow to become visible.** A passing check resets
   the poll budget to 1 s, and a completed window resets the scheduler's delay,
   so when commits keep taking several seconds to become visible, for example
   behind a slow synchronous standby, every chunk climbs again from a 1 s
   budget. With a steady 10 s delay, polls of 1, 2, 4 and 8 s fail, each
   followed by a deferral of the same length, and a 16 s poll passes after
-  about 10 s: the chunk takes about 40 s, about 25 s of it with log reading
-  paused. Commits that each take longer than `C` stop dumps and repairs of the
-  tables they changed until the delays drop.
+  about 10 s, meaning the chunk takes about 40 s with about 25 s of it spent
+  with log reading paused. Commits that each take longer than `C` stop dumps
+  and repairs of the tables they changed until the delays drop.
 - **Transactions in progress at a runtime's first read.** The first dump or
   repair read of a table, in each runtime instance, waits until the
   transactions that held a write lock on that table at the capture have ended:
@@ -409,10 +419,10 @@ SELECT transaction, gid, prepared, owner, database
 When metrics are enabled, the check registers three meters tagged
 `adapter=postgres` in the runtime's Micrometer registry:
 
-- `dblog.runtime.source_visibility.check.failures.total`: failed checks
-- `dblog.runtime.source_visibility.check.duration`: check time, polling
+- `dblog.runtime.source_visibility.check.failures.total` counts failed checks
+- `dblog.runtime.source_visibility.check.duration` measures check time, polling
   included
-- `dblog.runtime.source_visibility.unconfirmed_transactions`: tracked
+- `dblog.runtime.source_visibility.unconfirmed_transactions` tracks
   transactions not yet seen finished
 
 A deferred window also counts as a failure in
@@ -432,14 +442,14 @@ The check is sound only when the following hold:
   local checkpoint exists, the runtime records a full-dump-required signal and
   fails startup if the checkpoint is ahead of `pg_current_wal_insert_lsn()`,
   for example right after a failover to a standby that was behind. The check
-  compares positions only, not timelines: once the promoted server has
+  compares positions only, not timelines, so once the promoted server has
   written past the old checkpoint it no longer detects that failover. It logs a WARN
   when the slot's `confirmed_flush_lsn` is ahead of the local checkpoint. The
   server then streams from its confirmed position and skips transactions DBLog
   never acknowledged. That can only follow an external slot advance, or
-  automatic flush, which this adapter now turns off.
+  automatic flush, which this adapter turns off.
 - **Fewer than 2^31 transaction ids are assigned between a transaction getting
-  its id and its first mapping.** The stream carries 32-bit ids; each is
+  its id and its first mapping.** The stream carries 32-bit ids, and each is
   mapped to the full id nearest a snapshot's upper bound, at the latest before
   its transaction is acknowledged, while the slot's `catalog_xmin` still holds
   back the server's wraparound limit.
@@ -452,12 +462,12 @@ the server's send position. The server could then confirm transactions DBLog
 had received but not yet acknowledged, for example ones buffered in an open
 window, and a crash or reconnect would skip them.
 
-The slot's `confirmed_flush_lsn` now moves only with DBLog's acknowledgements,
+The slot's `confirmed_flush_lsn` moves only with DBLog's acknowledgements,
 which follow durable local state. While the source is idle, DBLog's own
 heartbeat transactions keep it moving, so it trails the server's WAL by up to
 about one heartbeat interval (`dblog.heartbeat.interval`) plus the checkpoint
 flush interval (`dblog.checkpoint.max-interval`) plus the status interval
-(`dblog.source.postgres.status-interval`): about 15 s with the defaults of
+(`dblog.source.postgres.status-interval`), about 15 s with the defaults of
 5 s each. The lag query below shows this as a small
 `confirmed_flush_lsn_lag_bytes` on an idle source.
 
@@ -465,8 +475,8 @@ flush interval (`dblog.checkpoint.max-interval`) plus the status interval
 
 Logical replication slots are persistent server objects. A slot whose consumer
 disappears retains WAL on the source until the slot advances or is dropped.
-DBLog behaves like Debezium here: it creates a missing slot when DBLog-managed,
-reuses it across restarts, and never drops it automatically.
+DBLog behaves like Debezium here by creating a missing slot when DBLog-managed,
+reusing it across restarts, and never dropping it automatically.
 
 ### Operator contract
 
@@ -514,7 +524,7 @@ Do not drop a slot while a DBLog process is still connected.
 The PostgreSQL adapter does **not** ship a schema-history subsystem and does
 **not** attempt broad DDL replay.
 
-Current policy:
+Schema policy:
 
 - additive schema changes may be reconciled if they preserve the configured
   selected-column contract
@@ -542,19 +552,18 @@ drift. Operators should not rely on online PostgreSQL schema evolution as a
 feature. Stop DBLog, change the source, verify startup reconciliation, and submit
 a fresh dump when the selected contract changed or correctness is uncertain.
 
-This is a deliberate tradeoff: smaller implementation, no schema-history
-dependency, and explicit operator action when schema continuity becomes
-uncertain.
+This keeps the implementation small without a schema-history dependency, at the
+cost of requiring operator action when schema continuity is uncertain.
 
-## Intentional limits
+## Out of scope
 
-The current PostgreSQL adapter intentionally does not do the following:
+The PostgreSQL adapter does not support:
 
-- support `FOR ALL TABLES` or schema-scoped publications
-- clean up logical slots automatically
-- replay broad DDL history
-- capture a `TRUNCATE` of a captured table
-- broaden into a general-purpose PostgreSQL CDC platform
+- `FOR ALL TABLES` or schema-scoped publications
+- automatic logical-slot cleanup
+- broad DDL history replay
+- capturing a `TRUNCATE` on a captured table
+- operating as a general-purpose PostgreSQL CDC platform
 
 ### `TRUNCATE` is not captured
 
