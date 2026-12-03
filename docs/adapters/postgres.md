@@ -252,8 +252,8 @@ differ (`1.0f` renders as `1.0` with scale 1 through Java and `1` with scale 0
 through `float4out`, and `1e-5f` as `1.0E-5` with scale 6 versus `1e-05` with
 scale 5). Since `BigDecimal.equals` is scale-sensitive, a non-key `float4`
 payload value can still compare unequal across capture origins. Primary keys
-are unaffected because `PrimaryKeyValue` applies `stripTrailingZeros`, which
-canonicalizes the scale.
+are not affected: a `float4` primary-key column is rejected at schema inspection
+(see "Unsupported primary-key types" above).
 
 For heap sizing guidance around large committed transactions, see
 `docs/OPERATION.md` §2.4.2.
