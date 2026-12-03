@@ -440,7 +440,13 @@ def _running_services(project_name: str, services: Sequence[str]) -> set[str]:
 
 
 def _compose_up_demo_databases(*services: str) -> None:
-    docker_compose_run("up", "-d", "--no-recreate", "--remove-orphans", *services)
+    docker_compose_run("up", "-d", "--no-recreate", *services)
+
+
+def _project_has_containers(project_name: str) -> bool:
+    """Does the compose project already have containers (running or stopped)?"""
+    raw = _docker_compose_capture_for_project(project_name, "ps", "--all", "--quiet")
+    return any(line.strip() for line in raw.splitlines())
 
 
 def start_demo_databases(*services: str) -> None:
@@ -456,9 +462,7 @@ def stop_demo_databases(*services: str) -> None:
 
 
 def stop_demo_project(project_name: str) -> None:
-    _docker_compose_run_for_project(
-        project_name, "down", "-v", "--remove-orphans", check=False, quiet=True
-    )
+    _docker_compose_run_for_project(project_name, "down", "-v", check=False, quiet=True)
 
 
 def _truthy_env(name: str) -> bool:
@@ -508,13 +512,16 @@ def demo_databases(*services: str) -> Iterator[None]:
         # Run preflight before compose acquisition so interrupting preflight
         # never tears down an existing compose project.
         preflight_demo_ports_or_die(services)
+        # Tear down only a project whose containers this run created; a stack
+        # that already existed (running or stopped) is left alone.
+        created_here = not _project_has_containers(compose_project_name())
         try:
             _compose_up_demo_databases(*services)
-            started = True
+            started = created_here
         except (subprocess.CalledProcessError, KeyboardInterrupt, _DemoSignalExit):
             _ignore_handled_signals()
             project_name = compose_project_name()
-            if not _should_keep_demo_containers(project_name):
+            if created_here and not _should_keep_demo_containers(project_name):
                 stop_demo_project(project_name)
             raise
         yield
@@ -751,23 +758,30 @@ def stop_demo_process(
         proc.terminate()
 
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            proc.kill()
-        proc.wait()
-        return
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc, pgid)
+            proc.wait()
+            return
 
-    if pgid is not None and not _wait_for_process_group_exit(pgid, deadline):
+        if pgid is not None and not _wait_for_process_group_exit(pgid, deadline):
+            _kill_process_tree(proc, pgid)
+    except BaseException:
+        # A second Ctrl-C or SIGTERM interrupted the graceful stop: escalate
+        # to SIGKILL now so the runtime never outlives the demo.
+        _kill_process_tree(proc, pgid)
+        raise
+
+
+def _kill_process_tree(proc: subprocess.Popen, pgid: Optional[int]) -> None:
+    if pgid is not None:
         try:
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+    else:
+        proc.kill()
 
 
 @contextmanager
@@ -789,10 +803,9 @@ def background_runtime(
     try:
         yield proc
     finally:
-        try:
-            stop_demo_process(proc)
-        finally:
-            atexit.unregister(_cleanup)
+        # Keep the atexit hook if the stop is interrupted; it retries at exit.
+        stop_demo_process(proc)
+        atexit.unregister(_cleanup)
 
 
 # ---------------------------------------------------------------------------

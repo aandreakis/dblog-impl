@@ -236,6 +236,11 @@ normalized to a UTC `Instant` on both origins, with the chunk read fetching
 into UTC `Instant`. Because chunk reads and `pgoutput` agree on both type and value,
 in-window primary-key reconciliation matches across capture origins.
 
+`DATE`, `timestamp` and `timestamptz` values `infinity` and `-infinity`, and BC
+dates, are not supported. The `pgoutput` path parses dates with
+`LocalDate.parse`, which rejects them, and passes such timestamps on as
+unparsed text, which does not match the chunk-path value.
+
 ### Known chunk-path value defects
 
 `float4` values are normalized to the shortest decimal that round-trips, so the
@@ -496,8 +501,16 @@ Consequences:
 - decommissioning DBLog requires explicit slot cleanup
 - recreating local fixtures without clearing old slot/state can leave the slot
   pointing at WAL that no longer exists
-- two DBLog deployments pointed at the same slot name will fail closed when the
-  second finds the slot already active
+- two DBLog deployments pointed at the same slot name: the second fails closed
+  at startup when it finds the slot already active. A running deployment that
+  reconnects with `dblog.source.postgres.retry-log-connection-loss=true` treats
+  an active slot as temporarily unavailable and retries without limit, so it
+  keeps waiting rather than failing
+- source ids that differ only in letter case (`Orders` and `orders`) derive the
+  same slot and publication names when the id is plain `[A-Za-z0-9_]+` and
+  short enough to need no hash suffix. Not supported; set
+  `dblog.source.postgres.slot-name` and `dblog.source.postgres.publication-name`
+  explicitly for such sources
 
 Recommended safety net:
 

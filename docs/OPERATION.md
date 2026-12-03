@@ -154,8 +154,9 @@ For a healthy runtime startup, expect all of the following:
 Fail-fast startup boundary:
 
 - the embedded H2 state-store schema is treated as fixed for the current repo
-  build. DBLog does not perform in-place H2 schema migration or version
-  negotiation.
+  build. DBLog has no general H2 schema migration or version negotiation; the
+  only in-place step is the primary-key descriptor column widening described
+  in §9.1.1.
 
 ## 2.4 Full-table dump scope note
 
@@ -507,7 +508,17 @@ the JVM's default time zone.
 - target table names/namespaces must match incoming event identity unless
   explicit table mappings are configured,
 - target apply supports single-column and composite primary keys,
-- the sink uses the ordered primary-key columns from DBLog's neutral model.
+- the sink uses the ordered primary-key columns from DBLog's neutral model,
+- unique constraints or unique indexes beyond the primary key are not
+  supported. Upserts resolve conflicts on the primary key only, and replay
+  after a restart, or the per-row apply of one source transaction, can pass
+  through a state that collides on a secondary unique key. On PostgreSQL
+  (`ON CONFLICT (<primary key>)`) the unique violation stops the runtime as a
+  hard target failure; on MySQL `ON DUPLICATE KEY UPDATE` fires on any unique
+  key and can update the colliding row instead,
+- on MySQL targets, `Instant` values (for example from a PostgreSQL
+  `timestamptz` column) before 1582-10-15 are not supported: they are bound
+  through `setTimestamp` with a Gregorian/Julian calendar and shift by days.
 
 **Foreign-key constraints on the target database during incremental dumps.**
 DBLog schedules `ALL_TABLES` chunks in the table order listed in
@@ -1217,6 +1228,44 @@ upgrading across those changes, reset the local state files for
 files (and the `typed-h2` mirror file when applicable), or point at a fresh
 path, then re-submit any required dump requests. For a production deployment,
 run a versioned migration outside DBLog.
+
+#### Upgrading from builds before 8036f38
+
+Builds from commit `8036f38` onward change four behaviors that an existing
+deployment notices on its first start after the upgrade:
+
+- **PostgreSQL slot and publication names.** When
+  `dblog.source.postgres.slot-name` or `dblog.source.postgres.publication-name`
+  is unset, DBLog derives `slot_<id>` and `pub_<id>` from
+  `dblog.source.id`. Older builds lower-cased the id, replaced every character
+  outside `[a-z0-9_]` with `_` and cut the result at 63 characters (`orders-db`
+  gave `slot_orders_db`). Current builds keep that form only when the id
+  matches `[A-Za-z0-9_]+` and the prefixed name fits in 63 characters;
+  otherwise they append `_` and a 10-hex SHA-256 suffix of the id. An affected
+  DBLog-managed deployment creates a new slot after the upgrade; startup then
+  finds the stored checkpoint behind that slot, records a full-dump-required
+  signal and refuses to start, and the old slot keeps retaining WAL. Before
+  upgrading, pin both properties to the existing names (see
+  `pg_replication_slots` and `pg_publication`), or drop the old slot and
+  bootstrap again with a fresh state store.
+- **Typed H2 inspection sink.** Mirror table names now always end in a
+  12-hex hash suffix (`MIRROR_<stem>_<hash>`), so mirror tables created by
+  older builds are not reused. Reset the `dblog.sink.typed-h2.path` files as
+  described above.
+- **MySQL schema fingerprints.** The stored contract fingerprint changes for
+  these column types, so affected tables fail closed at startup with
+  "full dump required because schema continuity is uncertain" (§6.2, §6.3):
+  - `ENUM(...)` and `SET(...)` with an upper-case letter in a member label:
+    the source type now keeps the declared label case (older builds
+    lower-cased it),
+  - `TINYINT(1) UNSIGNED` and `TINYINT(1) ZEROFILL`: now `INTEGER` (older builds
+    mapped them to `BOOLEAN`),
+  - `TINYINT(n)` and `BIT(n)` whose width starts with `1` but is not `1`, such
+    as `TINYINT(10)` or `BIT(16)`: now `INTEGER` and `BINARY` (older builds
+    mapped them to `BOOLEAN`).
+- **Window timeouts.** A dump or repair request now fails after
+  `dblog.runtime.max-consecutive-window-timeouts` consecutive window timeouts
+  (default `5`); older builds kept waiting. See §2.4.3.
 
 ### 9.1.2 Source credentials in configuration
 

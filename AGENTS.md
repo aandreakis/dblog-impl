@@ -162,7 +162,8 @@ python3 scripts/demo/postgres_to_mysql.py
 When running Python demos or Docker-backed verification, clean up only Docker
 resources clearly started by your own run, and report any fixtures left running.
 Do not use broad cleanup commands such as `docker system prune`. The Python demos
-normally stop their isolated fixture stack on exit. Manually started
+stop their isolated fixture stack on exit only when that run created its
+containers; a project that already had containers is left running. Manually started
 `ops/docker` stacks can be stopped with
 `docker compose -f ops/docker/compose.yml down -v --remove-orphans`.
 
@@ -180,7 +181,9 @@ In restricted sandboxes, Python demo port probing can fail before DBLog starts
 with `PermissionError: [Errno 1] Operation not permitted` from
 `sock.bind(("127.0.0.1", 0))`. Treat that as a local sandbox network restriction,
 not as a DBLog or demo failure. Rerun the same demo with approval for localhost
-binding, or set `DBLOG_CONTROL_PLANE_PORT=<free-port>` and retry.
+binding. Setting `DBLOG_CONTROL_PLANE_PORT` does not help: the pinned port is
+probed with the same bind, which then reports the port as already in use, and
+the runtime itself must bind its control-plane port.
 
 Hydroscope, only when working on the visualizer:
 

@@ -258,6 +258,49 @@ class StartAndStopRuntimeTests(unittest.TestCase):
                 f"stubborn grandchild pid {grandchild_pid} survived SIGKILL fallback",
             )
 
+    @unittest.skipIf(os.name == "nt", "POSIX process group test")
+    def test_stop_demo_process_escalates_to_sigkill_when_interrupted_again(self) -> None:
+        for exc in (KeyboardInterrupt(), lib._DemoSignalExit(128 + signal.SIGTERM)):
+            with self.subTest(exc=type(exc).__name__):
+                fake_proc = mock.MagicMock(spec=subprocess.Popen)
+                fake_proc.pid = 424242
+                fake_proc.poll.return_value = None
+                fake_proc.wait.side_effect = exc
+
+                killpg_calls: list[tuple[int, int]] = []
+
+                def fake_killpg(pgid: int, sig: int) -> None:
+                    killpg_calls.append((pgid, sig))
+
+                with (
+                    mock.patch.object(lib.os, "getpgid", return_value=424242),
+                    mock.patch.object(lib.os, "getpgrp", return_value=111111),
+                    mock.patch.object(lib.os, "killpg", side_effect=fake_killpg),
+                ):
+                    with self.assertRaises(type(exc)):
+                        lib.stop_demo_process(fake_proc)
+
+                self.assertEqual(
+                    killpg_calls,
+                    [(424242, signal.SIGTERM), (424242, signal.SIGKILL)],
+                )
+
+    def test_background_runtime_keeps_atexit_hook_when_stop_is_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = pathlib.Path(tmp) / "runtime.log"
+            fake_proc = mock.MagicMock(spec=subprocess.Popen)
+            with (
+                mock.patch.object(lib, "start_runtime_background", return_value=fake_proc),
+                mock.patch.object(lib, "stop_demo_process", side_effect=KeyboardInterrupt()),
+                mock.patch.object(atexit, "register") as mock_register,
+                mock.patch.object(atexit, "unregister") as mock_unregister,
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with lib.background_runtime(log_path, ["--dblog.boot-mode=runtime"]):
+                        pass
+            mock_register.assert_called_once()
+            mock_unregister.assert_not_called()
+
     def test_background_runtime_unregisters_atexit_on_clean_and_error_exit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log_path = pathlib.Path(tmp) / "runtime.log"
@@ -500,6 +543,10 @@ class ComposeAdoptionAndSignalTests(unittest.TestCase):
     def setUp(self) -> None:
         self._orig_cache = lib._PROJECT_NAME_CACHE
         lib._PROJECT_NAME_CACHE = None
+        # Default: the demo project has no containers yet, so this run owns it.
+        has_containers = mock.patch.object(lib, "_project_has_containers", return_value=False)
+        self.mock_has_containers = has_containers.start()
+        self.addCleanup(has_containers.stop)
 
     def tearDown(self) -> None:
         lib._PROJECT_NAME_CACHE = self._orig_cache
@@ -593,6 +640,7 @@ class ComposeAdoptionAndSignalTests(unittest.TestCase):
                 "import lib\n"
                 "lib.preflight_demo_ports_or_die = lambda services: None\n"
                 "lib._compose_up_demo_databases = lambda *services: None\n"
+                "lib._project_has_containers = lambda project: False\n"
                 f"lib.stop_demo_project = lambda project: pathlib.Path({str(marker_file)!r}).write_text(project, encoding='utf-8')\n"
                 "with lib.demo_databases('mysql'):\n"
                 f"    pathlib.Path({str(ready_file)!r}).write_text('ready', encoding='utf-8')\n"
@@ -736,6 +784,64 @@ class ComposeAdoptionAndSignalTests(unittest.TestCase):
         self.assertEqual(observed_up_fail, [(signal.SIG_IGN, signal.SIG_IGN)])
         self.assertIs(signal.getsignal(signal.SIGTERM), sentinel_term)
         self.assertIs(signal.getsignal(signal.SIGINT), sentinel_int)
+
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal test")
+    def test_demo_databases_leaves_preexisting_project_containers_alone(self) -> None:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGTERM, prev_sigterm)
+        self.addCleanup(signal.signal, signal.SIGINT, prev_sigint)
+        self.mock_has_containers.return_value = True
+        env = {"DBLOG_COMPOSE_PROJECT_NAME": "existing-user-stack"}
+        env_without_keep = {
+            k: v for k, v in os.environ.items() if k != "DBLOG_DEMO_KEEP_CONTAINERS"
+        }
+        env_without_keep.update(env)
+
+        with (
+            mock.patch.dict(os.environ, env_without_keep, clear=True),
+            mock.patch.object(lib, "preflight_demo_ports_or_die"),
+            mock.patch.object(lib, "_compose_up_demo_databases"),
+            mock.patch.object(lib, "stop_demo_project") as mock_stop,
+        ):
+            with lib.demo_databases("mysql"):
+                pass
+        mock_stop.assert_not_called()
+        self.mock_has_containers.assert_called_once_with("existing-user-stack")
+
+        with (
+            mock.patch.dict(os.environ, env_without_keep, clear=True),
+            mock.patch.object(lib, "preflight_demo_ports_or_die"),
+            mock.patch.object(
+                lib,
+                "_compose_up_demo_databases",
+                side_effect=subprocess.CalledProcessError(1, ["docker", "compose", "up"]),
+            ),
+            mock.patch.object(lib, "stop_demo_project") as mock_stop_fail,
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                with lib.demo_databases("mysql"):
+                    pass
+        mock_stop_fail.assert_not_called()
+
+    def test_compose_up_and_down_do_not_remove_orphans(self) -> None:
+        with mock.patch.object(lib, "_docker_compose_run_for_project") as mock_run:
+            lib._compose_up_demo_databases("mysql")
+            lib.stop_demo_project("some-project")
+        for call in mock_run.call_args_list:
+            self.assertNotIn("--remove-orphans", call.args)
+
+
+
+class ProjectContainerOwnershipTests(unittest.TestCase):
+    def test_project_has_containers_counts_stopped_containers(self) -> None:
+        with mock.patch.object(
+            lib, "_docker_compose_capture_for_project", side_effect=["abc123\n", "\n"]
+        ) as mock_capture:
+            self.assertTrue(lib._project_has_containers("p"))
+            self.assertFalse(lib._project_has_containers("p"))
+        mock_capture.assert_called_with("p", "ps", "--all", "--quiet")
 
 
 class ControlPlanePortTests(unittest.TestCase):

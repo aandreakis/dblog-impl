@@ -179,3 +179,12 @@ jobs:
 
           print('smoke OK')
           PY
+
+      - name: Demo script unit tests
+        # Mocked unit tests for the demo scripts and the preview builder; no
+        # Docker or JVM needed. Windows is skipped: several tests exercise
+        # POSIX process groups and signals and the suite is not verified there.
+        if: runner.os != 'Windows'
+        run: |
+          python -m unittest scripts/demo/test_demo_scripts.py
+          python -m unittest scripts/test_build_preview.py

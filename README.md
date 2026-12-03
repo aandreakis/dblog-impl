@@ -167,7 +167,9 @@ python3 scripts/demo/postgres_to_mysql.py
 If you opt in with `DBLOG_DEMO_ADOPT_EXISTING_COMPOSE=1` to reuse a database
 stack started manually with `docker compose -f ops/docker/compose.yml up -d`,
 the demo leaves that stack running. Stop it with
-`docker compose -f ops/docker/compose.yml down -v`.
+`docker compose -f ops/docker/compose.yml down -v`. In general a demo removes
+its containers and volumes on exit only when that run created them; containers
+that already existed in the compose project are left in place.
 
 To run the runtime manually against the Docker fixtures:
 
