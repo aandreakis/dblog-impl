@@ -138,11 +138,13 @@ def docker_compose_capture(*args: str) -> str:
     return result.stdout
 
 
-def _docker_compose_capture_for_project(project_name: str, *args: str) -> str:
+def _docker_compose_capture_for_project(
+    project_name: str, *args: str, check: bool = False
+) -> str:
     result = subprocess.run(
         _compose_cmd_for_project(project_name, *args),
         cwd=str(DOCKER_DIR),
-        check=False,
+        check=check,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -444,8 +446,25 @@ def _compose_up_demo_databases(*services: str) -> None:
 
 
 def _project_has_containers(project_name: str) -> bool:
-    """Does the compose project already have containers (running or stopped)?"""
-    raw = _docker_compose_capture_for_project(project_name, "ps", "--all", "--quiet")
+    """Does the compose project already have containers (running or stopped)?
+
+    Fails closed: a failing ``docker compose ps`` must not read as an empty
+    project, or teardown would remove containers this run did not create.
+    """
+    try:
+        raw = _docker_compose_capture_for_project(
+            project_name, "ps", "--all", "--quiet", check=True
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        print(
+            f"Could not list the containers of compose project '{project_name}' "
+            f"(docker compose ps exited with {exc.returncode}), so the demo cannot "
+            "tell whether it would own them and stops before starting anything."
+            + (f"\n\n{detail}" if detail else ""),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     return any(line.strip() for line in raw.splitlines())
 
 
@@ -747,17 +766,18 @@ def stop_demo_process(
 ) -> None:
     if proc is None or proc.poll() is not None:
         return
-    pgid = _process_group_for_termination(proc)
-    deadline = time.monotonic() + max(timeout, 0.0)
-    if pgid is not None:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    else:
-        proc.terminate()
-
+    pgid: Optional[int] = None
     try:
+        pgid = _process_group_for_termination(proc)
+        deadline = time.monotonic() + max(timeout, 0.0)
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.terminate()
+
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:

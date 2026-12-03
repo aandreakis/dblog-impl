@@ -512,6 +512,68 @@ class CrossVendorDatatypeTargetApplyIT {
     }
   }
 
+  @Test
+  void appliesMismatchedTemporalPairsInUtcUnderNonUtcJvmZoneOnPostgresTarget() throws Exception {
+    assumeDockerIsAvailable();
+    TimeZone previousDefault = TimeZone.getDefault();
+    TimeZone.setDefault(TimeZone.getTimeZone("Europe/Berlin"));
+    try {
+      // The target session is pinned to UTC, so an Instant stored into TIMESTAMP keeps its UTC
+      // wall clock and a LocalDateTime stored into TIMESTAMPTZ is read as a UTC wall clock,
+      // whatever the JVM default zone is.
+      LocalDateTime wallClock = LocalDateTime.parse("2026-01-20T08:45:12.345678");
+      Instant summerInstant = Instant.parse("2026-06-15T10:15:30.123456Z");
+
+      TableId pgTable = new TableId("appdb", "public", "temporal_mismatch");
+      try (PostgreSQLContainer postgres = SharedJdbcTargetContainers.postgres()) {
+        try (Connection connection =
+                DriverManager.getConnection(
+                    postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "CREATE TABLE public.temporal_mismatch ("
+                  + "id BIGINT PRIMARY KEY, "
+                  + "calendar_date DATE NOT NULL, "
+                  + "wall_clock TIMESTAMPTZ(6) NOT NULL, "
+                  + "event_instant TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL)");
+        }
+
+        try (JdbcApplyChangeEventSink sink =
+            JdbcApplyChangeEventSink.forTarget(
+                JdbcApplyTargetDialect.POSTGRES,
+                postgres.getJdbcUrl(),
+                postgres.getUsername(),
+                postgres.getPassword(),
+                4)) {
+          sink.appendEvents(
+              List.of(temporalRowEvent(pgTable, 1L, wallClock, summerInstant, "tx-pg-mismatch")));
+        }
+
+        try (Connection connection =
+                DriverManager.getConnection(
+                    postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
+            Statement statement = connection.createStatement();
+            ResultSet resultSet =
+                statement.executeQuery(
+                    "SELECT to_char(wall_clock AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') "
+                        + "AS wall_clock_utc, "
+                        + "extract(epoch FROM wall_clock) AS wall_clock_epoch, "
+                        + "to_char(event_instant, 'YYYY-MM-DD\"T\"HH24:MI:SS.US') AS event_instant_text "
+                        + "FROM public.temporal_mismatch WHERE id = 1")) {
+          assertThat(resultSet.next()).isTrue();
+          assertThat(resultSet.getString("wall_clock_utc")).isEqualTo(wallClock.toString());
+          assertThat(resultSet.getBigDecimal("wall_clock_epoch"))
+              .isEqualByComparingTo(new BigDecimal("1768898712.345678"));
+          assertThat(resultSet.getString("event_instant_text"))
+              .isEqualTo("2026-06-15T10:15:30.123456");
+          assertThat(resultSet.next()).isFalse();
+        }
+      }
+    } finally {
+      TimeZone.setDefault(previousDefault);
+    }
+  }
+
   private static ChangeEvent enumRowEvent(
       TableId tableId, OperationType op, String status, String label, String txId) {
     LinkedHashMap<String, Object> primaryKey = new LinkedHashMap<>();

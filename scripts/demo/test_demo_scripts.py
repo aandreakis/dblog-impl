@@ -285,6 +285,37 @@ class StartAndStopRuntimeTests(unittest.TestCase):
                     [(424242, signal.SIGTERM), (424242, signal.SIGKILL)],
                 )
 
+    @unittest.skipIf(os.name == "nt", "POSIX process group test")
+    def test_stop_demo_process_escalates_when_interrupted_during_first_sigterm(self) -> None:
+        fake_proc = mock.MagicMock(spec=subprocess.Popen)
+        fake_proc.pid = 424242
+        fake_proc.poll.return_value = None
+
+        killpg_calls: list[tuple[int, int]] = []
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            killpg_calls.append((pgid, sig))
+            if sig == signal.SIGTERM:
+                raise KeyboardInterrupt()
+
+        with (
+            mock.patch.object(lib.os, "getpgid", return_value=424242),
+            mock.patch.object(lib.os, "getpgrp", return_value=111111),
+            mock.patch.object(lib.os, "killpg", side_effect=fake_killpg),
+            mock.patch.object(
+                lib, "_kill_process_tree", wraps=lib._kill_process_tree
+            ) as mock_kill_tree,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                lib.stop_demo_process(fake_proc)
+
+        mock_kill_tree.assert_called_once_with(fake_proc, 424242)
+        self.assertEqual(
+            killpg_calls,
+            [(424242, signal.SIGTERM), (424242, signal.SIGKILL)],
+        )
+        fake_proc.wait.assert_not_called()
+
     def test_background_runtime_keeps_atexit_hook_when_stop_is_interrupted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log_path = pathlib.Path(tmp) / "runtime.log"
@@ -841,7 +872,43 @@ class ProjectContainerOwnershipTests(unittest.TestCase):
         ) as mock_capture:
             self.assertTrue(lib._project_has_containers("p"))
             self.assertFalse(lib._project_has_containers("p"))
-        mock_capture.assert_called_with("p", "ps", "--all", "--quiet")
+        mock_capture.assert_called_with("p", "ps", "--all", "--quiet", check=True)
+
+    def test_project_has_containers_returns_false_for_empty_project(self) -> None:
+        empty = subprocess.CompletedProcess(args=["docker"], returncode=0, stdout="", stderr="")
+        with mock.patch.object(lib.subprocess, "run", return_value=empty) as mock_run:
+            self.assertFalse(lib._project_has_containers("p"))
+        self.assertTrue(mock_run.call_args.kwargs["check"])
+
+    def test_project_has_containers_fails_closed_when_compose_ps_fails(self) -> None:
+        failure = subprocess.CalledProcessError(
+            1, ["docker", "compose", "ps"], output="", stderr="Cannot connect to the Docker daemon"
+        )
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(lib.subprocess, "run", side_effect=failure),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                lib._project_has_containers("p")
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("compose project 'p'", stderr.getvalue())
+        self.assertIn("Cannot connect to the Docker daemon", stderr.getvalue())
+
+    def test_demo_databases_does_not_tear_down_when_compose_ps_fails(self) -> None:
+        failure = subprocess.CalledProcessError(1, ["docker", "compose", "ps"], output="", stderr="")
+        with (
+            mock.patch.object(lib, "preflight_demo_ports_or_die"),
+            mock.patch.object(lib.subprocess, "run", side_effect=failure),
+            mock.patch.object(lib, "_compose_up_demo_databases") as mock_up,
+            mock.patch.object(lib, "stop_demo_project") as mock_stop,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit):
+                with lib.demo_databases("mysql"):
+                    self.fail("demo body must not run when compose ps fails")
+        mock_up.assert_not_called()
+        mock_stop.assert_not_called()
 
 
 class ControlPlanePortTests(unittest.TestCase):
