@@ -16,6 +16,7 @@ public sealed interface MySqlBinlogMessage
         MySqlBinlogMessage.Query,
         MySqlBinlogMessage.Rotate,
         MySqlBinlogMessage.TableMap,
+        MySqlBinlogMessage.UnsupportedEvent,
         MySqlBinlogMessage.UpdateRows,
         MySqlBinlogMessage.WriteRows,
         MySqlBinlogMessage.XaPrepare {
@@ -348,6 +349,20 @@ public sealed interface MySqlBinlogMessage
       if (nextBinlogPosition < 0) {
         throw new IllegalArgumentException("nextBinlogPosition must be >= 0");
       }
+      position = Objects.requireNonNull(position, "position");
+      eventTimestamp = Objects.requireNonNull(eventTimestamp, "eventTimestamp");
+    }
+  }
+
+  /**
+   * A binlog event the adapter cannot decode and must not skip (for example a compressed
+   * transaction payload, a partial JSON update or a tagged GTID). The session turns it into a
+   * full-dump-required failure before anything at or past this event is emitted or checkpointed.
+   */
+  record UnsupportedEvent(String eventTypeName, MySqlSourcePosition position, Instant eventTimestamp)
+      implements MySqlBinlogMessage {
+    public UnsupportedEvent {
+      eventTypeName = requireNonBlank(eventTypeName, "eventTypeName");
       position = Objects.requireNonNull(position, "position");
       eventTimestamp = Objects.requireNonNull(eventTimestamp, "eventTimestamp");
     }

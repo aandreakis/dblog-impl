@@ -19,6 +19,16 @@ public final class MySqlSql {
     return "SELECT @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, @@GLOBAL.gtid_mode, @@GLOBAL.lower_case_table_names, @@GLOBAL.binlog_row_metadata";
   }
 
+  /**
+   * Global settings that change what the binlog carries in ways the log path does not decode.
+   * {@code SHOW GLOBAL VARIABLES} returns no row for a variable the server does not have (for
+   * example {@code binlog_transaction_compression} before MySQL 8.0.20), so absence is tolerated.
+   */
+  public static String logFeatureSettingsSql() {
+    return "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('binlog_transaction_compression',"
+        + " 'binlog_row_value_options', 'gtid_executed', 'gtid_purged')";
+  }
+
   public static String sessionBinlogSettingsSql() {
     return "SELECT @@SESSION.binlog_format, @@SESSION.binlog_row_image";
   }

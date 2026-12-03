@@ -955,6 +955,114 @@ class JdbcMySqlBinlogStreamFactoryTranslationTests {
     assertThat(threadError.get()).isNull();
   }
 
+  @Test
+  void translatesUndecodableEventTypesIntoUnsupportedEventWithoutAdvancingPosition()
+      throws Exception {
+    for (com.github.shyiko.mysql.binlog.event.EventType eventType :
+        List.of(
+            com.github.shyiko.mysql.binlog.event.EventType.TRANSACTION_PAYLOAD,
+            com.github.shyiko.mysql.binlog.event.EventType.PARTIAL_UPDATE_ROWS_EVENT,
+            com.github.shyiko.mysql.binlog.event.EventType.UNKNOWN)) {
+      BinaryLogClient client = mock(BinaryLogClient.class);
+      AtomicReference<String> currentFilename = new AtomicReference<>("mysql-bin.000007");
+      AtomicReference<GtidSet> currentGtidSet =
+          new AtomicReference<>(new GtidSet("24bc785e-9d1b-11ee-b9d1-0242ac120002:1-9"));
+      MySqlSourcePosition before =
+          new MySqlSourcePosition(
+              "mysql-bin.000007", 400L, "24bc785e-9d1b-11ee-b9d1-0242ac120002:1-9");
+      AtomicReference<MySqlSourcePosition> currentPosition = new AtomicReference<>(before);
+      EventHeaderV4 header = header(500L, TX_TIME);
+      when(header.getEventType()).thenReturn(eventType);
+      // TRANSACTION_PAYLOAD carries data; PARTIAL_UPDATE_ROWS_EVENT and UNKNOWN arrive with none.
+      EventData data =
+          eventType == com.github.shyiko.mysql.binlog.event.EventType.TRANSACTION_PAYLOAD
+              ? new com.github.shyiko.mysql.binlog.event.TransactionPayloadEventData()
+              : null;
+
+      MySqlBinlogMessage translated =
+          translate(data, header, client, currentFilename, currentGtidSet, currentPosition);
+
+      assertThat(translated)
+          .as("event type %s", eventType)
+          .isInstanceOf(MySqlBinlogMessage.UnsupportedEvent.class);
+      MySqlBinlogMessage.UnsupportedEvent unsupported =
+          (MySqlBinlogMessage.UnsupportedEvent) translated;
+      assertThat(unsupported.eventTypeName()).isEqualTo(eventType.name());
+      assertThat(unsupported.position())
+          .isEqualTo(
+              new MySqlSourcePosition(
+                  "mysql-bin.000007", 500L, "24bc785e-9d1b-11ee-b9d1-0242ac120002:1-9"));
+      assertThat(unsupported.eventTimestamp()).isEqualTo(TX_TIME);
+      assertThat(currentPosition.get()).isEqualTo(before);
+      assertThat(currentGtidSet.get().toString())
+          .isEqualTo("24bc785e-9d1b-11ee-b9d1-0242ac120002:1-9");
+    }
+  }
+
+  @Test
+  void keepsIgnoringHarmlessEventTypesThatCarryNoDecodedData() throws Exception {
+    for (com.github.shyiko.mysql.binlog.event.EventType eventType :
+        List.of(
+            com.github.shyiko.mysql.binlog.event.EventType.HEARTBEAT,
+            com.github.shyiko.mysql.binlog.event.EventType.ANONYMOUS_GTID,
+            com.github.shyiko.mysql.binlog.event.EventType.STOP,
+            com.github.shyiko.mysql.binlog.event.EventType.IGNORABLE,
+            com.github.shyiko.mysql.binlog.event.EventType.TRANSACTION_CONTEXT,
+            com.github.shyiko.mysql.binlog.event.EventType.VIEW_CHANGE)) {
+      EventHeaderV4 header = header(500L, TX_TIME);
+      when(header.getEventType()).thenReturn(eventType);
+      AtomicReference<MySqlSourcePosition> currentPosition = new AtomicReference<>();
+
+      assertThat(
+              translate(
+                  null,
+                  header,
+                  mock(BinaryLogClient.class),
+                  new AtomicReference<>("mysql-bin.000007"),
+                  new AtomicReference<>(),
+                  currentPosition))
+          .as("event type %s", eventType)
+          .isNull();
+      assertThat(currentPosition.get()).isNull();
+    }
+  }
+
+  @Test
+  void decidesExplicitlyForEveryConnectorEventType() {
+    java.util.Set<com.github.shyiko.mysql.binlog.event.EventType> failClosed =
+        java.util.EnumSet.noneOf(com.github.shyiko.mysql.binlog.event.EventType.class);
+    for (com.github.shyiko.mysql.binlog.event.EventType eventType :
+        com.github.shyiko.mysql.binlog.event.EventType.values()) {
+      if (JdbcMySqlBinlogStreamFactory.failsClosed(eventType)) {
+        failClosed.add(eventType);
+      }
+    }
+
+    assertThat(failClosed)
+        .contains(
+            com.github.shyiko.mysql.binlog.event.EventType.UNKNOWN,
+            com.github.shyiko.mysql.binlog.event.EventType.TRANSACTION_PAYLOAD,
+            com.github.shyiko.mysql.binlog.event.EventType.PARTIAL_UPDATE_ROWS_EVENT)
+        .doesNotContain(
+            com.github.shyiko.mysql.binlog.event.EventType.QUERY,
+            com.github.shyiko.mysql.binlog.event.EventType.ROTATE,
+            com.github.shyiko.mysql.binlog.event.EventType.TABLE_MAP,
+            com.github.shyiko.mysql.binlog.event.EventType.WRITE_ROWS,
+            com.github.shyiko.mysql.binlog.event.EventType.UPDATE_ROWS,
+            com.github.shyiko.mysql.binlog.event.EventType.DELETE_ROWS,
+            com.github.shyiko.mysql.binlog.event.EventType.EXT_WRITE_ROWS,
+            com.github.shyiko.mysql.binlog.event.EventType.EXT_UPDATE_ROWS,
+            com.github.shyiko.mysql.binlog.event.EventType.EXT_DELETE_ROWS,
+            com.github.shyiko.mysql.binlog.event.EventType.XID,
+            com.github.shyiko.mysql.binlog.event.EventType.GTID,
+            com.github.shyiko.mysql.binlog.event.EventType.XA_PREPARE,
+            com.github.shyiko.mysql.binlog.event.EventType.FORMAT_DESCRIPTION,
+            com.github.shyiko.mysql.binlog.event.EventType.PREVIOUS_GTIDS,
+            com.github.shyiko.mysql.binlog.event.EventType.HEARTBEAT,
+            com.github.shyiko.mysql.binlog.event.EventType.ROWS_QUERY,
+            com.github.shyiko.mysql.binlog.event.EventType.ANONYMOUS_GTID);
+  }
+
   private static MySqlBinlogMessage translate(
       EventData data,
       EventHeaderV4 header,

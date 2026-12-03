@@ -2212,6 +2212,370 @@ class MySqlBinlogSessionTests {
         Instant.parse("2026-03-21T00:00:00Z"));
   }
 
+  @Test
+  void failsClosedOnUnsupportedBinlogEventsBeforeEmittingOrCheckpointingTheTransaction() {
+    List<List<String>> cases =
+        List.of(
+            List.of("TRANSACTION_PAYLOAD", "binlog_transaction_compression"),
+            List.of("PARTIAL_UPDATE_ROWS_EVENT", "PARTIAL_JSON"),
+            List.of("UNKNOWN", "tagged GTID"),
+            List.of("INCIDENT", "missing from the binary log"),
+            List.of("EXECUTE_LOAD_QUERY", "binlog_format"));
+    for (List<String> unsupportedCase : cases) {
+      StubStream stream =
+          new StubStream(
+              List.of(
+                  new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(100L), TX_TIME),
+                  new MySqlBinlogMessage.Gtid("uuid:unsupported", pos(101L), TX_TIME),
+                  new MySqlBinlogMessage.WriteRows(
+                      7L, List.<Object[]>of(row(1L, "before-unsupported")), pos(102L), TX_TIME),
+                  new MySqlBinlogMessage.UnsupportedEvent(
+                      unsupportedCase.get(0), pos(103L), TX_TIME),
+                  new MySqlBinlogMessage.Commit("xid-unsupported", pos(104L), TX_TIME),
+                  new MySqlBinlogMessage.Gtid("uuid:later", pos(105L), TX_TIME),
+                  new MySqlBinlogMessage.WriteRows(
+                      7L, List.<Object[]>of(row(2L, "later")), pos(106L), TX_TIME),
+                  new MySqlBinlogMessage.Commit("xid-later", pos(107L), TX_TIME)));
+      MySqlBinlogSession session =
+          new MySqlBinlogSession(
+              "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+      Throwable failure = catchThrowable(session::readPendingTransaction);
+
+      assertThat(failure)
+          .as("event type %s", unsupportedCase.get(0))
+          .isInstanceOf(SourceRequiresFullDumpException.class)
+          .hasMessageContaining(unsupportedCase.get(1))
+          .hasMessageContaining("full dump required")
+          .hasMessageContaining("reset the persisted runtime state/checkpoint")
+          .hasMessageContaining("eventType=" + unsupportedCase.get(0))
+          .hasMessageContaining(pos(103L).toString());
+      assertThat(((SourceRequiresFullDumpException) failure).tableId()).isNull();
+      assertThat(
+              io.github.aandreakis.dblog.runtime.host.RuntimeFailureClassifier.classifySource(
+                  failure))
+          .isEqualTo(
+              io.github.aandreakis.dblog.runtime.host.RuntimeFailureDisposition
+                  .FAIL_HARD_CONTRACT_BREACH);
+      // A second read must not step over the unsupported event to the next transaction.
+      assertThatThrownBy(session::readPendingTransaction)
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("invalidated")
+          .hasCause(failure);
+    }
+  }
+
+  @Test
+  void ignoresSavepointInsideTransactionWithoutSplittingTheBufferedEvents() throws Exception {
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.Gtid("uuid:savepoint", pos(100L), TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "BEGIN", pos(101L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(102L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(1L, "one")), pos(103L), TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "SAVEPOINT `s1`", pos(104L), TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "SAVEPOINT s2", pos(105L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(106L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(2L, "two")), pos(107L), TX_TIME),
+                new MySqlBinlogMessage.Commit("xid-savepoint", pos(108L), TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+    MySqlBinlogTransaction transaction = session.readPendingTransaction().orElseThrow();
+
+    assertThat(transaction.transactionId()).isEqualTo("uuid:savepoint");
+    assertThat(transaction.checkpointPosition()).isEqualTo(pos(108L));
+    assertThat(transaction.events())
+        .extracting(event -> event.afterRow().get("name"))
+        .containsExactly("one", "two");
+    assertThat(session.readPendingTransaction()).isEmpty();
+  }
+
+  @Test
+  void failsClosedOnRollbackToSavepointWhateverTheDefaultDatabase() {
+    List<String> databases = java.util.Arrays.asList("appdb", "other_db", null);
+    for (String database : databases) {
+      for (String sql : List.of("ROLLBACK TO `s1`", "ROLLBACK WORK TO SAVEPOINT s1")) {
+        StubStream stream =
+            new StubStream(
+                List.of(
+                    new MySqlBinlogMessage.Gtid("uuid:rollback-to", pos(100L), TX_TIME),
+                    new MySqlBinlogMessage.Query(database, "BEGIN", pos(101L), TX_TIME),
+                    new MySqlBinlogMessage.Query(database, sql, pos(102L), TX_TIME),
+                    new MySqlBinlogMessage.Commit("xid-rollback-to", pos(103L), TX_TIME)));
+        MySqlBinlogSession session =
+            new MySqlBinlogSession(
+                "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+        assertThatThrownBy(session::readPendingTransaction)
+            .as("%s with default database %s", sql, database)
+            .isInstanceOf(SourceRequiresFullDumpException.class)
+            .hasMessageContaining("full dump required");
+      }
+    }
+  }
+
+  @Test
+  void ignoresViewDdlInTheFormTheServerLogsIt() throws Exception {
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.Query(
+                    "appdb",
+                    "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v`"
+                        + " AS select `appdb`.`widgets`.`id` AS `id` from `appdb`.`widgets`",
+                    pos(80L),
+                    TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    "appdb",
+                    "CREATE OR REPLACE ALGORITHM=MERGE DEFINER=`root`@`%` SQL SECURITY INVOKER"
+                        + " VIEW `v` AS select 1 AS `1`",
+                    pos(81L),
+                    TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    "appdb",
+                    "ALTER ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v`"
+                        + " AS select 2 AS `2`",
+                    pos(82L),
+                    TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "DROP VIEW IF EXISTS `v`", pos(83L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(100L), TX_TIME),
+                new MySqlBinlogMessage.Gtid("uuid:after-views", pos(101L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(1L, "ok")), pos(102L), TX_TIME),
+                new MySqlBinlogMessage.Commit("xid-after-views", pos(103L), TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+    MySqlBinlogTransaction transaction = session.readPendingTransaction().orElseThrow();
+
+    assertThat(transaction.events()).hasSize(1);
+  }
+
+  @Test
+  void treatsQueryWithoutDefaultDatabaseLikeOneOnAnUncapturedDatabase() throws Exception {
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.Query(
+                    null, "CREATE TABLE otherdb.x (id INT PRIMARY KEY)", pos(80L), TX_TIME),
+                new MySqlBinlogMessage.Query(null, "DROP TABLE otherdb.x", pos(81L), TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    null, "CREATE DATABASE otherdb2", pos(82L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(100L), TX_TIME),
+                new MySqlBinlogMessage.Gtid("uuid:after-null-db", pos(101L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(1L, "ok")), pos(102L), TX_TIME),
+                new MySqlBinlogMessage.Commit("xid-after-null-db", pos(103L), TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+    assertThat(session.readPendingTransaction().orElseThrow().events()).hasSize(1);
+
+    List<String> failClosed =
+        List.of(
+            "DROP DATABASE appdb",
+            "DROP SCHEMA IF EXISTS `dblog_meta`",
+            "ALTER TABLE appdb.widgets ADD COLUMN z INT",
+            "TRUNCATE TABLE `appdb`.`widgets`",
+            "INSERT INTO appdb.widgets VALUES (1, 'statement')");
+    for (String sql : failClosed) {
+      StubStream failingStream =
+          new StubStream(List.of(new MySqlBinlogMessage.Query(null, sql, pos(80L), TX_TIME)));
+      MySqlBinlogSession failingSession =
+          new MySqlBinlogSession(
+              "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), failingStream);
+
+      assertThatThrownBy(failingSession::readPendingTransaction)
+          .as("must fail closed without a default database: %s", sql)
+          .isInstanceOf(SourceRequiresFullDumpException.class)
+          .hasMessageContaining("full dump required");
+    }
+  }
+
+  @Test
+  void failsClosedOnDropIndexPrimaryOfCapturedTableButIgnoresOrdinaryIndexDdl()
+      throws Exception {
+    List<MySqlBinlogMessage.Query> failClosed =
+        List.of(
+            new MySqlBinlogMessage.Query(
+                "appdb", "DROP INDEX `PRIMARY` ON `widgets`", pos(80L), TX_TIME),
+            new MySqlBinlogMessage.Query(
+                "other_db", "DROP INDEX `PRIMARY` ON appdb.widgets", pos(80L), TX_TIME),
+            new MySqlBinlogMessage.Query(
+                null, "drop index PRIMARY on `appdb`.`widgets` ALGORITHM=INPLACE", pos(80L), TX_TIME));
+    for (MySqlBinlogMessage.Query query : failClosed) {
+      StubStream stream = new StubStream(List.of(query));
+      MySqlBinlogSession session =
+          new MySqlBinlogSession(
+              "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+      assertThatThrownBy(session::readPendingTransaction)
+          .as("must fail closed: %s", query.sql())
+          .isInstanceOf(SourceRequiresFullDumpException.class)
+          .hasMessageContaining("DROP INDEX `PRIMARY`")
+          .hasMessageContaining("full dump required");
+    }
+
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.Query(
+                    "appdb", "CREATE INDEX idx_name ON widgets (name)", pos(80L), TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    "appdb", "DROP INDEX `idx_name` ON `widgets`", pos(81L), TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    "appdb", "DROP INDEX primary_lookup ON widgets", pos(82L), TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    "other_db", "DROP INDEX `PRIMARY` ON `t`", pos(83L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(100L), TX_TIME),
+                new MySqlBinlogMessage.Gtid("uuid:after-index-ddl", pos(101L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(1L, "ok")), pos(102L), TX_TIME),
+                new MySqlBinlogMessage.Commit("xid-after-index-ddl", pos(103L), TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+    assertThat(session.readPendingTransaction().orElseThrow().events()).hasSize(1);
+  }
+
+  @Test
+  void documentsThatUnrelatedDdlNamingACapturedTableInAStringLiteralFailsClosed() {
+    // Conservative by design: DBLog does not parse SQL, so a captured table name inside a string
+    // literal of unrelated DDL is treated as a reference to the captured table.
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.Query(
+                    "other_db",
+                    "CREATE TABLE copy_of_widgets (id INT PRIMARY KEY) COMMENT 'copy of appdb.widgets'",
+                    pos(80L),
+                    TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+    assertThatThrownBy(session::readPendingTransaction)
+        .isInstanceOf(SourceRequiresFullDumpException.class)
+        .hasMessageContaining("full dump required");
+  }
+
+  @Test
+  void padsFixedLengthBinaryValuesToTheirDeclaredLengthAndLeavesVarbinaryAlone()
+      throws Exception {
+    TableSchema schema =
+        TableSchema.create(
+            new TableId("mysql-source", "appdb", "fixed_binary_widgets"),
+            List.of(
+                new ColumnDefinition("id", "binary(4)", NeutralColumnType.BINARY, true, false),
+                new ColumnDefinition("code", "binary(3)", NeutralColumnType.BINARY, false, true),
+                new ColumnDefinition(
+                    "payload", "varbinary(4)", NeutralColumnType.BINARY, false, true)),
+            Instant.parse("2026-03-21T00:00:00Z"));
+    byte[] trimmedKey = new byte[] {0x61, 0x62};
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.TableMap(
+                    7L, "appdb", "fixed_binary_widgets", pos(100L), TX_TIME),
+                new MySqlBinlogMessage.Gtid("uuid:binary-n", pos(101L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L,
+                    List.<Object[]>of(new Object[] {trimmedKey, new byte[] {0x01}, new byte[] {0x01}}),
+                    pos(102L),
+                    TX_TIME),
+                new MySqlBinlogMessage.UpdateRows(
+                    7L,
+                    List.of(
+                        new MySqlBinlogMessage.RowChange(
+                            new Object[] {trimmedKey, new byte[] {0x01}, new byte[] {0x01}},
+                            new Object[] {trimmedKey, new byte[0], new byte[] {0x02, 0x00}})),
+                    pos(103L),
+                    TX_TIME),
+                new MySqlBinlogMessage.DeleteRows(
+                    7L,
+                    List.<Object[]>of(
+                        new Object[] {trimmedKey, new byte[] {0x01, 0x02, 0x03}, new byte[0]}),
+                    pos(104L),
+                    TX_TIME),
+                new MySqlBinlogMessage.Commit("xid-binary-n", pos(105L), TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(schema), stream);
+
+    List<ChangeEvent> events = session.readPendingTransaction().orElseThrow().events();
+
+    ChangeEvent insert = events.get(0);
+    ChangeEvent update = events.get(1);
+    ChangeEvent delete = events.get(2);
+    assertThat((byte[]) insert.primaryKey().get("id")).containsExactly(0x61, 0x62, 0x00, 0x00);
+    assertThat((byte[]) insert.afterRow().get("id")).containsExactly(0x61, 0x62, 0x00, 0x00);
+    assertThat((byte[]) insert.afterRow().get("code")).containsExactly(0x01, 0x00, 0x00);
+    assertThat((byte[]) insert.afterRow().get("payload")).containsExactly(0x01);
+    assertThat((byte[]) update.primaryKey().get("id")).containsExactly(0x61, 0x62, 0x00, 0x00);
+    assertThat((byte[]) update.beforeRow().get("code")).containsExactly(0x01, 0x00, 0x00);
+    assertThat((byte[]) update.afterRow().get("code")).containsExactly(0x00, 0x00, 0x00);
+    assertThat((byte[]) update.afterRow().get("payload")).containsExactly(0x02, 0x00);
+    assertThat((byte[]) delete.beforeRow().get("code")).containsExactly(0x01, 0x02, 0x03);
+    assertThat((byte[]) delete.beforeRow().get("payload")).isEmpty();
+
+    // The chunk SELECT returns all four key bytes; the log delete must hit the same key.
+    ImmutableRowImage chunkRow =
+        ImmutableRowImage.of(
+            java.util.Map.of(
+                "id", new byte[] {0x61, 0x62, 0x00, 0x00},
+                "code", new byte[] {0x01, 0x02, 0x03},
+                "payload", new byte[0]));
+    Chunk chunk =
+        new Chunk(
+            "job-binary-n",
+            schema.tableId().displayName(),
+            schema,
+            null,
+            List.of(chunkRow),
+            null,
+            schema.primaryKeyTupleFor(chunkRow),
+            true);
+    WatermarkWindow window =
+        new WatermarkWindow(new WatermarkToken("lw-bin"), new WatermarkToken("hw-bin"));
+    TableId watermarkTable = WatermarkMetadata.tableIdFor("mysql-source");
+    ChangeEvent lowEvent =
+        new ChangeEvent(
+            watermarkTable,
+            OperationType.WATERMARK,
+            CaptureOrigin.LOG,
+            WatermarkMetadata.singletonPrimaryKey(),
+            null,
+            ImmutableRowImage.of(java.util.Map.of("run_id", "test-run", "token", "lw-bin")),
+            pos(90L),
+            "tx-lw",
+            null);
+    ChangeEvent highEvent =
+        new ChangeEvent(
+            watermarkTable,
+            OperationType.WATERMARK,
+            CaptureOrigin.LOG,
+            WatermarkMetadata.singletonPrimaryKey(),
+            null,
+            ImmutableRowImage.of(java.util.Map.of("run_id", "test-run", "token", "hw-bin")),
+            pos(110L),
+            "tx-hw",
+            null);
+
+    ReconciliationResult result =
+        new WindowReconciler(NoopTap.INSTANCE)
+            .reconcile(chunk, window, List.of(lowEvent, delete, highEvent));
+
+    assertThat(result.emittedEvents()).containsExactly(delete);
+  }
+
   private static TableSchema binaryPrimaryKeySchema() {
     return TableSchema.create(
         new TableId("mysql-source", "appdb", "binary_widgets"),

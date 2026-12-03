@@ -35,6 +35,10 @@ A MySQL source is usable only if all of the following hold:
   database
 - `binlog_order_commits=ON` (the default). DBLog relies on it but does not
   check it
+- `binlog_transaction_compression=OFF` and no `PARTIAL_JSON` in
+  `binlog_row_value_options` (both the defaults), and no tagged GTIDs in
+  `gtid_executed` or `gtid_purged` when GTID mode is on. Startup preflight
+  checks the global values (see "Unsupported binlog features" below)
 
 DBLog requires `binlog_row_metadata=FULL` because it depends on column names in
 `TABLE_MAP` events so row decoding remains stable across an offline `ALTER`.
@@ -164,6 +168,52 @@ uncertain.
   before the high watermark against the chunk rows, not only the events after
   the low watermark
 
+### Unsupported binlog features
+
+The live binlog path does not decode the following. Each one stops the runtime
+with a full-dump-required signal before anything at or past the event is
+emitted or checkpointed, and the message names the setting to change:
+
+- binlog transaction compression (`binlog_transaction_compression=ON`): a
+  compressed transaction arrives as one `TRANSACTION_PAYLOAD` event
+- partial JSON updates (`binlog_row_value_options=PARTIAL_JSON`): the update
+  arrives as a `PARTIAL_UPDATE_ROWS_EVENT`
+- tagged GTIDs (MySQL 8.4+, for example `gtid_next='AUTOMATIC:<tag>'`): the
+  binlog client cannot decode the tagged GTID event. Preflight also refuses to
+  start while `gtid_executed` or `gtid_purged` contains a tagged GTID, because
+  such a set cannot be used to resume
+- other undecodable events: incident events, pre-GA row events, and
+  statement-format `LOAD DATA` events (even on an uncaptured database)
+
+Both variables can also be set per session, which preflight cannot see; the
+runtime then stops on the first such event.
+
+Other limitations:
+
+- writes logged in statement format by a session that overrides
+  `binlog_format` are not supported. A statement that names a captured table
+  or runs with the captured database as default database stops the runtime;
+  other statement-format writes (for example through a view, trigger or stored
+  routine from another database) are not captured
+- captured tables must use a transactional engine such as InnoDB; tables on
+  non-transactional engines such as MyISAM are not supported
+- a resume without a GTID set in the checkpoint matches the binlog by file
+  name and position only. After a failover or `RESET BINARY LOGS`, a file with
+  the same name can hold different history, and DBLog cannot tell
+- turning `gtid_mode` on while a checkpoint without GTIDs exists needs a state
+  reset and a fresh dump
+- unrelated DDL whose text names a captured table as `db.table`, even inside a
+  string literal such as `COMMENT 'copy of appdb.widgets'`, fails closed. This
+  is deliberate: DBLog does not parse SQL
+
+Statements that are ignored rather than failing closed include `SAVEPOINT`
+inside a transaction (the server leaves rolled-back row events out of the
+logged transaction; a logged `ROLLBACK TO SAVEPOINT` still fails closed), view
+DDL in the form the server logs it (`CREATE ALGORITHM=... DEFINER=... SQL
+SECURITY ... VIEW`), and DDL on an unrelated database issued with no default
+database. ``DROP INDEX `PRIMARY` `` on a captured table fails closed like
+`ALTER TABLE`; other `CREATE INDEX` and `DROP INDEX` statements are ignored.
+
 ### Temporal precision and `TIME` range limits
 
 MySQL `DATETIME` is zone-less and normalizes to `LocalDateTime` on both the
@@ -179,10 +229,11 @@ The binlog deserializer runs with
 JDBC chunk-read path and the live binlog path, including primary keys. The
 educational tap envelope `ts` fields are separate runtime timestamps.
 
-One MySQL `TIME` edge remains unsupported rather than approximated. MySQL
-`TIME` outside `00:00:00..23:59:59` (legal in MySQL, which treats `TIME` as a
-signed duration up to `838:59:59`) has no neutral `java.time.LocalTime`
-representation. Keep duration-style `TIME` columns outside the
+MySQL `TIME` outside `00:00:00..23:59:59` (legal in MySQL, which treats `TIME`
+as a signed duration up to `838:59:59`) has no neutral `java.time.LocalTime`
+representation, and DBLog does not reject it. The live binlog path silently
+wraps such a value into a time of day (`25:00:00` arrives as `01:00:00`), so
+the sink receives a wrong value. Keep duration-style `TIME` columns outside the
 `00:00:00..23:59:59` range out of the replicated surface.
 
 ### Text encoding assumption
@@ -201,15 +252,17 @@ session rather than persisted across stream checkpoints. If an ordinary
 transaction commits and advances the durable checkpoint while an `XA PREPARE`
 branch is still unresolved, and DBLog restarts before `XA COMMIT`, the restarted
 process cannot reconstruct the earlier prepared rows. Observing that unmatched
-`XA COMMIT` fails closed and records a full-dump-required signal.
+`XA COMMIT` fails closed and records a full-dump-required signal. A transient
+reconnect of the binlog stream has the same effect as a restart: the reopened
+stream starts a new session without the prepared branches.
 
 ### Known target-binding note
 
 - The MySQL source chunk reader reads and binds `TIMESTAMP` primary keys with
   a UTC `Calendar` so keyset pagination stays invariant across JVM
-  time zones. When applying a neutral `Instant` into a MySQL target via the
-  JDBC apply sink, verify the target connection session time zone matches UTC
-  expectations.
+  time zones. The JDBC apply sink pins MySQL target sessions to UTC
+  (`time_zone = '+00:00'` and Connector/J `connectionTimeZone=UTC`), so a
+  neutral `Instant` lands in a MySQL target `TIMESTAMP` unchanged.
 
 For heap sizing guidance around large committed transactions, see
 `docs/OPERATION.md` §2.4.2.

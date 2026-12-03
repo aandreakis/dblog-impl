@@ -27,6 +27,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Calendar;
 import java.util.HashMap;
@@ -94,6 +95,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
       Pattern.compile(
           "(?:TRUNCATE(?:\\s+TABLE)?|ALTER\\s+TABLE|DROP\\s+TABLE|"
               + "RENAME\\s+TABLE|CREATE\\s+TABLE|"
+              // DROP INDEX `PRIMARY` ON t drops the primary key, exactly like ALTER TABLE
+              + "DROP\\s+INDEX\\s+[`\"]?PRIMARY[`\"]?\\s+ON|"
               + "DROP\\s+(?:DATABASE|SCHEMA))(?:\\s+|(?=[`\"]))(.*)",
           Pattern.DOTALL);
 
@@ -124,6 +127,10 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
               // stored routines / triggers / views / events (definer prefix optional)
               + "(CREATE|DROP|ALTER)\\s+(DEFINER\\s*=\\s*\\S+\\s+)?"
               + "(PROCEDURE|FUNCTION|TRIGGER|VIEW|EVENT)(\\s.*|$)|"
+              // views in the form the server logs them:
+              // CREATE [OR REPLACE] ALGORITHM=... DEFINER=... SQL SECURITY ... VIEW, and ALTER
+              + "(CREATE(\\s+OR\\s+REPLACE)?|ALTER)\\s+(ALGORITHM\\s*=\\s*\\S+\\s+)?"
+              + "(DEFINER\\s*=\\s*\\S+\\s+)?(SQL\\s+SECURITY\\s+\\S+\\s+)?VIEW(\\s.*|$)|"
               // indexes (storage-only; column surface fingerprint is unaffected)
               + "(CREATE|DROP)\\s+(UNIQUE\\s+|FULLTEXT\\s+|SPATIAL\\s+)?INDEX\\s+.*|"
               // table maintenance operations that do not alter row state
@@ -139,6 +146,25 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
           // newline-bearing body causes the full-anchored match to fail and the session
           // would fall through to the fatal DDL throw for a benign statement.
           Pattern.DOTALL);
+
+  /**
+   * {@code SAVEPOINT <identifier>} inside an application transaction. The server removes the row
+   * events a {@code ROLLBACK TO SAVEPOINT} undid from the logged transaction and logs neither that
+   * statement nor {@code RELEASE SAVEPOINT} for transactional tables, so the logged
+   * {@code SAVEPOINT} is a no-op for the buffered transaction.
+   */
+  private static final Pattern SAVEPOINT_STATEMENT =
+      Pattern.compile(
+          "SAVEPOINT(?:\\s+|(?=[`\"]))"
+              + "(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[^\\s`\";]+)\\s*;?");
+
+  /**
+   * {@code ROLLBACK [WORK] TO [SAVEPOINT] ...}. The server logs it only when non-transactional
+   * tables are involved; the rows it undid may already be in the logged transaction, so it must
+   * fail closed whatever the default database.
+   */
+  private static final Pattern ROLLBACK_TO_SAVEPOINT_STATEMENT =
+      Pattern.compile("ROLLBACK(?:\\s+WORK)?\\s+TO(?:\\s.*|[`\"].*)", Pattern.DOTALL);
 
   private static final AtomicBoolean BENIGN_ADMIN_DDL_WARNED = new AtomicBoolean(false);
 
@@ -273,6 +299,14 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     if (message instanceof MySqlBinlogMessage.Commit commitMessage) {
       return commit(commitMessage.transactionId(), commitMessage.position(), commitMessage.eventTimestamp());
     }
+    if (message instanceof MySqlBinlogMessage.UnsupportedEvent unsupportedEvent) {
+      SourceRequiresFullDumpException failure =
+          SourceRequiresFullDumpException.sourceLevel(unsupportedEventReason(unsupportedEvent));
+      // Never step over this event, even if a caller reads this session again.
+      reset();
+      invalidatedFailure = failure;
+      throw failure;
+    }
     if (message instanceof MySqlBinlogMessage.XaPrepare xaPrepareMessage) {
       return handleXaPrepare(
           XaXid.fromBytes(
@@ -302,6 +336,13 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
       rollback();
       return Optional.empty();
     }
+    if (SAVEPOINT_STATEMENT.matcher(normalizedSql).matches()) {
+      // Leaves the buffered events of the current transaction untouched.
+      return Optional.empty();
+    }
+    if (ROLLBACK_TO_SAVEPOINT_STATEMENT.matcher(normalizedSql).matches()) {
+      throw SourceRequiresFullDumpException.sourceLevel(unsupportedDdlReason(queryMessage));
+    }
     Optional<String> xaCommand = matchXaCommand(normalizedSql);
     if (xaCommand.isPresent()) {
       return handleXaQuery(
@@ -319,12 +360,75 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
   private static String unsupportedDdlReason(MySqlBinlogMessage.Query queryMessage) {
     return "MySQL binlog session encountered row-state-affecting or schema-affecting DDL that"
         + " DBLog cannot decode (TRUNCATE, ALTER TABLE, DROP TABLE, RENAME TABLE,"
-        + " CREATE TABLE, and DROP DATABASE on the captured database fail closed by design -"
+        + " CREATE TABLE, DROP INDEX `PRIMARY`, ROLLBACK TO SAVEPOINT, and DROP DATABASE on the"
+        + " captured database fail closed by design -"
         + " spec §18); full dump required. To recover: stop DBLog, verify the target matches the"
         + " current source state or bootstrap the target, "
         + resetPersistedStateRecoveryStep("this DDL")
         + ". sql="
         + queryMessage.sql();
+  }
+
+  private static String unsupportedEventReason(MySqlBinlogMessage.UnsupportedEvent event) {
+    String eventType = event.eventTypeName();
+    String cause;
+    String fix;
+    switch (eventType) {
+      case "TRANSACTION_PAYLOAD" -> {
+        cause =
+            "a compressed transaction (TRANSACTION_PAYLOAD): binary log transaction compression"
+                + " is on (binlog_transaction_compression=ON, globally or in the writing session),"
+                + " which the MySQL adapter does not support";
+        fix =
+            "set binlog_transaction_compression=OFF globally and in every session that turns it"
+                + " on";
+      }
+      case "PARTIAL_UPDATE_ROWS_EVENT" -> {
+        cause =
+            "a partial JSON update (PARTIAL_UPDATE_ROWS_EVENT): binlog_row_value_options"
+                + " contains PARTIAL_JSON (globally or in the writing session), which the MySQL"
+                + " adapter does not support";
+        fix = "set binlog_row_value_options='' globally and in every session that sets it";
+      }
+      case "UNKNOWN" -> {
+        cause =
+            "an event type the binlog client cannot decode (UNKNOWN); on MySQL 8.4+ this is a"
+                + " tagged GTID (gtid_next='AUTOMATIC:<tag>' or '<uuid>:<tag>:<n>'), which the"
+                + " MySQL adapter does not support";
+        fix =
+            "stop issuing transactions with tagged GTIDs (startup preflight refuses to start"
+                + " while gtid_executed contains one)";
+      }
+      case "INCIDENT" -> {
+        cause =
+            "an INCIDENT event: the server recorded that changes may be missing from the binary"
+                + " log";
+        fix = "resolve the incident on the source";
+      }
+      case "PRE_GA_WRITE_ROWS", "PRE_GA_UPDATE_ROWS", "PRE_GA_DELETE_ROWS" -> {
+        cause = "a pre-GA row event (" + eventType + ") that the MySQL adapter does not decode";
+        fix = "use a supported MySQL server version";
+      }
+      default -> {
+        cause =
+            "an event the MySQL adapter does not decode ("
+                + eventType
+                + "; statement-format LOAD DATA events appear when a session overrides"
+                + " binlog_format)";
+        fix = "make every session write in row format (binlog_format=ROW)";
+      }
+    }
+    return "MySQL binlog session encountered "
+        + cause
+        + "; skipping it would lose row changes, so full dump required. To recover: "
+        + fix
+        + ", stop DBLog, verify the target matches the current source state or bootstrap the"
+        + " target, "
+        + resetPersistedStateRecoveryStep("this event")
+        + ". eventType="
+        + eventType
+        + ", position="
+        + event.position();
   }
 
   private boolean shouldIgnoreQuery(MySqlBinlogMessage.Query queryMessage, String normalizedSql) {
@@ -357,7 +461,10 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
     if (isRelevantRowOrSchemaAffectingDdl(queryMessage, normalizedSql)) {
       return false;
     }
-    if (databaseName != null && !isRelevantDatabase(databaseName)) {
+    // A statement with no default database (for example CREATE TABLE otherdb.x issued before any
+    // USE) is treated like one on an uncaptured database: it is ignored unless it names a
+    // captured table.
+    if (databaseName == null || !isRelevantDatabase(databaseName)) {
       if (!BENIGN_ADMIN_DDL.matcher(normalizedSql).matches()
           && mentionsRelevantTable(normalizedSql)) {
         return false;
@@ -1792,6 +1899,10 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
                   MySqlValueDecoder.INSTANCE.decodeJson(value));
       case BINARY -> {
         int bitWidth = resolveBitWidth(tableMap, tupleIndex, definition);
+        // The binlog drops trailing 0x00 bytes of BINARY(n); SELECT returns all n bytes. VARBINARY
+        // and BLOB types do not start with "binary" and are left as delivered.
+        int fixedBinaryLength =
+            MySqlDialect.declaredTypeWidth(definition.sourceType(), "binary").orElse(0);
         yield value -> {
           if (value == null) {
             return null;
@@ -1799,7 +1910,8 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
           if (value instanceof BitSet bits) {
             return NeutralValueNormalizer.normalizeBitSetValue(bits, bitWidth);
           }
-          return NeutralValueNormalizer.normalizeBinaryValue(value);
+          byte[] bytes = NeutralValueNormalizer.normalizeBinaryValue(value);
+          return bytes.length < fixedBinaryLength ? Arrays.copyOf(bytes, fixedBinaryLength) : bytes;
         };
       }
       case DATE -> value -> value == null ? null : normalizeBinlogDateValue(value);

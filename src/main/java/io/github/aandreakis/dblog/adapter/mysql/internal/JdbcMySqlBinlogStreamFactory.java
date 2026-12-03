@@ -6,6 +6,7 @@ import com.github.shyiko.mysql.binlog.event.DeleteRowsEventData;
 import com.github.shyiko.mysql.binlog.event.Event;
 import com.github.shyiko.mysql.binlog.event.EventData;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
+import com.github.shyiko.mysql.binlog.event.EventType;
 import com.github.shyiko.mysql.binlog.event.GtidEventData;
 import com.github.shyiko.mysql.binlog.event.MySqlGtid;
 import com.github.shyiko.mysql.binlog.event.QueryEventData;
@@ -490,11 +491,23 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
     Objects.requireNonNull(currentGtidSet, "currentGtidSet");
     Objects.requireNonNull(gtidSetLock, "gtidSetLock");
 
+    EventHeaderV4 header = (EventHeaderV4) event.getHeader();
+    EventType eventType = header == null ? null : header.getEventType();
+    if (eventType != null && failsClosed(eventType)) {
+      // Do not update currentPosition or the GTID set: nothing at or past this event may be
+      // emitted or checkpointed. The session turns this message into a full-dump-required failure.
+      return new MySqlBinlogMessage.UnsupportedEvent(
+          eventType.name(),
+          new MySqlSourcePosition(
+              resolveBinlogFilename(client, currentBinlogFilename),
+              header.getNextPosition(),
+              gtidStateValue(currentGtidSet, gtidSetLock)),
+          Instant.ofEpochMilli(header.getTimestamp()));
+    }
     EventData data = event.getData();
     if (data == null) {
       return null;
     }
-    EventHeaderV4 header = (EventHeaderV4) event.getHeader();
     Instant eventTimestamp = Instant.ofEpochMilli(header.getTimestamp());
 
     if (data instanceof RotateEventData rotateEventData) {
@@ -511,15 +524,7 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
           eventTimestamp);
     }
 
-    String binlogFilename = currentBinlogFilename.get();
-    if (binlogFilename == null || binlogFilename.isBlank()) {
-      binlogFilename = client.getBinlogFilename();
-      currentBinlogFilename.set(binlogFilename);
-    }
-    if (binlogFilename == null || binlogFilename.isBlank()) {
-      throw new IllegalStateException(
-          "MySQL binlog event arrived before the current binlog filename was known");
-    }
+    String binlogFilename = resolveBinlogFilename(client, currentBinlogFilename);
 
     MySqlSourcePosition position =
         new MySqlSourcePosition(
@@ -602,6 +607,84 @@ public final class JdbcMySqlBinlogStreamFactory implements MySqlBinlogStreamFact
           eventTimestamp);
     }
     return null;
+  }
+
+  private static String resolveBinlogFilename(
+      BinaryLogClient client, AtomicReference<String> currentBinlogFilename) {
+    String binlogFilename = currentBinlogFilename.get();
+    if (binlogFilename == null || binlogFilename.isBlank()) {
+      binlogFilename = client.getBinlogFilename();
+      currentBinlogFilename.set(binlogFilename);
+    }
+    if (binlogFilename == null || binlogFilename.isBlank()) {
+      throw new IllegalStateException(
+          "MySQL binlog event arrived before the current binlog filename was known");
+    }
+    return binlogFilename;
+  }
+
+  /**
+   * Explicit per-type decision for every event type the connector knows. {@code true} means the
+   * event may carry row changes or transaction identity the adapter cannot decode, so skipping it
+   * would lose data or checkpoint past it: the stream surfaces an {@link
+   * MySqlBinlogMessage.UnsupportedEvent} instead. {@code false} means the event is translated
+   * below or is harmless to ignore.
+   */
+  static boolean failsClosed(EventType eventType) {
+    Objects.requireNonNull(eventType, "eventType");
+    return switch (eventType) {
+      // Translated into MySqlBinlogMessage variants through their event data.
+      case QUERY,
+          ROTATE,
+          TABLE_MAP,
+          WRITE_ROWS,
+          UPDATE_ROWS,
+          DELETE_ROWS,
+          EXT_WRITE_ROWS,
+          EXT_UPDATE_ROWS,
+          EXT_DELETE_ROWS,
+          XID,
+          GTID,
+          XA_PREPARE -> false;
+      // Carry no row change and no transaction identity the adapter needs: file framing, GTID
+      // bookkeeping, heartbeats, informational row-query text, statement-format context that
+      // only precedes a QUERY event, anonymous GTIDs (GTID mode off), group replication markers.
+      case START_V3,
+          STOP,
+          FORMAT_DESCRIPTION,
+          PREVIOUS_GTIDS,
+          HEARTBEAT,
+          IGNORABLE,
+          ROWS_QUERY,
+          INTVAR,
+          RAND,
+          USER_VAR,
+          SLAVE,
+          ANONYMOUS_GTID,
+          TRANSACTION_CONTEXT,
+          VIEW_CHANGE -> false;
+      // MariaDB-only event types; never sent by a MySQL server.
+      case ANNOTATE_ROWS, BINLOG_CHECKPOINT, MARIADB_GTID, MARIADB_GTID_LIST -> false;
+      // Compressed transactions (binlog_transaction_compression), partial JSON updates
+      // (binlog_row_value_options=PARTIAL_JSON), event numbers the connector does not know (for
+      // example tagged GTIDs on MySQL 8.4+), pre-GA row events, incidents (changes may be
+      // missing from the binlog) and statement-format LOAD DATA.
+      case UNKNOWN,
+          TRANSACTION_PAYLOAD,
+          PARTIAL_UPDATE_ROWS_EVENT,
+          PRE_GA_WRITE_ROWS,
+          PRE_GA_UPDATE_ROWS,
+          PRE_GA_DELETE_ROWS,
+          INCIDENT,
+          LOAD,
+          NEW_LOAD,
+          CREATE_FILE,
+          APPEND_BLOCK,
+          EXEC_LOAD,
+          DELETE_FILE,
+          BEGIN_LOAD_QUERY,
+          EXECUTE_LOAD_QUERY -> true;
+    };
   }
 
   private static void updateGtidSet(
