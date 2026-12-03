@@ -697,6 +697,12 @@ atomic (temp file + rename), so a concurrent reader cannot observe a partial
 value. The file is removed on graceful shutdown. This pairs naturally with the
 single-instance supervisor patterns in §2.5.
 
+A shutting-down process removes the file only if it is still the file that
+process wrote. It tells this by the file's identity (inode) and its content. On
+file systems that report no file identity, which includes Windows, only the
+content is compared, so a file that a newer process rewrote with the same port
+number can be removed. Run one instance per port file.
+
 ### 5.1.1 Security posture of the control plane
 
 The shipped control plane has **no built-in authentication or authorization.**
