@@ -12,12 +12,38 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 
 public final class JdbcMySqlSourceSchemaInspector {
+  /**
+   * Reads the global settings that {@link MySqlServerCapabilities#requireSupportedLogFeatures}
+   * checks. Keys are lower-case variable names; a variable the server does not have is absent.
+   */
+  public Map<String, String> readLogFeatureSettings(Connection connection) throws SQLException {
+    return readLogFeatureSettingsFrom(connection);
+  }
+
+  static Map<String, String> readLogFeatureSettingsFrom(Connection connection)
+      throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    Map<String, String> settings = new HashMap<>();
+    try (Statement statement = connection.createStatement();
+        ResultSet resultSet = statement.executeQuery(MySqlSql.logFeatureSettingsSql())) {
+      while (resultSet.next()) {
+        String name = resultSet.getString(1);
+        if (name != null) {
+          settings.put(name.trim().toLowerCase(Locale.ROOT), resultSet.getString(2));
+        }
+      }
+    }
+    return settings;
+  }
+
   public MySqlServerCapabilities readServerCapabilities(Connection connection) throws SQLException {
     Objects.requireNonNull(connection, "connection");
 

@@ -95,6 +95,48 @@ class MySqlLiveRuntimeFactoryTests {
   }
 
   @Test
+  void refusesToOpenWhenAGlobalSettingLogsEventsTheLogPathCannotDecode() throws Exception {
+    JdbcMySqlSourceSchemaInspector schemaInspector = mock(JdbcMySqlSourceSchemaInspector.class);
+    when(schemaInspector.readServerCapabilities(org.mockito.ArgumentMatchers.any()))
+        .thenReturn(new MySqlServerCapabilities(true, "ROW", "FULL", true, 0, "FULL"));
+    when(schemaInspector.readLogFeatureSettings(org.mockito.ArgumentMatchers.any()))
+        .thenReturn(java.util.Map.of("binlog_transaction_compression", "ON"));
+    MySqlLiveRuntimeFactory factory =
+        new MySqlLiveRuntimeFactory(
+            schemaInspector,
+            request -> {
+              throw new AssertionError("the binlog stream must not be opened");
+            });
+
+    try (H2RuntimeStateStore stateStore =
+        new H2RuntimeStateStore(tempDir.resolve("mysql-live-runtime-factory-refusal"))) {
+      org.assertj.core.api.Assertions.assertThatThrownBy(
+              () ->
+                  factory.open(
+                      new io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig(
+                          "sourceA",
+                          "jdbc:mysql://127.0.0.1:3307/appdb",
+                          "dblog",
+                          "secret",
+                          "appdb",
+                          List.of("appdb.customers"),
+                          java.util.Map.of(),
+                          false),
+                      mock(Connection.class),
+                      List.of(),
+                      new io.github.aandreakis.dblog.adapter.mysql.internal.JdbcMySqlChunkReader(),
+                      new io.github.aandreakis.dblog.adapter.mysql.internal
+                          .JdbcMySqlWatermarkTableHelper(),
+                      new io.github.aandreakis.dblog.adapter.mysql.internal
+                          .JdbcMySqlHeartbeatTableHelper(),
+                      new MySqlSourceCheckpointStore(stateStore),
+                      NoopTap.INSTANCE))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("binlog_transaction_compression must be OFF");
+    }
+  }
+
+  @Test
   void seedsStartPositionFromCurrentBinaryLogStatusWhenNoCheckpointOrBootstrapResumeExists()
       throws Exception {
     AtomicReference<MySqlBinlogStreamRequest> capturedRequest = new AtomicReference<>();

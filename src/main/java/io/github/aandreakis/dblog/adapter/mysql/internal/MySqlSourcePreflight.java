@@ -7,12 +7,8 @@ import io.github.aandreakis.dblog.adapter.api.SourcePreflight;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlDialect;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
@@ -65,17 +61,7 @@ public final class MySqlSourcePreflight implements SourcePreflight {
   }
 
   static Map<String, String> readLogFeatureSettings(Connection connection) throws SQLException {
-    Map<String, String> settings = new HashMap<>();
-    try (Statement statement = connection.createStatement();
-        ResultSet resultSet = statement.executeQuery(MySqlSql.logFeatureSettingsSql())) {
-      while (resultSet.next()) {
-        String name = resultSet.getString(1);
-        if (name != null) {
-          settings.put(name.trim().toLowerCase(Locale.ROOT), resultSet.getString(2));
-        }
-      }
-    }
-    return settings;
+    return JdbcMySqlSourceSchemaInspector.readLogFeatureSettingsFrom(connection);
   }
 
   private static Connection openConnection(RelationalSourceConfig config) {

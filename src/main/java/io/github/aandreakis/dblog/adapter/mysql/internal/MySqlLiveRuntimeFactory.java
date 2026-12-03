@@ -79,6 +79,9 @@ public final class MySqlLiveRuntimeFactory {
             : config.databaseName();
     MySqlServerCapabilities capabilities = schemaInspector.readServerCapabilities(sqlConnection);
     capabilities.requireStreamingPrerequisites();
+    // The same refusal the startup-check preflight gives: transaction compression, partial JSON
+    // and tagged GTIDs put events in the binlog that the log path cannot decode.
+    capabilities.requireSupportedLogFeatures(schemaInspector.readLogFeatureSettings(sqlConnection));
     JdbcMySqlSourceSchemaInspector.validateConfiguredTableDatabaseCasing(
         databaseName, config.capturedTables(), capabilities.lowerCaseTableNames());
     JdbcMySqlSourceSchemaInspector.validateContractSchemaDatabaseCasing(
