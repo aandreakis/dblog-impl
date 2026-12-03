@@ -174,6 +174,48 @@ class JdbcPostgresSourceSchemaInspectorTests {
     assertThat(schema.primaryKeyColumns()).containsExactly("id");
   }
 
+  @Test
+  void rejectsRealPrimaryKeyColumnsButKeepsDoublePrecisionKeysAndNonKeyRealColumns()
+      throws Exception {
+    ResultSet realKeyResultSet = mock(ResultSet.class);
+    when(realKeyResultSet.next()).thenReturn(true, true, false);
+    when(realKeyResultSet.getString("column_name")).thenReturn("score", "name");
+    when(realKeyResultSet.getString("source_type")).thenReturn("real", "text");
+    when(realKeyResultSet.getString("type_name")).thenReturn("float4", "text");
+    when(realKeyResultSet.getString("type_kind")).thenReturn("b", "b");
+    when(realKeyResultSet.getInt("primary_key_ordinal")).thenReturn(1, 0);
+    when(realKeyResultSet.getBoolean("nullable")).thenReturn(false, true);
+
+    JdbcPostgresSourceSchemaInspector inspector = new JdbcPostgresSourceSchemaInspector();
+
+    assertThatThrownBy(
+            () ->
+                inspector.readTableSchema(
+                    connectionReturning(realKeyResultSet),
+                    new TableId("appdb", "public", "scores")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("public.scores")
+        .hasMessageContaining("'score'")
+        .hasMessageContaining("(real)")
+        .hasMessageContaining("primary key")
+        .hasMessageContaining("double precision, numeric or an integer type");
+
+    ResultSet allowedResultSet = mock(ResultSet.class);
+    when(allowedResultSet.next()).thenReturn(true, true, false);
+    when(allowedResultSet.getString("column_name")).thenReturn("ratio", "weight");
+    when(allowedResultSet.getString("source_type")).thenReturn("double precision", "real");
+    when(allowedResultSet.getString("type_name")).thenReturn("float8", "float4");
+    when(allowedResultSet.getString("type_kind")).thenReturn("b", "b");
+    when(allowedResultSet.getInt("primary_key_ordinal")).thenReturn(1, 0);
+    when(allowedResultSet.getBoolean("nullable")).thenReturn(false, true);
+
+    var schema =
+        inspector.readTableSchema(
+            connectionReturning(allowedResultSet), new TableId("appdb", "public", "ratios"));
+    assertThat(schema).isNotNull();
+    assertThat(schema.primaryKeyColumns()).containsExactly("ratio");
+  }
+
   private static Connection connectionReturning(ResultSet resultSet) throws Exception {
     PreparedStatement statement = mock(PreparedStatement.class);
     when(statement.executeQuery()).thenReturn(resultSet);

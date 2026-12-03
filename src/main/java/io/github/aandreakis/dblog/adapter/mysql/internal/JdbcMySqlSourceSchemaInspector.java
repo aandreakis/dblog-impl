@@ -3,6 +3,7 @@ package io.github.aandreakis.dblog.adapter.mysql.internal;
 import io.github.aandreakis.dblog.adapter.mysql.MySqlDialect;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.core.schema.ColumnDefinition;
+import io.github.aandreakis.dblog.core.schema.NeutralColumnType;
 import io.github.aandreakis.dblog.core.schema.TableSchema;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -191,11 +192,15 @@ public final class JdbcMySqlSourceSchemaInspector {
           boolean nullable = "YES".equalsIgnoreCase(resultSet.getString(4));
           int primaryKeyOrdinal = resultSet.getInt(5);
           boolean primaryKey = primaryKeyOrdinal > 0;
+          NeutralColumnType neutralType = MySqlDialect.INSTANCE.neutralType(dataType, columnType);
+          if (primaryKey) {
+            requireSupportedPrimaryKeyType(tableId, columnName, dataType, columnType, neutralType);
+          }
           columns.add(
               new ColumnDefinition(
                   columnName,
                   MySqlDialect.INSTANCE.canonicalSourceType(dataType, columnType),
-                  MySqlDialect.INSTANCE.neutralType(dataType, columnType),
+                  neutralType,
                   primaryKey,
                   primaryKeyOrdinal,
                   nullable));
@@ -205,6 +210,51 @@ public final class JdbcMySqlSourceSchemaInspector {
         }
         return TableSchema.create(tableId, columns, Instant.now());
       }
+    }
+  }
+
+  /**
+   * Fails closed on primary-key column types the keyset chunk walk cannot bound correctly.
+   * {@code FLOAT} keys are bound as their shortest decimal form, which MySQL compares against the
+   * widened stored value, so {@code id > ?} can keep selecting the same row. Signed {@code
+   * TINYINT(1)} (and {@code BOOL}/{@code BOOLEAN}) maps to the neutral BOOLEAN type, which
+   * collapses every non-zero key to {@code true}.
+   */
+  private static void requireSupportedPrimaryKeyType(
+      TableId tableId,
+      String columnName,
+      String dataType,
+      String columnType,
+      NeutralColumnType neutralType) {
+    String normalizedDataType = dataType == null ? "" : normalize(dataType);
+    String declaredType = columnType == null || columnType.isBlank() ? dataType : columnType;
+    if ("float".equals(normalizedDataType)) {
+      throw new IllegalStateException(
+          "MySQL table "
+              + tableId.displayName()
+              + " uses single-precision column '"
+              + columnName
+              + "' ("
+              + declaredType
+              + ") in its primary key. FLOAT keys cannot be bounded exactly by the keyset chunk"
+              + " walk, so tables with FLOAT primary-key columns cannot be captured; change the"
+              + " key column to DOUBLE, DECIMAL or an integer type.");
+    }
+    if (neutralType == NeutralColumnType.BOOLEAN
+        && ("tinyint".equals(normalizedDataType)
+            || "bool".equals(normalizedDataType)
+            || "boolean".equals(normalizedDataType))) {
+      throw new IllegalStateException(
+          "MySQL table "
+              + tableId.displayName()
+              + " uses column '"
+              + columnName
+              + "' ("
+              + declaredType
+              + ") in its primary key. Signed TINYINT(1) and BOOL/BOOLEAN columns are read as"
+              + " BOOLEAN, which maps every non-zero key to true, so tables with such primary-key"
+              + " columns cannot be captured; change the key column to TINYINT, TINYINT UNSIGNED"
+              + " or another integer type.");
     }
   }
 

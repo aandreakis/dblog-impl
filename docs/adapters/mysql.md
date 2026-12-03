@@ -236,6 +236,17 @@ wraps such a value into a time of day (`25:00:00` arrives as `01:00:00`), so
 the sink receives a wrong value. Keep duration-style `TIME` columns outside the
 `00:00:00..23:59:59` range out of the replicated surface.
 
+### Unsupported primary-key types
+
+Schema inspection fails closed on a captured table whose primary key contains a
+`FLOAT` column (including `FLOAT UNSIGNED`, `FLOAT(M,D)` and `FLOAT(p)` with
+`p <= 24`) or a signed `TINYINT(1)` column (`BOOL` / `BOOLEAN` is the same
+type). The keyset chunk walk cannot bound single-precision keys exactly, and
+`TINYINT(1)` reads as a boolean, so distinct keys would collapse. Use `DOUBLE`,
+`DECIMAL`, `TINYINT UNSIGNED` or a wider integer type for such keys. A non-key
+`TINYINT(1)` column is captured as a boolean: any value other than `0` or `1`
+reads as `true`.
+
 ### Text encoding assumption
 
 The binlog deserializer reads character columns as raw bytes

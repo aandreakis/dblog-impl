@@ -266,8 +266,9 @@ dblog.runtime.max-consecutive-window-timeouts=5
   idle time waiting for the next committed source transaction inside an open
   window. Each received transaction resets this idle timer so multi-transaction
   bursts ahead of `HIGH` continue making progress.
-- `dblog.runtime.max-window-duration` (default `5m`, must be `>=
-  dblog.runtime.transaction-wait-timeout`) bounds total source log-wait time
+- `dblog.runtime.max-window-duration` (default `5m`, or the
+  `transaction-wait-timeout` when that is longer; an explicit value must be
+  `>= dblog.runtime.transaction-wait-timeout`) bounds total source log-wait time
   after `openWindow` returns while waiting for `HIGH`, even if continuous
   unrelated table traffic or heartbeats arrive on every poll. SQL chunk-read
   duration inside `openWindow` is governed separately by the JDBC

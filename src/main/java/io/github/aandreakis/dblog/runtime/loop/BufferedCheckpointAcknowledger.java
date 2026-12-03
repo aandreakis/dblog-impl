@@ -3,6 +3,7 @@ package io.github.aandreakis.dblog.runtime.loop;
 import io.github.aandreakis.dblog.adapter.api.SourceTransaction;
 import io.github.aandreakis.dblog.core.checkpoint.CheckpointFlushPolicy;
 import io.github.aandreakis.dblog.core.model.SourcePosition;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.LongSupplier;
@@ -24,7 +25,18 @@ public final class BufferedCheckpointAcknowledger<TX extends SourceTransaction<?
   BufferedCheckpointAcknowledger(CheckpointFlushPolicy policy, LongSupplier nanoClock) {
     this.policy = Objects.requireNonNull(policy, "policy");
     this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
-    this.maxBufferedNanos = policy.maxBufferedTime().toNanos();
+    this.maxBufferedNanos = saturatingNanos(policy.maxBufferedTime());
+  }
+
+  // Validation accepts any positive max-interval; durations of about 292 years or more do not fit
+  // in a long of nanoseconds, so saturate instead of failing startup. A saturated threshold means
+  // the time trigger never fires, which is what such an interval asks for.
+  private static long saturatingNanos(Duration duration) {
+    try {
+      return duration.toNanos();
+    } catch (ArithmeticException overflow) {
+      return Long.MAX_VALUE;
+    }
   }
 
   public Optional<TX> recordPersisted(TX transaction) {

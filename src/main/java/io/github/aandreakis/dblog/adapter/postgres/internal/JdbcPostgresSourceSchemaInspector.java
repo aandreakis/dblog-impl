@@ -64,12 +64,26 @@ public final class JdbcPostgresSourceSchemaInspector {
             }
             continue;
           }
+          String typeName = resultSet.getString("type_name");
+          String sourceType = resultSet.getString("source_type");
+          if (primaryKeyOrdinal > 0 && "float4".equals(typeName)) {
+            throw new IllegalStateException(
+                "PostgreSQL table "
+                    + tableId.displayName()
+                    + " uses single-precision column '"
+                    + columnName
+                    + "' ("
+                    + sourceType
+                    + ") in its primary key. real/float4 keys cannot be bounded exactly by the"
+                    + " keyset chunk walk, so tables with real primary-key columns cannot be"
+                    + " captured; change the key column to double precision, numeric or an"
+                    + " integer type.");
+          }
           columns.add(
               new ColumnDefinition(
                   columnName,
-                  resultSet.getString("source_type"),
-                  PostgresDialect.INSTANCE.neutralType(
-                      resultSet.getString("type_name"), resultSet.getString("type_kind")),
+                  sourceType,
+                  PostgresDialect.INSTANCE.neutralType(typeName, resultSet.getString("type_kind")),
                   primaryKeyOrdinal > 0,
                   primaryKeyOrdinal,
                   resultSet.getBoolean("nullable")));

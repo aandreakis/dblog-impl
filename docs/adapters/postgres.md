@@ -203,6 +203,15 @@ columns are supported as ordinary selected values but not as primary keys on
 captured tables. Schema inspection and live startup fail closed before a
 replication stream is opened when a captured primary key contains `TIMETZ`.
 
+### Unsupported primary-key types
+
+Besides `TIMETZ`, schema inspection fails closed on a captured table whose
+primary key contains a `real` (`float4`) column: the keyset chunk walk binds the
+bound as a decimal, which PostgreSQL compares against the widened stored value,
+so a chunk can fail to advance past a key. Use `double precision`, `numeric` or
+an integer type for such keys. Primary keys with generated columns are rejected
+as well, because logical replication does not publish them.
+
 ### `time(n)` precision
 
 PostgreSQL `time(n)` values keep full **microsecond** precision on both capture

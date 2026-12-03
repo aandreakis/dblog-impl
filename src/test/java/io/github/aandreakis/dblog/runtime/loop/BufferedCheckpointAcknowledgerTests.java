@@ -49,6 +49,21 @@ class BufferedCheckpointAcknowledgerTests {
   }
 
   @Test
+  void saturatesMaxBufferedTimeBeyondLongNanosecondsInsteadOfOverflowing() {
+    MonotonicNanoClock clock = new MonotonicNanoClock();
+    BufferedCheckpointAcknowledger<TestTransaction> acknowledger =
+        new BufferedCheckpointAcknowledger<>(
+            new CheckpointFlushPolicy(3, Duration.ofDays(106_752)), clock);
+
+    TestTransaction tx = transaction("1", 1, 1);
+    assertThat(acknowledger.recordPersisted(tx)).isEmpty();
+    clock.advance(Duration.ofDays(365L * 200));
+    assertThat(acknowledger.flushIfDue()).isEmpty();
+    TestTransaction second = transaction("2", 2, 2);
+    assertThat(acknowledger.recordPersisted(second)).contains(second);
+  }
+
+  @Test
   void markCheckpointAdvancedClearsOlderPendingCheckpoint() {
     MonotonicNanoClock clock = new MonotonicNanoClock();
     BufferedCheckpointAcknowledger<TestTransaction> acknowledger =

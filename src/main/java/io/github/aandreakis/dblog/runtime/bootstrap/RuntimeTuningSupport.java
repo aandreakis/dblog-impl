@@ -144,7 +144,9 @@ public final class RuntimeTuningSupport {
     Duration waitTimeout = transactionWaitTimeout(environment);
     Duration maxWindowDuration =
         environment.getProperty(
-            "dblog.runtime.max-window-duration", Duration.class, DEFAULT_MAX_WINDOW_DURATION);
+            "dblog.runtime.max-window-duration",
+            Duration.class,
+            defaultMaxWindowDurationFor(waitTimeout));
     if (maxWindowDuration == null
         || maxWindowDuration.isZero()
         || maxWindowDuration.isNegative()) {
@@ -177,9 +179,6 @@ public final class RuntimeTuningSupport {
   }
 
   static Duration defaultMaxWindowDurationFor(Duration transactionWaitTimeout) {
-    Objects.requireNonNull(transactionWaitTimeout, "transactionWaitTimeout");
-    return DEFAULT_MAX_WINDOW_DURATION.compareTo(transactionWaitTimeout) >= 0
-        ? DEFAULT_MAX_WINDOW_DURATION
-        : transactionWaitTimeout;
+    return DbLogProperties.Runtime.defaultMaxWindowDurationFor(transactionWaitTimeout);
   }
 }

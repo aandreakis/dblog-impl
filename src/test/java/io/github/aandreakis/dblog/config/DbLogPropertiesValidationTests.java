@@ -2,6 +2,7 @@ package io.github.aandreakis.dblog.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.Duration;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -337,6 +338,51 @@ class DbLogPropertiesValidationTests {
             "dblog.source.postgres.jdbc-url=jdbc:postgresql://localhost:5432/app",
             "dblog.source.postgres.username=dblog")
         .run(context -> assertThat(context).hasNotFailed());
+  }
+
+  @Test
+  void derivesUnsetMaxWindowDurationFromALongerTransactionWaitTimeout() {
+    // Raising only the wait timeout above the 5m default must not be refused: the unset
+    // max-window-duration follows the wait timeout, as on the programmatic runtime paths.
+    contextRunner
+        .withPropertyValues(
+            "dblog.boot-mode=runtime",
+            "dblog.runtime.state-path=/tmp/runtime-state",
+            "dblog.runtime.transaction-wait-timeout=10m",
+            "dblog.sink.noop.enabled=true",
+            "dblog.source.adapter=postgres",
+            "dblog.source.id=source-1",
+            "dblog.source.tables[0]=public.widgets",
+            "dblog.source.postgres.jdbc-url=jdbc:postgresql://localhost:5432/app",
+            "dblog.source.postgres.username=dblog")
+        .run(
+            context -> {
+              assertThat(context).hasNotFailed();
+              assertThat(context.getBean(DbLogProperties.class).getRuntime().getMaxWindowDuration())
+                  .isEqualTo(Duration.ofMinutes(10));
+            });
+
+    // An explicit max-window-duration below the wait timeout is still rejected, even at the 5m
+    // default value.
+    contextRunner
+        .withPropertyValues(
+            "dblog.boot-mode=runtime",
+            "dblog.runtime.state-path=/tmp/runtime-state",
+            "dblog.runtime.transaction-wait-timeout=10m",
+            "dblog.runtime.max-window-duration=5m",
+            "dblog.sink.noop.enabled=true",
+            "dblog.source.adapter=postgres",
+            "dblog.source.id=source-1",
+            "dblog.source.tables[0]=public.widgets",
+            "dblog.source.postgres.jdbc-url=jdbc:postgresql://localhost:5432/app",
+            "dblog.source.postgres.username=dblog")
+        .run(
+            context -> {
+              assertThat(context).hasFailed();
+              assertThat(context.getStartupFailure())
+                  .hasStackTraceContaining(
+                      "dblog.runtime.max-window-duration must be >= dblog.runtime.transaction-wait-timeout");
+            });
   }
 
   @Test

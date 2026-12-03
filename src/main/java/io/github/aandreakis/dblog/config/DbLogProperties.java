@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.validation.annotation.Validated;
 
@@ -240,8 +241,12 @@ public class DbLogProperties {
     private boolean retainTransactionHistory = false;
     @NotNull
     private Duration transactionWaitTimeout = DEFAULT_TRANSACTION_WAIT_TIMEOUT;
-    @NotNull
-    private Duration maxWindowDuration = DEFAULT_MAX_WINDOW_DURATION;
+    /**
+     * Explicit {@code dblog.runtime.max-window-duration}, or {@code null} when unset. When unset,
+     * {@link #getMaxWindowDuration()} derives it from the transaction wait timeout, matching the
+     * programmatic runtime paths.
+     */
+    private Duration maxWindowDuration;
     @Min(0)
     private int maxConsecutiveWindowTimeouts = DEFAULT_MAX_CONSECUTIVE_WINDOW_TIMEOUTS;
 
@@ -269,8 +274,33 @@ public class DbLogProperties {
       this.transactionWaitTimeout = transactionWaitTimeout;
     }
 
+    /**
+     * Returns the explicitly configured max window duration, or, when it is unset, {@link
+     * #defaultMaxWindowDurationFor(Duration) the default derived from the transaction wait
+     * timeout}. An explicit value below the wait timeout is returned as is, so validation still
+     * rejects it.
+     */
     public Duration getMaxWindowDuration() {
-      return maxWindowDuration;
+      if (maxWindowDuration != null) {
+        return maxWindowDuration;
+      }
+      if (transactionWaitTimeout == null
+          || transactionWaitTimeout.isZero()
+          || transactionWaitTimeout.isNegative()) {
+        return DEFAULT_MAX_WINDOW_DURATION;
+      }
+      return defaultMaxWindowDurationFor(transactionWaitTimeout);
+    }
+
+    /**
+     * Default max window duration for a transaction wait timeout: {@link
+     * #DEFAULT_MAX_WINDOW_DURATION}, raised to the wait timeout when the wait timeout is longer.
+     */
+    public static Duration defaultMaxWindowDurationFor(Duration transactionWaitTimeout) {
+      Objects.requireNonNull(transactionWaitTimeout, "transactionWaitTimeout");
+      return DEFAULT_MAX_WINDOW_DURATION.compareTo(transactionWaitTimeout) >= 0
+          ? DEFAULT_MAX_WINDOW_DURATION
+          : transactionWaitTimeout;
     }
 
     public void setMaxWindowDuration(Duration maxWindowDuration) {

@@ -158,6 +158,104 @@ class JdbcMySqlSourceSchemaInspectorTests {
         .hasMessageContaining("lower_case_table_names=0");
   }
 
+  @Test
+  void rejectsSinglePrecisionFloatPrimaryKeyColumns() throws Exception {
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+    for (String columnType : new String[] {"float", "float unsigned", "float(7,3)"}) {
+      ResultSet resultSet =
+          sequentialResultSet(
+              new Object[][] {
+                {"tenant", "bigint", "bigint(20)", "NO", 1},
+                {"score", "float", columnType, "NO", 2},
+                {"name", "varchar", "varchar(255)", "YES", 0}
+              });
+
+      assertThatThrownBy(
+              () ->
+                  inspector.readTableSchema(
+                      connectionReturning(resultSet),
+                      new TableId("mysql-source", "appdb", "scores")))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("appdb.scores")
+          .hasMessageContaining("'score'")
+          .hasMessageContaining(columnType)
+          .hasMessageContaining("primary key")
+          .hasMessageContaining("DOUBLE, DECIMAL or an integer type");
+    }
+  }
+
+  @Test
+  void rejectsTinyIntOneAndBooleanPrimaryKeyColumnsThatMapToBoolean() throws Exception {
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+    // BOOL/BOOLEAN are reported by information_schema as tinyint / tinyint(1).
+    for (String[] type : new String[][] {{"tinyint", "tinyint(1)"}, {"boolean", "boolean"}}) {
+      ResultSet resultSet =
+          sequentialResultSet(
+              new Object[][] {
+                {"flag_id", type[0], type[1], "NO", 1},
+                {"name", "varchar", "varchar(255)", "YES", 0}
+              });
+
+      assertThatThrownBy(
+              () ->
+                  inspector.readTableSchema(
+                      connectionReturning(resultSet),
+                      new TableId("mysql-source", "appdb", "flags")))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("appdb.flags")
+          .hasMessageContaining("'flag_id'")
+          .hasMessageContaining(type[1])
+          .hasMessageContaining("BOOLEAN")
+          .hasMessageContaining("TINYINT UNSIGNED");
+    }
+  }
+
+  @Test
+  void keepsDoubleKeysWiderTinyIntKeysAndNonKeyTinyIntOneAndFloatColumns() throws Exception {
+    ResultSet resultSet =
+        sequentialResultSet(
+            new Object[][] {
+              {"ratio", "double", "double", "NO", 1},
+              {"small_id", "tinyint", "tinyint(4)", "NO", 2},
+              {"unsigned_flag_id", "tinyint", "tinyint(1) unsigned", "NO", 3},
+              {"active", "tinyint", "tinyint(1)", "YES", 0},
+              {"weight", "float", "float", "YES", 0}
+            });
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+
+    var schema =
+        inspector.readTableSchema(
+            connectionReturning(resultSet), new TableId("mysql-source", "appdb", "mixed"));
+
+    assertThat(schema).isNotNull();
+    assertThat(schema.primaryKeyColumns())
+        .containsExactly("ratio", "small_id", "unsigned_flag_id");
+    assertThat(schema.columns().get(3).neutralType())
+        .isEqualTo(io.github.aandreakis.dblog.core.schema.NeutralColumnType.BOOLEAN);
+  }
+
+  @Test
+  void capturedSchemaInspectionRejectsUnsupportedPrimaryKeyTypes() throws Exception {
+    ResultSet resultSet =
+        sequentialResultSet(
+            new Object[][] {
+              {"id", "float", "float", "NO", 1},
+              {"name", "varchar", "varchar(255)", "YES", 0}
+            });
+    JdbcMySqlSourceSchemaInspector inspector = new JdbcMySqlSourceSchemaInspector();
+
+    assertThatThrownBy(
+            () ->
+                inspector.inspectCapturedSchemas(
+                    connectionReturning(resultSet),
+                    "mysql-source",
+                    "appdb",
+                    List.of("appdb.readings")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("appdb.readings")
+        .hasMessageContaining("'id'");
+  }
+
   private static Connection connectionReturning(ResultSet resultSet) throws Exception {
     PreparedStatement statement = mock(PreparedStatement.class);
     when(statement.executeQuery()).thenReturn(resultSet);
