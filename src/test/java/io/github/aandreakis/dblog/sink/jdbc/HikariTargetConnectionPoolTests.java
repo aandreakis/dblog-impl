@@ -84,7 +84,9 @@ class HikariTargetConnectionPoolTests {
         .containsEntry("cachePrepStmts", "true")
         .containsEntry("useServerPrepStmts", "true")
         .containsEntry("rewriteBatchedStatements", "true")
-        .containsEntry("elideSetAutoCommits", "true");
+        .containsEntry("elideSetAutoCommits", "true")
+        .containsEntry("connectionTimeZone", "UTC")
+        .containsEntry("forceConnectionTimeZoneToSession", "true");
 
     assertThat(
             HikariTargetConnectionPool.driverTuningProperties(

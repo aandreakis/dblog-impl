@@ -22,6 +22,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
+import java.util.Calendar;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.TimeZone;
@@ -164,39 +165,54 @@ class CrossVendorDatatypeTargetApplyIT {
       try (Connection connection =
               DriverManager.getConnection(
                   mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
-          Statement statement = connection.createStatement();
-          ResultSet resultSet =
-              statement.executeQuery(
-                  "SELECT id, uuid_value, xml_value, json_value, timestamp_value, time_value, binary_value "
-                      + "FROM appdb.typed_values ORDER BY id")) {
-        assertThat(resultSet.next()).isTrue();
-        assertThat(resultSet.getLong("id")).isEqualTo(1L);
-        assertThat(resultSet.getString("uuid_value"))
-            .isEqualTo("11111111-1111-1111-1111-111111111111");
-        assertThat(resultSet.getString("xml_value")).isEqualTo("<root value=\"123\"/>");
-        assertThat(normalizeJson(resultSet.getString("json_value")))
-            .isEqualTo(normalizeJson("{\"tag\":\"mid\",\"value\":123}"));
-        assertThat(resultSet.getTimestamp("timestamp_value").toInstant())
-            .isEqualTo(Instant.parse("2026-03-29T12:34:56Z"));
-        assertThat(resultSet.getObject("time_value", LocalTime.class))
-            .isEqualTo(POSTGRES_TIMETZ_INSERT);
-        assertThat(resultSet.getBytes("binary_value")).containsExactly(0x12, 0x34);
+          Statement statement = connection.createStatement()) {
+        statement.execute("SET SESSION time_zone = '+00:00'");
+        try (ResultSet resultSet =
+            statement.executeQuery(
+                "SELECT id, uuid_value, xml_value, json_value, timestamp_value, "
+                    + "UNIX_TIMESTAMP(timestamp_value) AS timestamp_epoch, time_value, binary_value "
+                    + "FROM appdb.typed_values ORDER BY id")) {
+          assertThat(resultSet.next()).isTrue();
+          assertThat(resultSet.getLong("id")).isEqualTo(1L);
+          assertThat(resultSet.getString("uuid_value"))
+              .isEqualTo("11111111-1111-1111-1111-111111111111");
+          assertThat(resultSet.getString("xml_value")).isEqualTo("<root value=\"123\"/>");
+          assertThat(normalizeJson(resultSet.getString("json_value")))
+              .isEqualTo(normalizeJson("{\"tag\":\"mid\",\"value\":123}"));
+          assertThat(
+                  resultSet
+                      .getTimestamp(
+                          "timestamp_value", Calendar.getInstance(TimeZone.getTimeZone("UTC")))
+                      .toInstant())
+              .isEqualTo(Instant.parse("2026-03-29T12:34:56Z"));
+          assertThat(resultSet.getLong("timestamp_epoch"))
+              .isEqualTo(Instant.parse("2026-03-29T12:34:56Z").getEpochSecond());
+          assertThat(resultSet.getObject("time_value", LocalTime.class))
+              .isEqualTo(POSTGRES_TIMETZ_INSERT);
+          assertThat(resultSet.getBytes("binary_value")).containsExactly(0x12, 0x34);
 
-        assertThat(resultSet.next()).isTrue();
-        assertThat(resultSet.getLong("id")).isEqualTo(2L);
-        assertThat(resultSet.getString("uuid_value"))
-            .isEqualTo("22222222-2222-2222-2222-222222222222");
-        assertThat(resultSet.getString("xml_value"))
-            .isEqualTo("<root value=\"222\" tag=\"updated\"/>");
-        assertThat(normalizeJson(resultSet.getString("json_value")))
-            .isEqualTo(normalizeJson("{\"tag\":\"updated\",\"value\":222}"));
-        assertThat(resultSet.getTimestamp("timestamp_value").toInstant())
-            .isEqualTo(Instant.parse("2026-09-09T09:08:07Z"));
-        assertThat(resultSet.getObject("time_value", LocalTime.class))
-            .isEqualTo(POSTGRES_TIMETZ_UPDATE);
-        assertThat(resultSet.getBytes("binary_value")).containsExactly((byte) 0xAA, 0x01);
+          assertThat(resultSet.next()).isTrue();
+          assertThat(resultSet.getLong("id")).isEqualTo(2L);
+          assertThat(resultSet.getString("uuid_value"))
+              .isEqualTo("22222222-2222-2222-2222-222222222222");
+          assertThat(resultSet.getString("xml_value"))
+              .isEqualTo("<root value=\"222\" tag=\"updated\"/>");
+          assertThat(normalizeJson(resultSet.getString("json_value")))
+              .isEqualTo(normalizeJson("{\"tag\":\"updated\",\"value\":222}"));
+          assertThat(
+                  resultSet
+                      .getTimestamp(
+                          "timestamp_value", Calendar.getInstance(TimeZone.getTimeZone("UTC")))
+                      .toInstant())
+              .isEqualTo(Instant.parse("2026-09-09T09:08:07Z"));
+          assertThat(resultSet.getLong("timestamp_epoch"))
+              .isEqualTo(Instant.parse("2026-09-09T09:08:07Z").getEpochSecond());
+          assertThat(resultSet.getObject("time_value", LocalTime.class))
+              .isEqualTo(POSTGRES_TIMETZ_UPDATE);
+          assertThat(resultSet.getBytes("binary_value")).containsExactly((byte) 0xAA, 0x01);
 
-        assertThat(resultSet.next()).isFalse();
+          assertThat(resultSet.next()).isFalse();
+        }
       }
     }
   }
@@ -405,6 +421,7 @@ class CrossVendorDatatypeTargetApplyIT {
           statement.execute(
               "CREATE TABLE public.temporal_roundtrip ("
                   + "id BIGINT PRIMARY KEY, "
+                  + "calendar_date DATE NOT NULL, "
                   + "wall_clock TIMESTAMP(6) WITHOUT TIME ZONE NOT NULL, "
                   + "event_instant TIMESTAMPTZ(6) NOT NULL)");
         }
@@ -426,8 +443,10 @@ class CrossVendorDatatypeTargetApplyIT {
             Statement statement = connection.createStatement();
             ResultSet resultSet =
                 statement.executeQuery(
-                    "SELECT wall_clock, event_instant FROM public.temporal_roundtrip WHERE id = 1")) {
+                    "SELECT calendar_date, wall_clock, event_instant FROM public.temporal_roundtrip WHERE id = 1")) {
           assertThat(resultSet.next()).isTrue();
+          assertThat(resultSet.getObject("calendar_date", LocalDate.class))
+              .isEqualTo(dstGapWallClock.toLocalDate());
           assertThat(resultSet.getObject("wall_clock", LocalDateTime.class))
               .isEqualTo(dstGapWallClock);
           assertThat(resultSet.getObject("event_instant", OffsetDateTime.class).toInstant())
@@ -445,6 +464,7 @@ class CrossVendorDatatypeTargetApplyIT {
           statement.execute(
               "CREATE TABLE appdb.temporal_roundtrip ("
                   + "id BIGINT PRIMARY KEY, "
+                  + "calendar_date DATE NOT NULL, "
                   + "wall_clock DATETIME(6) NOT NULL, "
                   + "event_instant TIMESTAMP(6) NOT NULL)");
         }
@@ -464,15 +484,27 @@ class CrossVendorDatatypeTargetApplyIT {
         try (Connection connection =
                 DriverManager.getConnection(
                     mysql.getJdbcUrl(), mysql.getUsername(), mysql.getPassword());
-            Statement statement = connection.createStatement();
-            ResultSet resultSet =
-                statement.executeQuery(
-                    "SELECT wall_clock, event_instant FROM appdb.temporal_roundtrip WHERE id = 1")) {
-          assertThat(resultSet.next()).isTrue();
-          assertThat(resultSet.getObject("wall_clock", LocalDateTime.class))
-              .isEqualTo(dstGapWallClock);
-          assertThat(resultSet.getTimestamp("event_instant").toInstant()).isEqualTo(summerInstant);
-          assertThat(resultSet.next()).isFalse();
+            Statement statement = connection.createStatement()) {
+          statement.execute("SET SESSION time_zone = '+00:00'");
+          try (ResultSet resultSet =
+              statement.executeQuery(
+                  "SELECT CAST(calendar_date AS CHAR) AS calendar_date_text, wall_clock, "
+                      + "event_instant, FLOOR(UNIX_TIMESTAMP(event_instant)) AS event_epoch "
+                      + "FROM appdb.temporal_roundtrip WHERE id = 1")) {
+            assertThat(resultSet.next()).isTrue();
+            assertThat(resultSet.getString("calendar_date_text"))
+                .isEqualTo(dstGapWallClock.toLocalDate().toString());
+            assertThat(resultSet.getObject("wall_clock", LocalDateTime.class))
+                .isEqualTo(dstGapWallClock);
+            assertThat(
+                    resultSet
+                        .getTimestamp(
+                            "event_instant", Calendar.getInstance(TimeZone.getTimeZone("UTC")))
+                        .toInstant())
+                .isEqualTo(summerInstant);
+            assertThat(resultSet.getLong("event_epoch")).isEqualTo(summerInstant.getEpochSecond());
+            assertThat(resultSet.next()).isFalse();
+          }
         }
       }
     } finally {
@@ -542,6 +574,7 @@ class CrossVendorDatatypeTargetApplyIT {
     primaryKey.put("id", id);
     LinkedHashMap<String, Object> afterRow = new LinkedHashMap<>();
     afterRow.put("id", id);
+    afterRow.put("calendar_date", wallClock.toLocalDate());
     afterRow.put("wall_clock", wallClock);
     afterRow.put("event_instant", eventInstant);
     return ChangeEventTestFixtures.fromRowMaps(

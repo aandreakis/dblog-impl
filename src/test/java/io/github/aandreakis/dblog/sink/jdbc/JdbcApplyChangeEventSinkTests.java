@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -21,7 +22,6 @@ import io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Connection;
-import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -455,7 +455,7 @@ class JdbcApplyChangeEventSinkTests {
                   null)));
     }
 
-    verify(statement).setDate(2, Date.valueOf(dateValue));
+    verify(statement).setObject(2, dateValue);
     verify(statement).setObject(3, timeValue);
     verify(statement).setObject(4, timestampValue);
     } finally {
@@ -705,7 +705,11 @@ class JdbcApplyChangeEventSinkTests {
     verify(statement).setBigDecimal(eq(2), any(BigDecimal.class));
     verify(statement).setBytes(3, payload);
     verify(statement).setDouble(4, 1.25d);
-    verify(statement).setTimestamp(5, Timestamp.from(happenedAt));
+    verify(statement)
+        .setTimestamp(
+            eq(5),
+            eq(Timestamp.from(happenedAt)),
+            argThat(cal -> cal != null && "UTC".equals(cal.getTimeZone().getID())));
   }
 
   @Test

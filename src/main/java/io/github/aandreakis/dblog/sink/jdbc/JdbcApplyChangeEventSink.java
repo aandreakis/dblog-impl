@@ -15,7 +15,6 @@ import io.github.aandreakis.dblog.sink.api.SinkSchemaValidator;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Connection;
-import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
@@ -27,6 +26,7 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,6 +71,7 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
    * within one batch) but operators should see it once so they understand the semantic.
    */
   private static final AtomicBoolean BATCH_PK_DEDUP_WARNED = new AtomicBoolean(false);
+  private static final TimeZone UTC_TIMEZONE = TimeZone.getTimeZone("UTC");
 
   private final JdbcApplyTargetDialect dialect;
   private final String driverClassName;
@@ -720,12 +722,17 @@ public final class JdbcApplyChangeEventSink implements ChangeEventSink, SinkSche
       if (dialect == JdbcApplyTargetDialect.POSTGRES) {
         statement.setObject(parameterIndex, OffsetDateTime.ofInstant(instant, ZoneOffset.UTC));
       } else {
-        statement.setTimestamp(parameterIndex, Timestamp.from(instant));
+        // Bind UTC explicitly alongside MySQL's UTC target session so non-UTC JVM default zones
+        // never shift stored TIMESTAMP instants.
+        statement.setTimestamp(
+            parameterIndex, Timestamp.from(instant), Calendar.getInstance(UTC_TIMEZONE));
       }
       return;
     }
     if (coercedValue instanceof LocalDate localDate) {
-      statement.setDate(parameterIndex, Date.valueOf(localDate));
+      // Bind LocalDate directly via JDBC 4.2 rather than java.sql.Date so JVM default timezone vs
+      // UTC connectionTimeZone conversions can never shift the calendar day.
+      statement.setObject(parameterIndex, localDate);
       return;
     }
     if (coercedValue instanceof LocalTime localTime) {

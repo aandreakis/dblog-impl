@@ -52,6 +52,9 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
         Math.max(1_000L, Math.min(requiredConnectionTimeout.toMillis(), 5_000L)));
     config.setInitializationFailTimeout(1L);
     config.setRegisterMbeans(false);
+    if (isMySqlTarget(requiredDriverClassName, requiredJdbcUrl)) {
+      config.setConnectionInitSql("SET SESSION time_zone = '+00:00'");
+    }
     driverTuningProperties(requiredDriverClassName, requiredJdbcUrl)
         .forEach(config::addDataSourceProperty);
     this.dataSource = new HikariDataSource(config);
@@ -91,7 +94,7 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
     String normalizedDriver = requireNonBlank(driverClassName, "driverClassName").toLowerCase(Locale.ROOT);
     String normalizedJdbcUrl = requireNonBlank(jdbcUrl, "jdbcUrl").toLowerCase(Locale.ROOT);
     LinkedHashMap<String, String> properties = new LinkedHashMap<>();
-    if (normalizedDriver.contains("mysql") || normalizedJdbcUrl.startsWith("jdbc:mysql:")) {
+    if (isMySqlTarget(normalizedDriver, normalizedJdbcUrl)) {
       properties.put("cachePrepStmts", "true");
       properties.put("prepStmtCacheSize", "256");
       properties.put("prepStmtCacheSqlLimit", "4096");
@@ -101,6 +104,8 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
       properties.put("useLocalSessionState", "true");
       properties.put("elideSetAutoCommits", "true");
       properties.put("maintainTimeStats", "false");
+      properties.put("connectionTimeZone", "UTC");
+      properties.put("forceConnectionTimeZoneToSession", "true");
       return Map.copyOf(properties);
     }
     if (normalizedDriver.contains("postgresql")
@@ -112,5 +117,11 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
       return Map.copyOf(properties);
     }
     return Map.of();
+  }
+
+  private static boolean isMySqlTarget(String driverClassName, String jdbcUrl) {
+    String normalizedDriver = driverClassName.toLowerCase(Locale.ROOT);
+    String normalizedJdbcUrl = jdbcUrl.toLowerCase(Locale.ROOT);
+    return normalizedDriver.contains("mysql") || normalizedJdbcUrl.startsWith("jdbc:mysql:");
   }
 }
