@@ -2296,6 +2296,39 @@ class MySqlBinlogSessionTests {
   }
 
   @Test
+  void ignoresReleaseSavepointInsideTransactionWithoutSplittingTheBufferedEvents()
+      throws Exception {
+    StubStream stream =
+        new StubStream(
+            List.of(
+                new MySqlBinlogMessage.Gtid("uuid:release-savepoint", pos(100L), TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "BEGIN", pos(101L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(102L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(1L, "one")), pos(103L), TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "SAVEPOINT s1", pos(104L), TX_TIME),
+                new MySqlBinlogMessage.Query(
+                    "appdb", "RELEASE SAVEPOINT `s1`", pos(105L), TX_TIME),
+                new MySqlBinlogMessage.Query("appdb", "release savepoint s2", pos(106L), TX_TIME),
+                new MySqlBinlogMessage.TableMap(7L, "appdb", "widgets", pos(107L), TX_TIME),
+                new MySqlBinlogMessage.WriteRows(
+                    7L, List.<Object[]>of(row(2L, "two")), pos(108L), TX_TIME),
+                new MySqlBinlogMessage.Commit("xid-release-savepoint", pos(109L), TX_TIME)));
+    MySqlBinlogSession session =
+        new MySqlBinlogSession(
+            "test-run", "internal-stream", "mysql-source", List.of(widgetSchema()), stream);
+
+    MySqlBinlogTransaction transaction = session.readPendingTransaction().orElseThrow();
+
+    assertThat(transaction.transactionId()).isEqualTo("uuid:release-savepoint");
+    assertThat(transaction.checkpointPosition()).isEqualTo(pos(109L));
+    assertThat(transaction.events())
+        .extracting(event -> event.afterRow().get("name"))
+        .containsExactly("one", "two");
+    assertThat(session.readPendingTransaction()).isEmpty();
+  }
+
+  @Test
   void failsClosedOnRollbackToSavepointWhateverTheDefaultDatabase() {
     List<String> databases = java.util.Arrays.asList("appdb", "other_db", null);
     for (String database : databases) {

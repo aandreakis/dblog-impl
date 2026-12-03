@@ -137,6 +137,59 @@ class MySqlLiveRuntimeFactoryTests {
   }
 
   @Test
+  void refusesToOpenWhenTheLoadedStartPositionContainsATaggedGtid() throws Exception {
+    JdbcMySqlSourceSchemaInspector schemaInspector = mock(JdbcMySqlSourceSchemaInspector.class);
+    when(schemaInspector.readServerCapabilities(org.mockito.ArgumentMatchers.any()))
+        .thenReturn(new MySqlServerCapabilities(true, "ROW", "FULL", true, 0, "FULL"));
+    MySqlLiveRuntimeFactory factory =
+        new MySqlLiveRuntimeFactory(
+            schemaInspector,
+            request -> {
+              throw new AssertionError("the binlog stream must not be opened");
+            });
+
+    for (boolean asCheckpoint : new boolean[] {true, false}) {
+      try (H2RuntimeStateStore stateStore =
+          new H2RuntimeStateStore(
+              tempDir.resolve("mysql-live-runtime-factory-tagged-gtid-" + asCheckpoint))) {
+        MySqlSourceCheckpointStore checkpointStore = new MySqlSourceCheckpointStore(stateStore);
+        io.github.aandreakis.dblog.adapter.mysql.MySqlSourcePosition position =
+            new io.github.aandreakis.dblog.adapter.mysql.MySqlSourcePosition(
+                "mysql-bin.000001", 120L, "24bc785e-9d1b-11ee-b9d1-0242ac120002:1-10:rev:1-2");
+        if (asCheckpoint) {
+          checkpointStore.save("sourceA", position);
+        } else {
+          checkpointStore.saveBootstrapResumePosition("sourceA", position);
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () ->
+                    factory.open(
+                        new io.github.aandreakis.dblog.adapter.api.RelationalSourceConfig(
+                            "sourceA",
+                            "jdbc:mysql://127.0.0.1:3307/appdb",
+                            "dblog",
+                            "secret",
+                            "appdb",
+                            List.of("appdb.customers"),
+                            java.util.Map.of(),
+                            false),
+                        mock(Connection.class),
+                        List.of(),
+                        new JdbcMySqlChunkReader(),
+                        new JdbcMySqlWatermarkTableHelper(),
+                        new JdbcMySqlHeartbeatTableHelper(),
+                        checkpointStore,
+                        NoopTap.INSTANCE))
+            .isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("stored resume position for source sourceA")
+            .hasMessageContaining("tagged GTID")
+            .hasMessageContaining("Reset the source's stored state and run a fresh dump");
+        assertThat(stateStore.schemas().loadFullDumpRequiredSignals()).isEmpty();
+      }
+    }
+  }
+
+  @Test
   void seedsStartPositionFromCurrentBinaryLogStatusWhenNoCheckpointOrBootstrapResumeExists()
       throws Exception {
     AtomicReference<MySqlBinlogStreamRequest> capturedRequest = new AtomicReference<>();

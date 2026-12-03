@@ -37,7 +37,7 @@ A MySQL source is usable only if all of the following hold:
   check it
 - `binlog_transaction_compression=OFF` and no `PARTIAL_JSON` in
   `binlog_row_value_options` (both the defaults), and no tagged GTIDs in
-  `gtid_executed` or `gtid_purged` when GTID mode is on. Startup preflight
+  `gtid_executed` or `gtid_purged`, in every `gtid_mode`. Startup preflight
   checks the global values (see "Unsupported binlog features" below)
 
 DBLog requires `binlog_row_metadata=FULL` because it depends on column names in
@@ -180,8 +180,10 @@ emitted or checkpointed, and the message names the setting to change:
   arrives as a `PARTIAL_UPDATE_ROWS_EVENT`
 - tagged GTIDs (MySQL 8.4+, for example `gtid_next='AUTOMATIC:<tag>'`): the
   binlog client cannot decode the tagged GTID event. Preflight also refuses to
-  start while `gtid_executed` or `gtid_purged` contains a tagged GTID, because
-  such a set cannot be used to resume
+  start while `gtid_executed` or `gtid_purged` contains a tagged GTID, in every
+  `gtid_mode`, because such a set cannot be used to resume. A stored resume
+  position that contains a tag is refused too and needs a state reset and a
+  fresh dump
 - other undecodable events: incident events, pre-GA row events, and
   statement-format `LOAD DATA` events (even on an uncaptured database)
 
@@ -207,8 +209,9 @@ Other limitations:
   is deliberate: DBLog does not parse SQL
 
 Statements that are ignored rather than failing closed include `SAVEPOINT`
-inside a transaction (the server leaves rolled-back row events out of the
-logged transaction; a logged `ROLLBACK TO SAVEPOINT` still fails closed), view
+and `RELEASE SAVEPOINT` inside a transaction (the server leaves rolled-back
+row events out of the logged transaction; a logged `ROLLBACK TO SAVEPOINT`
+still fails closed), view
 DDL in the form the server logs it (`CREATE ALGORITHM=... DEFINER=... SQL
 SECURITY ... VIEW`), and DDL on an unrelated database issued with no default
 database. ``DROP INDEX `PRIMARY` `` on a captured table fails closed like

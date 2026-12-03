@@ -78,12 +78,32 @@ class MySqlSourcePreflightTests {
                             "gtid_executed", UUID + ":1-21,\naaaaaaaa-71ca-11e1-9e33-c80aa9429562:5:7-9",
                             "gtid_purged", "")))
         .doesNotThrowAnyException();
-    // GTID mode off: the GTID sets are not used for resume, so a tag there is not checked.
+    // GTID mode off or permissive: an untagged set is still accepted.
     assertThatCode(
             () ->
                 capabilities(false)
-                    .requireSupportedLogFeatures(Map.of("gtid_executed", UUID + ":rev:1")))
+                    .requireSupportedLogFeatures(
+                        Map.of("gtid_executed", UUID + ":1-21", "gtid_purged", UUID + ":1-3")))
         .doesNotThrowAnyException();
+  }
+
+  @Test
+  void refusesTaggedGtidsWhenGtidModeIsOffOrPermissive() {
+    // gtid_mode OFF, OFF_PERMISSIVE and ON_PERMISSIVE all read as GTID disabled, yet the start
+    // position still takes a non-blank Executed_Gtid_Set, so the tag check runs in every mode.
+    assertThatThrownBy(
+            () ->
+                capabilities(false)
+                    .requireSupportedLogFeatures(Map.of("gtid_executed", UUID + ":1-5:rev:1")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("gtid_executed contains a tagged GTID");
+    assertThatThrownBy(
+            () ->
+                capabilities(false)
+                    .requireSupportedLogFeatures(
+                        Map.of("gtid_executed", UUID + ":1-5", "gtid_purged", UUID + ":_t1:1-2")))
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("gtid_purged contains a tagged GTID");
   }
 
   @Test

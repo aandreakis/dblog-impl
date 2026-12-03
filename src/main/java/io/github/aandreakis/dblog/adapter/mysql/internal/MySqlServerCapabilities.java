@@ -69,21 +69,22 @@ public record MySqlServerCapabilities(
               + " that DBLog does not decode. Set binlog_row_value_options='', but was "
               + rowValueOptions);
     }
-    if (gtidEnabled) {
-      for (String variable : new String[] {"gtid_executed", "gtid_purged"}) {
-        String gtidSet = globalVariables.get(variable);
-        if (containsTaggedGtid(gtidSet)) {
-          throw new IllegalStateException(
-              "MySQL "
-                  + variable
-                  + " contains a tagged GTID (<uuid>:<tag>:<interval>, MySQL 8.4+); tagged GTIDs"
-                  + " are not supported by the current MySQL adapter slice, which can neither"
-                  + " decode tagged GTID events nor resume from a GTID set that contains a tag."
-                  + " "
-                  + variable
-                  + "="
-                  + gtidSet.trim());
-        }
+    // Checked in every gtid_mode: the start position takes the server's Executed_Gtid_Set
+    // whenever it is non-blank (also under OFF_PERMISSIVE and ON_PERMISSIVE), and the binlog
+    // client cannot parse a GTID set that contains a tag.
+    for (String variable : new String[] {"gtid_executed", "gtid_purged"}) {
+      String gtidSet = globalVariables.get(variable);
+      if (containsTaggedGtid(gtidSet)) {
+        throw new IllegalStateException(
+            "MySQL "
+                + variable
+                + " contains a tagged GTID (<uuid>:<tag>:<interval>, MySQL 8.4+); tagged GTIDs"
+                + " are not supported by the current MySQL adapter slice, which can neither"
+                + " decode tagged GTID events nor resume from a GTID set that contains a tag."
+                + " "
+                + variable
+                + "="
+                + gtidSet.trim());
       }
     }
   }

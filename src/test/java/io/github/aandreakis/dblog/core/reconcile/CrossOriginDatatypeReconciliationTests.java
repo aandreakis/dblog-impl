@@ -946,7 +946,12 @@ class CrossOriginDatatypeReconciliationTests {
                           TX_TIME),
                       new MySqlBinlogMessage.DeleteRows(
                           8L,
-                          List.<Object[]>of(new Object[] {Timestamp.from(rowInstant), "stale-ts"}),
+                          // The live client decodes with DATE_AND_TIME_AS_LONG_MICRO, so a
+                          // TIMESTAMP column arrives as epoch microseconds.
+                          List.<Object[]>of(
+                              new Object[] {
+                                ChronoUnit.MICROS.between(Instant.EPOCH, rowInstant), "stale-ts"
+                              }),
                           mysqlPos(204),
                           TX_TIME),
                       new MySqlBinlogMessage.UpdateRows(

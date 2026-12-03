@@ -94,6 +94,19 @@ public final class MySqlLiveRuntimeFactory {
     MySqlSourcePosition bootstrapResume =
         checkpointStore.loadBootstrapResumePosition(config.sourceId()).orElse(null);
     MySqlSourcePosition startPosition = loadedCheckpoint == null ? bootstrapResume : loadedCheckpoint;
+    // The server check above sees only the server's GTID sets; a persisted position with a tag
+    // would make the binlog client throw NumberFormatException when the stream opens.
+    if (startPosition != null
+        && MySqlServerCapabilities.containsTaggedGtid(startPosition.gtidSet())) {
+      throw new IllegalStateException(
+          "MySQL stored resume position for source "
+              + config.sourceId()
+              + " contains a tagged GTID (<uuid>:<tag>:<interval>, MySQL 8.4+); tagged GTIDs are"
+              + " not supported by the current MySQL adapter slice, which cannot resume from a"
+              + " GTID set that contains a tag. Reset the source's stored state and run a fresh"
+              + " dump. gtidSet="
+              + startPosition.gtidSet());
+    }
     validateStartPositionAvailability(sqlConnection, startPosition, config.sourceId(), checkpointStore);
     if (startPosition == null) {
       startPosition = currentBinaryLogStatus(sqlConnection);

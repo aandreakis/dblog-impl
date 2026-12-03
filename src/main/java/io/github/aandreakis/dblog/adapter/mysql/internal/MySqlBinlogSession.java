@@ -151,11 +151,12 @@ public final class MySqlBinlogSession implements MySqlTransactionStream {
    * {@code SAVEPOINT <identifier>} inside an application transaction. The server removes the row
    * events a {@code ROLLBACK TO SAVEPOINT} undid from the logged transaction and logs neither that
    * statement nor {@code RELEASE SAVEPOINT} for transactional tables, so the logged
-   * {@code SAVEPOINT} is a no-op for the buffered transaction.
+   * {@code SAVEPOINT} is a no-op for the buffered transaction. A logged {@code RELEASE SAVEPOINT}
+   * never changes row data either, so it is ignored the same way.
    */
   private static final Pattern SAVEPOINT_STATEMENT =
       Pattern.compile(
-          "SAVEPOINT(?:\\s+|(?=[`\"]))"
+          "(?:RELEASE\\s+)?SAVEPOINT(?:\\s+|(?=[`\"]))"
               + "(?:`(?:[^`]|``)+`|\"(?:[^\"]|\"\")+\"|[^\\s`\";]+)\\s*;?");
 
   /**
