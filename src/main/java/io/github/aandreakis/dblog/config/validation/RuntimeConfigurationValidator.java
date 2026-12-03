@@ -1,6 +1,7 @@
 package io.github.aandreakis.dblog.config.validation;
 
 import io.github.aandreakis.dblog.config.DbLogProperties;
+import io.github.aandreakis.dblog.controlplane.http.ControlPlaneHttpServer;
 import jakarta.validation.ConstraintValidator;
 import jakarta.validation.ConstraintValidatorContext;
 import java.time.Duration;
@@ -153,6 +154,19 @@ public final class RuntimeConfigurationValidator
               "dblog.source.tables must use adapter-native two-part names such as schema.table when dblog.boot-mode=runtime or startup-check",
               "source",
               "tables");
+    }
+
+    if (properties.getControlPlane().isEnabled()) {
+      try {
+        ControlPlaneHttpServer.normalizeAllowedHosts(properties.getControlPlane().getAllowedHosts());
+      } catch (IllegalArgumentException e) {
+        valid &=
+            violation(
+                context,
+                "dblog.control-plane.allowed-hosts entries must be host names, optionally with a port, when dblog.control-plane.enabled=true",
+                "controlPlane",
+                "allowedHosts");
+      }
     }
 
     String adapter = DbLogPropertiesValidationSupport.normalizedAdapter(properties.getSource().getAdapter());

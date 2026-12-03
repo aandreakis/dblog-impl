@@ -28,7 +28,9 @@ import io.github.aandreakis.dblog.core.schema.TableSchema;
 import io.github.aandreakis.dblog.state.api.RuntimeStateStore;
 import io.github.aandreakis.dblog.state.h2.H2RuntimeStateStore;
 import io.github.aandreakis.dblog.support.FakeSourceDialect;
+import io.github.aandreakis.dblog.tap.ActiveTap;
 import io.github.aandreakis.dblog.tap.NoopTap;
+import io.github.aandreakis.dblog.tap.TapConfig;
 import io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -169,6 +171,54 @@ class NextPrimaryRuntimeSupportTests {
           .as("ObservabilityRuntimeLoopObserver must register dblog.checkpoint.advanced")
           .isNotNull();
       assertThat(cpCounter.count()).isGreaterThanOrEqualTo(1.0d);
+    }
+  }
+
+  @Test
+  void runRuntimeRejectsActiveTapWithoutControlPlane() throws Exception {
+    DbLogProperties properties = new DbLogProperties();
+    properties.setBootMode(DbLogProperties.BootMode.RUNTIME);
+    properties.getRuntime().setStatePath(tempDir.resolve("runtime-state-tap"));
+    properties.getSource().setAdapter("postgres");
+    properties.getSource().setId("source-pg");
+    properties.getSource().setTables(List.of("public.widgets"));
+    properties.getSource().getPostgres().setJdbcUrl("jdbc:postgresql://localhost:5432/appdb");
+    properties.getSource().getPostgres().setUsername("dblog");
+    properties.getSink().getNoop().setEnabled(true);
+    properties.getControlPlane().setEnabled(false);
+
+    SourceAdapterRegistry registry = new SourceAdapterRegistry(List.of());
+    TapConfig tapConfig = new TapConfig();
+    tapConfig.setEnabled(true);
+    NextPrimaryRuntimeSupport runtimeSupport =
+        new NextPrimaryRuntimeSupport(
+            registry,
+            new PrintStream(new ByteArrayOutputStream(), true, StandardCharsets.UTF_8),
+            new ActiveTap(tapConfig, "run-no-cp", "source-pg"));
+    NextPrimaryApplication.RuntimeLaunchPlan plan =
+        new NextPrimaryLaunchPlanner().runtimePlan(properties, "postgres");
+
+    try (H2RuntimeStateStore stateStore = new H2RuntimeStateStore(plan.statePath());
+        NextPrimaryApplication.SinkResources sinkResources =
+            runtimeSupport.buildSinkResources(plan.properties(), plan.sourceConfig())) {
+      org.assertj.core.api.Assertions.assertThatThrownBy(
+              () ->
+                  runtimeSupport.runRuntimeDefault(
+                      new NextPrimaryApplication.RuntimeLaunchContext(
+                          registry,
+                          plan.adapterKey(),
+                          plan.sourceConfig(),
+                          stateStore,
+                          sinkResources.sink(),
+                          sinkResources.meterRegistry(),
+                          sinkResources.observability(),
+                          plan.chunkSize(),
+                          plan.transactionWaitTimeout(),
+                          plan.checkpointFlushPolicy(),
+                          plan.heartbeatInterval(),
+                          plan.controlPlane())))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("dblog.tap.enabled=true requires dblog.control-plane.enabled=true");
     }
   }
 

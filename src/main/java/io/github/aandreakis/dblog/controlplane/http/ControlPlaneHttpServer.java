@@ -548,12 +548,13 @@ public final class ControlPlaneHttpServer {
       String rawOrigin = originValues.get(0);
       HostPort originHost = parseHttpOrigin(rawOrigin);
       // A TLS-terminating proxy that forwards the browser's Host unchanged turns an https origin
-      // on the default port into a Host header without a port, which parses as port 80.
+      // on the default port into a Host header without a port, which parses as port 80. An
+      // explicit ":80" in the Host header does not qualify.
       boolean httpsDefaultPortThroughProxy =
           originHost != null
               && isHttpsOrigin(rawOrigin)
               && originHost.port() == 443
-              && requestHost.port() == 80;
+              && !hasExplicitPort(exchange.getRequestHeaders().getFirst("Host"));
       if (originHost == null
           || !originHost.host().equals(requestHost.host())
           || (originHost.port() != requestHost.port() && !httpsDefaultPortThroughProxy)) {
@@ -654,7 +655,14 @@ public final class ControlPlaneHttpServer {
     return true;
   }
 
-  private static Set<String> normalizeAllowedHosts(List<String> allowedHosts) {
+  /**
+   * Normalizes {@code dblog.control-plane.allowed-hosts} to lower-case host names without ports.
+   * Blank entries are skipped. Also used by configuration validation so that {@code
+   * startup-check} rejects the same entries as the server.
+   *
+   * @throws IllegalArgumentException if an entry is not a valid host name or {@code host:port}
+   */
+  public static Set<String> normalizeAllowedHosts(List<String> allowedHosts) {
     if (allowedHosts == null || allowedHosts.isEmpty()) {
       return Set.of();
     }

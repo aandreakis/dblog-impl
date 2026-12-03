@@ -735,8 +735,11 @@ that enforces:
    monitoring systems, admin access for request mutation endpoints).
 
 The proxy must reach DBLog with a `Host` that passes the check above: either
-forward the client's `Host` (nginx `proxy_set_header Host $host;`) and list the
-public name in `dblog.control-plane.allowed-hosts`, or connect by IP literal.
+forward the client's `Host` (nginx `proxy_set_header Host $http_host;`) and list
+the public name in `dblog.control-plane.allowed-hosts` (that match ignores the
+port), or connect by IP literal. Use `$http_host` rather than `$host`, which
+drops the port: on a non-default port such as `8443` the port must reach DBLog
+for the `Origin` check.
 Browser access through a TLS-terminating proxy works when the proxy forwards
 the browser's `Host`: DBLog accepts an `https://` `Origin` whose host equals
 the `Host` header's host, on the same port or on the default port `443` when

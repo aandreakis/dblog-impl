@@ -520,6 +520,47 @@ class DbLogPropertiesValidationTests {
     }
   }
 
+  @Test
+  void failsBindingWhenControlPlaneAllowedHostsEntryIsMalformedInStartupCheckMode() {
+    String[] base = {
+      "dblog.boot-mode=startup-check",
+      "dblog.runtime.state-path=/tmp/runtime-state",
+      "dblog.sink.noop.enabled=true",
+      "dblog.source.adapter=postgres",
+      "dblog.source.id=source-1",
+      "dblog.source.tables[0]=public.widgets",
+      "dblog.source.postgres.jdbc-url=jdbc:postgresql://localhost:5432/app",
+      "dblog.source.postgres.username=dblog",
+      "dblog.control-plane.allow-non-loopback=true"
+    };
+    for (String invalid : new String[] {"evil.example/path", "proxy.example:99999", "a:b:c"}) {
+      contextRunner
+          .withPropertyValues(base)
+          .withPropertyValues(
+              "dblog.control-plane.enabled=true", "dblog.control-plane.allowed-hosts[0]=" + invalid)
+          .run(
+              context -> {
+                assertThat(context).as("allowed-hosts=%s must fail validation", invalid).hasFailed();
+                assertThat(context.getStartupFailure())
+                    .hasStackTraceContaining("dblog.control-plane.allowed-hosts entries must be");
+              });
+    }
+
+    contextRunner
+        .withPropertyValues(base)
+        .withPropertyValues(
+            "dblog.control-plane.enabled=true",
+            "dblog.control-plane.allowed-hosts[0]=dblog",
+            "dblog.control-plane.allowed-hosts[1]=Proxy.Example:8443")
+        .run(context -> assertThat(context).hasNotFailed());
+
+    // The server is not built when the control plane is disabled, so the entry is not checked.
+    contextRunner
+        .withPropertyValues(base)
+        .withPropertyValues("dblog.control-plane.allowed-hosts[0]=evil.example/path")
+        .run(context -> assertThat(context).hasNotFailed());
+  }
+
   @Configuration(proxyBeanMethods = false)
   @EnableConfigurationProperties(DbLogProperties.class)
   static class PropertiesConfiguration {}

@@ -11,6 +11,7 @@ import io.github.aandreakis.dblog.runtime.bootstrap.StartupCheckRunner;
 import io.github.aandreakis.dblog.runtime.observer.DbLogRuntimeObservability;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
 import io.github.aandreakis.dblog.sink.api.ConfiguredChangeEventSinkFactory;
+import io.github.aandreakis.dblog.tap.ActiveTap;
 import io.github.aandreakis.dblog.tap.NoopTap;
 import io.github.aandreakis.dblog.tap.Tap;
 import io.github.aandreakis.dblog.tap.TapHttpHandler;
@@ -107,6 +108,13 @@ final class NextPrimaryRuntimeSupport {
   }
 
   void runRuntimeDefault(NextPrimaryApplication.RuntimeLaunchContext context) throws Exception {
+    if (tap instanceof ActiveTap && !context.controlPlane().enabled()) {
+      // Same rule as the Spring tap bean, for callers that construct this class directly.
+      throw new IllegalStateException(
+          "dblog.tap.enabled=true requires dblog.control-plane.enabled=true: the tap stream is"
+              + " served only by the control plane, and without a reader the tap queue fills and"
+              + " blocks the pump. Enable the control plane or set dblog.tap.enabled=false.");
+    }
     SourceAdapter adapter = context.adapterRegistry().require(context.adapterKey());
     // ConfiguredChangeEventSinkFactory.withTap returns the sink unchanged when tap is NoopTap, so
     // no branching here. The single dispatch between NoopTap/ActiveTap lives in the Spring

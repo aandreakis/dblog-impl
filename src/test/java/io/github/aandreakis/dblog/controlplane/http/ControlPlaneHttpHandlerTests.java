@@ -1142,6 +1142,7 @@ class ControlPlaneHttpHandlerTests {
               Map.of("Host", "127.0.0.1:8085", "Origin", "http://localhost:8085"),
               Map.of("Host", "127.0.0.1:8085", "Origin", "https://127.0.0.1:9443"),
               Map.of("Host", "127.0.0.1:8085", "Origin", "https://evil.example"),
+              Map.of("Host", "localhost:80", "Origin", "https://localhost"),
               Map.of("Host", "127.0.0.1:8085", "Origin", "null"),
               Map.of("Origin", "http://127.0.0.1:8085"),
               Map.of("Host", "127.0.0.1:8085", "Sec-Fetch-Site", "cross-site"));
@@ -1302,6 +1303,7 @@ class ControlPlaneHttpHandlerTests {
           List.of(
               Map.of("Host", "proxy.example", "Origin", "https://evil.example"),
               Map.of("Host", "proxy.example", "Origin", "https://proxy.example:9443"),
+              Map.of("Host", "proxy.example:80", "Origin", "https://proxy.example"),
               Map.of("Host", "evil.example", "Origin", "https://evil.example"))) {
         SyntheticHttpExchange foreign =
             new SyntheticHttpExchange("GET", "/api/v1/runtime/health", "", headers);
