@@ -412,10 +412,15 @@ do not treat the output file as a durable audit log.
 
 What DBLog does on write:
 
-- Appends each encoded event followed by `\n` into a `BufferedWriter`.
-- Calls `BufferedWriter.flush()` at the end of every batch. This pushes bytes
-  from the JVM buffer into the operating-system buffer. It does **not** call
-  `fsync` on the file descriptor.
+- Encodes the whole batch (one JSON document plus `\n` per event) and writes
+  it to the output stream in a single `write` call, then calls `flush()`. This
+  pushes bytes from the JVM into the operating-system buffer. It does **not**
+  call `fsync` on the file descriptor.
+- The single write is not atomic on disk: a failure part-way through (for
+  example a full disk) can leave a partial last line in the file sink.
+- For stdout, `System.out` swallows `IOException`, so after the flush the sink
+  checks `PrintStream.checkError()` and fails the batch if a write error was
+  recorded. A failed batch is not acknowledged.
 
 Failure and growth behavior:
 
@@ -435,7 +440,10 @@ Failure and growth behavior:
   rotation, size cap, or retention policy. Operators should pipe through
   `logrotate` externally or point the sink at a path they rotate.
 - **Disk full.** Writes begin to throw `IOException`, which propagates as a
-  runtime failure. There is no back-pressure to the source.
+  runtime failure and the batch is not acknowledged. There is no back-pressure
+  to the source. The bytes written before the failure stay in the file, which
+  can end in a partial line; a restart appends after it without repairing it,
+  so readers must tolerate (or an operator must trim) a truncated line.
 
 The NDJSON sink also does not provide:
 
@@ -485,6 +493,13 @@ Supported target dialects:
 - MySQL
 
 DBLog does **not** support arbitrary JDBC databases.
+
+Every target session is pinned to UTC when the pool opens it: MySQL targets run
+`SET SESSION time_zone = '+00:00'`, PostgreSQL targets run
+`SET TIME ZONE 'UTC'`. A temporal value bound into a column of the other
+zone-awareness (an `Instant` into PostgreSQL `timestamp`, a `LocalDateTime`
+into `timestamptz` or MySQL `TIMESTAMP`) is therefore converted in UTC, not in
+the JVM's default time zone.
 
 #### 4.3.2 Target table contract and foreign-key constraints
 
@@ -678,6 +693,17 @@ It assumes local host access:
 
 - The default bind is `127.0.0.1`, which scopes reachability to the host.
 - The packaged Docker compose publishes `127.0.0.1:8085` on the host only.
+- The `Host` header is checked against DNS rebinding. A loopback listener
+  accepts only loopback names and addresses. With
+  `dblog.control-plane.allow-non-loopback=true` the listener also accepts IP
+  literals (IPv4 or bracketed IPv6) and the names listed in
+  `dblog.control-plane.allowed-hosts`; every other DNS name gets `403`. Add a
+  name there when a legitimate caller uses one, for example a compose service
+  name (`http://dblog:8085`) or the public name behind a reverse proxy:
+
+  ```properties
+  dblog.control-plane.allowed-hosts=dblog,dblog.example.internal
+  ```
 - Anyone with host access (local shells, co-located processes, compromised
   sidecars) can submit dump requests and read all runtime state without a
   credential.
@@ -690,6 +716,14 @@ that enforces:
 2. authentication (bearer token, mTLS, OIDC, or organizational standard),
 3. optional authorization policy per route (e.g. read-only `GET` access for
    monitoring systems, admin access for request mutation endpoints).
+
+The proxy must reach DBLog with a `Host` that passes the check above: either
+forward the client's `Host` (nginx `proxy_set_header Host $host;`) and list the
+public name in `dblog.control-plane.allowed-hosts`, or connect by IP literal.
+Browser access through a TLS-terminating proxy works when the proxy forwards
+the browser's `Host`: DBLog accepts an `https://` `Origin` whose host equals
+the `Host` header's host, on the same port or on the default port `443` when
+the forwarded `Host` has no port. Foreign origins stay rejected.
 
 Do **not** expose the control plane directly on an untrusted network. The
 runtime writes control-plane state (dump request lifecycle, schema drift
@@ -704,6 +738,8 @@ the shipped demo scripts) and nothing further.
 
 Useful optional properties:
 
+- `dblog.control-plane.allowed-hosts` (only with `allow-non-loopback=true`;
+  default empty)
 - `dblog.control-plane.executor-max-threads`
 - `dblog.control-plane.executor-queue-capacity`
 - `dblog.control-plane.max-request-body-bytes`
@@ -750,7 +786,8 @@ When enabled, the tap mounts `GET /api/v1/tap/stream` (chunked NDJSON,
 one subscriber at a time) on the control plane. The TUI reads events
 from this endpoint. The underlying TCP flow control is what stalls the
 pump when the subscriber can't keep up (step-mode). The tap route is
-only reachable when the control plane itself is enabled.
+only reachable when the control plane itself is enabled, so startup fails
+when `dblog.tap.enabled=true` and `dblog.control-plane.enabled=false`.
 
 The startup WARN means only that the educational tap is enabled. Actual
 tap-induced pump blocking is surfaced separately:

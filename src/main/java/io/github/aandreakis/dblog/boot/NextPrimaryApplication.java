@@ -9,6 +9,7 @@ import io.github.aandreakis.dblog.state.h2.H2RuntimeStateStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -27,12 +28,14 @@ public final class NextPrimaryApplication {
       String host,
       int port,
       boolean allowNonLoopback,
+      List<String> allowedHosts,
       int executorMaxThreads,
       int executorQueueCapacity,
       int maxRequestBodyBytes,
       Path portFile) {
     ControlPlaneConfig {
       host = requireNonBlank(host, "dblog.control-plane.host");
+      allowedHosts = allowedHosts == null ? List.of() : List.copyOf(allowedHosts);
       if (port < 0 || port > 65535) {
         throw new IllegalArgumentException(
             "dblog.control-plane.port must be between 0 and 65535");

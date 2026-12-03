@@ -70,6 +70,14 @@ public class DbLogImplApplication {
     if (!tapConfig.isEnabled()) {
       return NoopTap.INSTANCE;
     }
+    if (!properties.getControlPlane().isEnabled()) {
+      // Only the control plane's /api/v1/tap/stream route drains the tap queue. Without it the
+      // pump blocks for good once the queue fills.
+      throw new IllegalStateException(
+          "dblog.tap.enabled=true requires dblog.control-plane.enabled=true: the tap stream is"
+              + " served only by the control plane, and without a reader the tap queue fills and"
+              + " blocks the pump. Enable the control plane or set dblog.tap.enabled=false.");
+    }
     String sourceId = properties.getSource() == null ? null : properties.getSource().getId();
     if (sourceId == null || sourceId.isBlank()) {
       sourceId = "unknown";

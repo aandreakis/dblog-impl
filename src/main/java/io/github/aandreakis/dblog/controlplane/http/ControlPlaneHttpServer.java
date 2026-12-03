@@ -32,6 +32,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -54,6 +55,7 @@ public final class ControlPlaneHttpServer {
   private final String host;
   private final int port;
   private final boolean allowNonLoopback;
+  private final Set<String> allowedHosts;
   private final int executorMaxThreads;
   private final int executorQueueCapacity;
   private final int maxRequestBodyBytes;
@@ -91,11 +93,40 @@ public final class ControlPlaneHttpServer {
       int executorMaxThreads,
       int executorQueueCapacity,
       int maxRequestBodyBytes) {
+    this(
+        queryService,
+        commandService,
+        host,
+        port,
+        allowNonLoopback,
+        List.of(),
+        executorMaxThreads,
+        executorQueueCapacity,
+        maxRequestBodyBytes);
+  }
+
+  /**
+   * @param allowedHosts DNS names accepted in the {@code Host} header when {@code
+   *     allowNonLoopback} is true, in addition to loopback names and IP literals. Matched
+   *     case-insensitively; a port in an entry or in the request is ignored. Every other DNS name
+   *     is rejected, which blocks DNS rebinding against a published non-loopback listener.
+   */
+  public ControlPlaneHttpServer(
+      ControlPlaneQueryService queryService,
+      ControlPlaneCommandService commandService,
+      String host,
+      int port,
+      boolean allowNonLoopback,
+      List<String> allowedHosts,
+      int executorMaxThreads,
+      int executorQueueCapacity,
+      int maxRequestBodyBytes) {
     this.queryService = Objects.requireNonNull(queryService, "queryService");
     this.commandService = Objects.requireNonNull(commandService, "commandService");
     this.host = Objects.requireNonNull(host, "host");
     this.port = port;
     this.allowNonLoopback = allowNonLoopback;
+    this.allowedHosts = normalizeAllowedHosts(allowedHosts);
     if (executorMaxThreads <= 0) {
       throw new IllegalArgumentException("executorMaxThreads must be > 0");
     }
@@ -501,9 +532,12 @@ public final class ControlPlaneHttpServer {
     }
 
     HostPort requestHost = parseOptionalHostHeader(exchange);
-    if (!allowNonLoopback && requestHost != null && !isLoopbackHost(requestHost.host())) {
+    if (requestHost != null && !isPermittedHost(requestHost.host())) {
       throw new ForbiddenException(
-          "Host header must target a loopback address when allow-non-loopback is false");
+          allowNonLoopback
+              ? "Host header must be a loopback name, an IP literal, or a name listed in"
+                  + " dblog.control-plane.allowed-hosts"
+              : "Host header must target a loopback address when allow-non-loopback is false");
     }
 
     List<String> originValues = exchange.getRequestHeaders().get("Origin");
@@ -511,10 +545,18 @@ public final class ControlPlaneHttpServer {
       if (originValues.size() != 1 || requestHost == null) {
         throw new ForbiddenException("cross-origin browser requests are forbidden");
       }
-      HostPort originHost = parseHttpOrigin(originValues.get(0));
+      String rawOrigin = originValues.get(0);
+      HostPort originHost = parseHttpOrigin(rawOrigin);
+      // A TLS-terminating proxy that forwards the browser's Host unchanged turns an https origin
+      // on the default port into a Host header without a port, which parses as port 80.
+      boolean httpsDefaultPortThroughProxy =
+          originHost != null
+              && isHttpsOrigin(rawOrigin)
+              && originHost.port() == 443
+              && requestHost.port() == 80;
       if (originHost == null
           || !originHost.host().equals(requestHost.host())
-          || originHost.port() != requestHost.port()) {
+          || (originHost.port() != requestHost.port() && !httpsDefaultPortThroughProxy)) {
         throw new ForbiddenException("cross-origin browser requests are forbidden");
       }
     }
@@ -544,11 +586,91 @@ public final class ControlPlaneHttpServer {
       return null;
     }
     String trimmed = rawOrigin.trim();
+    if (isHttpsOrigin(trimmed)) {
+      String authority = trimmed.substring("https://".length());
+      HostPort parsed = parseHostPort(authority);
+      if (parsed == null || hasExplicitPort(authority)) {
+        return parsed;
+      }
+      return new HostPort(parsed.host(), 443);
+    }
     if (trimmed.length() <= "http://".length()
         || !trimmed.regionMatches(true, 0, "http://", 0, "http://".length())) {
       return null;
     }
     return parseHostPort(trimmed.substring("http://".length()));
+  }
+
+  private static boolean isHttpsOrigin(String rawOrigin) {
+    String trimmed = rawOrigin.trim();
+    return trimmed.length() > "https://".length()
+        && trimmed.regionMatches(true, 0, "https://", 0, "https://".length());
+  }
+
+  private static boolean hasExplicitPort(String authority) {
+    int closeBracket = authority.lastIndexOf(']');
+    return authority.indexOf(':', closeBracket + 1) >= 0;
+  }
+
+  private boolean isPermittedHost(String normalizedHost) {
+    if (isLoopbackHost(normalizedHost)) {
+      return true;
+    }
+    if (!allowNonLoopback) {
+      return false;
+    }
+    // DNS rebinding can only forge a DNS name, never an IP literal.
+    return isIpLiteral(normalizedHost) || allowedHosts.contains(normalizedHost);
+  }
+
+  private static boolean isIpLiteral(String normalizedHost) {
+    if (normalizedHost.startsWith("[") && normalizedHost.endsWith("]")) {
+      String inner = normalizedHost.substring(1, normalizedHost.length() - 1);
+      if (inner.indexOf(':') < 0) {
+        return false;
+      }
+      for (int index = 0; index < inner.length(); index++) {
+        char ch = inner.charAt(index);
+        if (!(ch == ':' || ch == '.' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    String[] octets = normalizedHost.split("\\.", -1);
+    if (octets.length != 4) {
+      return false;
+    }
+    for (String octet : octets) {
+      if (octet.isEmpty()
+          || octet.length() > 3
+          || !octet.chars().allMatch(ch -> ch >= '0' && ch <= '9')) {
+        return false;
+      }
+      if (Integer.parseInt(octet) > 255) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static Set<String> normalizeAllowedHosts(List<String> allowedHosts) {
+    if (allowedHosts == null || allowedHosts.isEmpty()) {
+      return Set.of();
+    }
+    java.util.HashSet<String> normalized = new java.util.HashSet<>();
+    for (String entry : allowedHosts) {
+      if (entry == null || entry.isBlank()) {
+        continue;
+      }
+      HostPort parsed = parseHostPort(entry);
+      if (parsed == null) {
+        throw new IllegalArgumentException(
+            "dblog.control-plane.allowed-hosts entry is not a valid host name: " + entry);
+      }
+      normalized.add(parsed.host());
+    }
+    return Set.copyOf(normalized);
   }
 
   private static HostPort parseHostPort(String rawAuthority) {

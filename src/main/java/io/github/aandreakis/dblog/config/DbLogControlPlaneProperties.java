@@ -3,6 +3,8 @@ package io.github.aandreakis.dblog.config;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 /** Local HTTP control-plane configuration. */
 public class DbLogControlPlaneProperties {
@@ -18,6 +20,16 @@ public class DbLogControlPlaneProperties {
    * closed at startup unless this is explicitly set to {@code true}.
    */
   private boolean allowNonLoopback = false;
+
+  /**
+   * Extra DNS names accepted in the {@code Host} header when {@link #allowNonLoopback} is true.
+   * Loopback names and IP literals are always accepted; any other DNS name is rejected with 403 so
+   * a browser page cannot reach the control plane through DNS rebinding. List here the names a
+   * legitimate caller uses, for example a compose service name or the public name behind a
+   * reverse proxy. Matched case-insensitively; ports are ignored. Has no effect when {@link
+   * #allowNonLoopback} is false.
+   */
+  private List<String> allowedHosts = new ArrayList<>();
 
   @Min(0)
   @Max(65535)
@@ -63,6 +75,14 @@ public class DbLogControlPlaneProperties {
 
   public void setAllowNonLoopback(boolean allowNonLoopback) {
     this.allowNonLoopback = allowNonLoopback;
+  }
+
+  public List<String> getAllowedHosts() {
+    return allowedHosts;
+  }
+
+  public void setAllowedHosts(List<String> allowedHosts) {
+    this.allowedHosts = allowedHosts == null ? new ArrayList<>() : allowedHosts;
   }
 
   public int getPort() {

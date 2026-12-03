@@ -1,6 +1,7 @@
 package io.github.aandreakis.dblog.sink.ndjson;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -10,6 +11,9 @@ import io.github.aandreakis.dblog.core.model.OpaqueSourcePosition;
 import io.github.aandreakis.dblog.core.model.OperationType;
 import io.github.aandreakis.dblog.core.model.TableId;
 import io.github.aandreakis.dblog.testsupport.ChangeEventTestFixtures;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.file.Files;
@@ -34,6 +38,39 @@ class NdjsonChangeEventSinkTests {
     assertThat(lines).hasSize(2);
     assertThat(lines.get(0)).contains("\"primaryKey\":{\"id\":1}");
     assertThat(lines.get(1)).contains("\"primaryKey\":{\"id\":2}");
+  }
+
+  @Test
+  void stdoutSinkFailsTheAppendWhenThePrintStreamSwallowsAWriteError() throws Exception {
+    OutputStream failing =
+        new OutputStream() {
+          @Override
+          public void write(int b) throws IOException {
+            throw new IOException("broken pipe");
+          }
+
+          @Override
+          public void write(byte[] b, int off, int len) throws IOException {
+            throw new IOException("broken pipe");
+          }
+        };
+    try (NdjsonChangeEventSink sink =
+        NdjsonChangeEventSink.forPrintStream(new PrintStream(failing, false))) {
+      assertThatThrownBy(() -> sink.appendEvents(List.of(sampleEvent(1L, "one"))))
+          .isInstanceOf(IllegalStateException.class)
+          .hasMessageContaining("write error");
+    }
+  }
+
+  @Test
+  void stdoutSinkAppendsThroughAHealthyPrintStream() throws Exception {
+    java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+    try (NdjsonChangeEventSink sink =
+        NdjsonChangeEventSink.forPrintStream(new PrintStream(bytes, false))) {
+      sink.appendEvents(List.of(sampleEvent(1L, "one")));
+    }
+    assertThat(bytes.toString(java.nio.charset.StandardCharsets.UTF_8))
+        .contains("\"primaryKey\":{\"id\":1}");
   }
 
   @Test

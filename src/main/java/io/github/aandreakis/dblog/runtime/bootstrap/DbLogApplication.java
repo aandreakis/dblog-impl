@@ -514,12 +514,31 @@ public final class DbLogApplication<TX extends SourceTransaction<?>>
       int executorMaxThreads,
       int executorQueueCapacity,
       int maxRequestBodyBytes) {
+    return controlPlaneServer(
+        host,
+        port,
+        allowNonLoopback,
+        List.of(),
+        executorMaxThreads,
+        executorQueueCapacity,
+        maxRequestBodyBytes);
+  }
+
+  public ControlPlaneHttpServer controlPlaneServer(
+      String host,
+      int port,
+      boolean allowNonLoopback,
+      List<String> allowedHosts,
+      int executorMaxThreads,
+      int executorQueueCapacity,
+      int maxRequestBodyBytes) {
     return new ControlPlaneHttpServer(
         controlPlaneQueryService(),
         controlPlaneCommandService(),
         host,
         port,
         allowNonLoopback,
+        allowedHosts,
         executorMaxThreads,
         executorQueueCapacity,
         maxRequestBodyBytes);

@@ -1140,7 +1140,8 @@ class ControlPlaneHttpHandlerTests {
               Map.of("Host", "127.0.0.1:8085", "Origin", "http://evil.example"),
               Map.of("Host", "127.0.0.1:8085", "Origin", "http://127.0.0.1:3000"),
               Map.of("Host", "127.0.0.1:8085", "Origin", "http://localhost:8085"),
-              Map.of("Host", "127.0.0.1:8085", "Origin", "https://127.0.0.1:8085"),
+              Map.of("Host", "127.0.0.1:8085", "Origin", "https://127.0.0.1:9443"),
+              Map.of("Host", "127.0.0.1:8085", "Origin", "https://evil.example"),
               Map.of("Host", "127.0.0.1:8085", "Origin", "null"),
               Map.of("Origin", "http://127.0.0.1:8085"),
               Map.of("Host", "127.0.0.1:8085", "Sec-Fetch-Site", "cross-site"));
@@ -1180,6 +1181,7 @@ class ControlPlaneHttpHandlerTests {
               Map.of("Host", "[::1]:8085", "Origin", "http://[::1]:8085"),
               Map.of("Host", "127.0.0.1", "Origin", "http://127.0.0.1"),
               Map.of("Host", "localhost", "Sec-Fetch-Site", "same-origin"),
+              Map.of("Host", "localhost", "Origin", "https://localhost"),
               Map.of("Host", "[::1]"))) {
         SyntheticHttpExchange okGet =
             new SyntheticHttpExchange("GET", "/api/v1/runtime/health", "", headers);
@@ -1210,16 +1212,70 @@ class ControlPlaneHttpHandlerTests {
         assertThat(rebindEx.responseText()).contains("\"error\":\"forbidden\"");
       }
 
-      // Non-loopback Host allowed when allowNonLoopback=true, while foreign Origin still blocked.
+      // allowNonLoopback=true keeps the DNS-rebinding guard: loopback names, IP literals, and
+      // names listed in allowed-hosts pass; any other DNS name is rejected with 403.
       ControlPlaneHttpServer nonLoopbackServer =
-          new ControlPlaneHttpServer(queryService, commandService, "0.0.0.0", 0, true, 2, 4, 65536);
+          new ControlPlaneHttpServer(
+              queryService,
+              commandService,
+              "0.0.0.0",
+              0,
+              true,
+              List.of("DBLog.Internal", "proxy.example:443"),
+              2,
+              4,
+              65536);
       HttpHandler nonLoopbackHandler = extractApiHandler(nonLoopbackServer);
 
-      SyntheticHttpExchange allowedRemoteHost =
-          new SyntheticHttpExchange(
-              "GET", "/api/v1/runtime/health", "", Map.of("Host", "dblog.internal:8085"));
-      nonLoopbackHandler.handle(allowedRemoteHost);
-      assertThat(allowedRemoteHost.statusCode).isEqualTo(200);
+      for (String acceptedHost :
+          List.of(
+              "127.0.0.1:8085",
+              "localhost:8085",
+              "[::1]:8085",
+              "172.18.0.5:8085",
+              "10.0.0.7",
+              "[fd00::5]:8085",
+              "dblog.internal:8085",
+              "DBLOG.INTERNAL",
+              "proxy.example")) {
+        SyntheticHttpExchange accepted =
+            new SyntheticHttpExchange(
+                "GET", "/api/v1/runtime/health", "", Map.of("Host", acceptedHost));
+        nonLoopbackHandler.handle(accepted);
+        assertThat(accepted.statusCode)
+            .as("Expected 200 with allowNonLoopback=true for Host=%s", acceptedHost)
+            .isEqualTo(200);
+      }
+
+      for (String rebindHost :
+          List.of(
+              "evil.example:8085",
+              "evil.example",
+              "dblog.internal.evil.example:8085",
+              "127.0.0.1.evil.example:8085",
+              "1.2.3.4.evil.example",
+              "256.1.1.1:8085",
+              "[dblog.internal]:8085")) {
+        SyntheticHttpExchange rebindGet =
+            new SyntheticHttpExchange(
+                "GET", "/api/v1/runtime/health", "", Map.of("Host", rebindHost));
+        nonLoopbackHandler.handle(rebindGet);
+        assertThat(rebindGet.statusCode)
+            .as("Expected 403 rebinding GET with allowNonLoopback=true for Host=%s", rebindHost)
+            .isEqualTo(403);
+        assertThat(rebindGet.responseText()).contains("\"error\":\"forbidden\"");
+
+        SyntheticHttpExchange rebindPost =
+            new SyntheticHttpExchange(
+                "POST",
+                "/api/v1/requests",
+                "{\"scope\":\"ALL_TABLES\"}",
+                Map.of("Host", rebindHost, "Content-Type", "application/json"));
+        nonLoopbackHandler.handle(rebindPost);
+        assertThat(rebindPost.statusCode)
+            .as("Expected 403 rebinding POST with allowNonLoopback=true for Host=%s", rebindHost)
+            .isEqualTo(403);
+      }
 
       SyntheticHttpExchange blockedRemoteOrigin =
           new SyntheticHttpExchange(
@@ -1229,6 +1285,31 @@ class ControlPlaneHttpHandlerTests {
               Map.of("Host", "dblog.internal:8085", "Origin", "http://evil.example"));
       nonLoopbackHandler.handle(blockedRemoteOrigin);
       assertThat(blockedRemoteOrigin.statusCode).isEqualTo(403);
+
+      // Same-origin browser request through a TLS-terminating proxy that forwards the Host.
+      for (Map<String, String> headers :
+          List.of(
+              Map.of("Host", "proxy.example", "Origin", "https://proxy.example"),
+              Map.of("Host", "proxy.example:8443", "Origin", "https://proxy.example:8443"))) {
+        SyntheticHttpExchange proxied =
+            new SyntheticHttpExchange("GET", "/api/v1/runtime/health", "", headers);
+        nonLoopbackHandler.handle(proxied);
+        assertThat(proxied.statusCode)
+            .as("Expected 200 for same-origin https through a proxy, headers=%s", headers)
+            .isEqualTo(200);
+      }
+      for (Map<String, String> headers :
+          List.of(
+              Map.of("Host", "proxy.example", "Origin", "https://evil.example"),
+              Map.of("Host", "proxy.example", "Origin", "https://proxy.example:9443"),
+              Map.of("Host", "evil.example", "Origin", "https://evil.example"))) {
+        SyntheticHttpExchange foreign =
+            new SyntheticHttpExchange("GET", "/api/v1/runtime/health", "", headers);
+        nonLoopbackHandler.handle(foreign);
+        assertThat(foreign.statusCode)
+            .as("Expected 403 for foreign https origin, headers=%s", headers)
+            .isEqualTo(403);
+      }
     }
   }
 

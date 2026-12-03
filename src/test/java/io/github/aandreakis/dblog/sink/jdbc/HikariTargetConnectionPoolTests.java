@@ -99,4 +99,18 @@ class HikariTargetConnectionPoolTests {
                 "org.h2.Driver", "jdbc:h2:mem:test"))
         .isEqualTo(Map.of());
   }
+
+  @Test
+  void pinsMySqlAndPostgresTargetSessionsToUtc() {
+    assertThat(
+            HikariTargetConnectionPool.connectionInitSql(
+                "com.mysql.cj.jdbc.Driver", "jdbc:mysql://127.0.0.1:3306/app"))
+        .isEqualTo("SET SESSION time_zone = '+00:00'");
+    assertThat(
+            HikariTargetConnectionPool.connectionInitSql(
+                "org.postgresql.Driver", "jdbc:postgresql://127.0.0.1:5432/app"))
+        .isEqualTo("SET TIME ZONE 'UTC'");
+    assertThat(HikariTargetConnectionPool.connectionInitSql("org.h2.Driver", "jdbc:h2:mem:test"))
+        .isNull();
+  }
 }

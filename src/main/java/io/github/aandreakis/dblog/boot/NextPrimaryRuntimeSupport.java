@@ -143,6 +143,7 @@ final class NextPrimaryRuntimeSupport {
                     context.controlPlane().host(),
                     context.controlPlane().port(),
                     context.controlPlane().allowNonLoopback(),
+                    context.controlPlane().allowedHosts(),
                     context.controlPlane().executorMaxThreads(),
                     context.controlPlane().executorQueueCapacity(),
                     context.controlPlane().maxRequestBodyBytes());

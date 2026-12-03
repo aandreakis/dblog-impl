@@ -41,9 +41,20 @@ Out of scope:
 - browser and loopback guards reject `POST /api/v1/requests` without
   `Content-Type: application/json` (`415 unsupported_media_type`), reject
   requests carrying a foreign `Origin` or `Sec-Fetch-Site: cross-site`
-  (`403 forbidden`), and reject non-loopback `Host` headers (`403 forbidden`)
-  whenever `dblog.control-plane.allow-non-loopback` is `false` (CLI clients
-  that omit `Origin` and send `Content-Type: application/json` work unchanged),
+  (`403 forbidden`), and check the `Host` header against DNS rebinding
+  (`403 forbidden`): with `dblog.control-plane.allow-non-loopback=false` it
+  must be a loopback name or address; with `allow-non-loopback=true` it may
+  also be an IP literal (IPv4 or bracketed IPv6) or a name listed in
+  `dblog.control-plane.allowed-hosts` (case-insensitive, port ignored, default
+  empty). Every other DNS name is rejected, so a browser page cannot reach the
+  published `127.0.0.1:8085` port of the Docker example through a rebound
+  name. A request without a `Host` header is not checked. CLI clients that
+  omit `Origin` and send `Content-Type: application/json` work unchanged,
+- an `Origin` is accepted only when its host equals the `Host` header's host
+  and its port matches; an `https://` origin on the default port also matches a
+  `Host` without a port, so a same-origin browser request through a
+  TLS-terminating proxy that forwards the browser's `Host` (and whose name is
+  listed in `allowed-hosts`) is accepted,
 - it exposes a single versioned API rooted at `/api/v1`.
 
 Namespaces:
@@ -253,6 +264,8 @@ Every envelope carries `run_id`. Subscribers use it to detect a new run
 (process restart) without relying on a handshake event.
 
 The route returns `503 tap_not_enabled` when `dblog.tap.enabled=false`.
+Startup fails when `dblog.tap.enabled=true` and `dblog.control-plane.enabled=false`,
+because only this route drains the tap queue and the pump would block for good.
 
 Relevant config:
 

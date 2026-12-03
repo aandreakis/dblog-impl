@@ -39,15 +39,20 @@ not vulnerabilities:
   DNS rebinding against loopback, `POST /api/v1/requests` requires
   `Content-Type: application/json` (`415`), requests carrying a foreign `Origin`
   or `Sec-Fetch-Site: cross-site` are rejected (`403`), and loopback listeners
-  reject non-loopback `Host` headers (`403`). Exposing the control plane beyond
-  loopback is the operator's responsibility. See
+  reject non-loopback `Host` headers (`403`). With
+  `dblog.control-plane.allow-non-loopback=true` (the packaged Docker examples)
+  the `Host` header must still be a loopback name, an IP literal, or a name
+  listed in `dblog.control-plane.allowed-hosts`; any other DNS name is rejected
+  (`403`), so DNS rebinding cannot reach a published port. Exposing the control
+  plane beyond loopback is the operator's responsibility. See
   [docs/OPERATION.md § 5.1.1](docs/OPERATION.md) and
   [docs/CONTROL_PLANE.md § 2](docs/CONTROL_PLANE.md).
 - **Plaintext credentials in configuration.** Source and target database
   passwords in `application.properties` are plain strings. They will appear in
   heap and thread dumps. See [docs/OPERATION.md § 9.1.2](docs/OPERATION.md).
 - **Disposable demo fixture credentials.** The Docker fixtures under
-  `ops/docker/` use `dblog/dblog` and `postgres/postgres` and bind to
+  `ops/docker/` use `dblog/dblog`, `postgres/postgres`, and the MySQL
+  `root/root` account (`MYSQL_ROOT_PASSWORD` in `ops/docker/compose.yml`) and bind to
   `127.0.0.1` only. Do not run them in environments where those ports are
   reachable from an untrusted network.
 - **Educational tap blocking the pump.** When `dblog.tap.enabled=true`, a slow

@@ -164,6 +164,7 @@ final class NextPrimaryLaunchPlanner {
         controlPlane.getHost(),
         controlPlane.getPort(),
         controlPlane.isAllowNonLoopback(),
+        controlPlane.getAllowedHosts(),
         controlPlane.getExecutorMaxThreads(),
         controlPlane.getExecutorQueueCapacity(),
         controlPlane.getMaxRequestBodyBytes(),

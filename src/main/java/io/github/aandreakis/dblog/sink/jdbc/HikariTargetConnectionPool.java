@@ -52,8 +52,9 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
         Math.max(1_000L, Math.min(requiredConnectionTimeout.toMillis(), 5_000L)));
     config.setInitializationFailTimeout(1L);
     config.setRegisterMbeans(false);
-    if (isMySqlTarget(requiredDriverClassName, requiredJdbcUrl)) {
-      config.setConnectionInitSql("SET SESSION time_zone = '+00:00'");
+    String connectionInitSql = connectionInitSql(requiredDriverClassName, requiredJdbcUrl);
+    if (connectionInitSql != null) {
+      config.setConnectionInitSql(connectionInitSql);
     }
     driverTuningProperties(requiredDriverClassName, requiredJdbcUrl)
         .forEach(config::addDataSourceProperty);
@@ -108,8 +109,7 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
       properties.put("forceConnectionTimeZoneToSession", "true");
       return Map.copyOf(properties);
     }
-    if (normalizedDriver.contains("postgresql")
-        || normalizedJdbcUrl.startsWith("jdbc:postgresql:")) {
+    if (isPostgresTarget(normalizedDriver, normalizedJdbcUrl)) {
       properties.put("reWriteBatchedInserts", "true");
       properties.put("prepareThreshold", "3");
       properties.put("preparedStatementCacheQueries", "256");
@@ -117,6 +117,29 @@ final class HikariTargetConnectionPool implements JdbcApplyChangeEventSink.SqlCo
       return Map.copyOf(properties);
     }
     return Map.of();
+  }
+
+  /**
+   * Pins every target session to UTC so a temporal value bound into a column of the other
+   * zone-awareness (an {@code Instant} into {@code timestamp}, a {@code LocalDateTime} into {@code
+   * timestamptz} or MySQL {@code TIMESTAMP}) is converted the same way regardless of the JVM zone.
+   * Returns {@code null} for targets that need no session statement.
+   */
+  static String connectionInitSql(String driverClassName, String jdbcUrl) {
+    if (isMySqlTarget(driverClassName, jdbcUrl)) {
+      return "SET SESSION time_zone = '+00:00'";
+    }
+    if (isPostgresTarget(driverClassName, jdbcUrl)) {
+      return "SET TIME ZONE 'UTC'";
+    }
+    return null;
+  }
+
+  private static boolean isPostgresTarget(String driverClassName, String jdbcUrl) {
+    String normalizedDriver = driverClassName.toLowerCase(Locale.ROOT);
+    String normalizedJdbcUrl = jdbcUrl.toLowerCase(Locale.ROOT);
+    return normalizedDriver.contains("postgresql")
+        || normalizedJdbcUrl.startsWith("jdbc:postgresql:");
   }
 
   private static boolean isMySqlTarget(String driverClassName, String jdbcUrl) {

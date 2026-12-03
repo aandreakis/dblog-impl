@@ -4,6 +4,7 @@ import io.github.aandreakis.dblog.core.model.ChangeEvent;
 import io.github.aandreakis.dblog.sink.api.ChangeEventSink;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -57,7 +58,12 @@ public final class NdjsonChangeEventSink implements ChangeEventSink {
   }
 
   public static NdjsonChangeEventSink stdout() {
-    return new NdjsonChangeEventSink(System.out, false);
+    return forPrintStream(System.out);
+  }
+
+  /** Test seam for {@link #stdout()}: wraps a non-owned {@link PrintStream}. */
+  static NdjsonChangeEventSink forPrintStream(PrintStream printStream) {
+    return new NdjsonChangeEventSink(printStream, false);
   }
 
   @Override
@@ -77,6 +83,12 @@ public final class NdjsonChangeEventSink implements ChangeEventSink {
         byte[] encodedBatch = batch.toString().getBytes(StandardCharsets.UTF_8);
         outputStream.write(encodedBatch);
         outputStream.flush();
+        // PrintStream (System.out) swallows IOException and only records it. Fail the append so
+        // a batch that was never written is not acknowledged.
+        if (outputStream instanceof PrintStream printStream && printStream.checkError()) {
+          throw new IllegalStateException(
+              "Failed to append NDJSON sink events: the output stream reported a write error");
+        }
       } else {
         writer.write(batch.toString());
         writer.flush();
