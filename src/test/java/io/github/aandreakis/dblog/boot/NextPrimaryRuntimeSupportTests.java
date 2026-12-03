@@ -828,6 +828,14 @@ class NextPrimaryRuntimeSupportTests {
   @Test
   @Timeout(value = 10, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
   void shutdownPreservesPortFileReplacedAtomicallyWithSamePortButDifferentInode() throws Exception {
+    // The guard under test compares file keys (inodes). Where the file system reports none, as on
+    // Windows, shutdown can only compare the port text, so this case cannot be told apart there.
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        java.nio.file.Files.readAttributes(
+                    tempDir, java.nio.file.attribute.BasicFileAttributes.class)
+                .fileKey()
+            != null,
+        "the file system reports no file key");
     TableSchema schema =
         TableSchema.create(
             new TableId("appdb", "public", "widgets"),
