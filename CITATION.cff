@@ -9,8 +9,9 @@ authors:
 repository-code: "https://github.com/aandreakis/dblog-impl"
 url: "https://aandreakis.com/dblog-impl"
 abstract: >-
-  A Java 21 reference implementation of DBLog, by its creator Andreas
-  Andreakis. DBLog is a Change-Data-Capture (CDC) algorithm that copies the
+  A Java 21 reference implementation of DBLog by Andreas Andreakis, who
+  designed and built it at Netflix. DBLog is a Change-Data-Capture
+  (CDC) algorithm that copies the
   full state of a source database alongside live changes, without blocking
   writes or stalling change event propagation. Runs against MySQL (binlog)
   and PostgreSQL (pgoutput), and includes the Hydroscope Rust TUI visualizer
